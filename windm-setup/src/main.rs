@@ -4,6 +4,9 @@
 //! its pages and closes a running WinDM, `/R` starts WinDM when it's done. Its pre-install hook also stops the
 //! browser helper (windm-nmhost.exe), so updating works with the browser open.
 //! Plain Win32 (windows crate): no web view needed for a 5-second job.
+//! Automatic updates (owner, 2026-11-30: "like our current installation view"): WinDM downloads this setup, checks its
+//! signature and runs it with `--update` ("Updating WinDM…"); with `--no-start` too when the update installs as WinDM
+//! quits, so WinDM isn't started again.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -19,6 +22,10 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::os::windows::process::CommandExt;
+
+    fn has_arg(a: &str) -> bool {
+        std::env::args().skip(1).any(|x| x.eq_ignore_ascii_case(a))
+    }
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -130,8 +137,25 @@ mod win {
         }
         set_step("Closing WinDM and its browser helper", 0.15);
         post();
+        // An update is started by WinDM itself, which is quitting: wait for it (up to 15 s), and never close "WinDM and
+        // everything it started" (`/T`), which would close this window too (found testing v1.9.28).
+        let update = has_arg("--update");
+        if update {
+            let running = || {
+                std::process::Command::new("tasklist")
+                    .args(["/NH", "/FI", "IMAGENAME eq windm.exe"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("windm.exe"))
+            };
+            let since = Instant::now();
+            while running() && since.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
         for exe in ["windm-nmhost.exe", "windm.exe"] {
-            let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/IM", exe]).creation_flags(CREATE_NO_WINDOW).output();
+            let args: &[&str] = if update { &["/F", "/IM", exe] } else { &["/F", "/T", "/IM", exe] };
+            let _ = std::process::Command::new("taskkill").args(args).creation_flags(CREATE_NO_WINDOW).output();
         }
         std::thread::sleep(Duration::from_millis(600));
 
@@ -141,7 +165,9 @@ mod win {
         if let Err(e) = std::fs::write(&path, INSTALLER) {
             return fail(format!("Couldn't unpack the installer: {e}"));
         }
-        let status = std::process::Command::new(&path).args(["/S", "/R"]).creation_flags(CREATE_NO_WINDOW).status();
+        // `/R` starts WinDM when the install is done; not when the update installs as WinDM quits.
+        let args: &[&str] = if has_arg("--no-start") { &["/S"] } else { &["/S", "/R"] };
+        let status = std::process::Command::new(&path).args(args).creation_flags(CREATE_NO_WINDOW).status();
         let _ = std::fs::remove_file(&path);
         match status {
             Ok(s) if s.success() => {}
@@ -155,7 +181,12 @@ mod win {
         let ok = reg_string(w!("Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.windm.host"), PCWSTR::null()).is_some()
             || reg_string(w!("Software\\Google\\Chrome\\NativeMessagingHosts\\com.windm.host"), PCWSTR::null()).is_some();
         std::thread::sleep(Duration::from_millis(400));
-        set_step(if ok { "Starting WinDM" } else { "Starting WinDM (connect the extension in WinDM's Settings > Browser)" }, 1.0);
+        let last = match (has_arg("--no-start"), ok) {
+            (true, _) => "Done",
+            (false, true) => "Starting WinDM",
+            (false, false) => "Starting WinDM (connect the extension in WinDM's Settings > Browser)",
+        };
+        set_step(last, 1.0);
         ui(|u| {
             if let Some(last) = u.steps.last_mut() {
                 last.1 = true;
@@ -230,7 +261,9 @@ mod win {
             let title_font = font(hdc, s(20), 600);
             let old_font = SelectObject(hdc, title_font.into());
             let title = match phase {
+                Phase::Working if has_arg("--update") => "Updating WinDM…".to_string(),
                 Phase::Working => "Installing WinDM…".to_string(),
+                Phase::Done if has_arg("--update") => "WinDM is up to date".to_string(),
                 Phase::Done => "WinDM is installed".to_string(),
                 Phase::Failed => "Setup didn't finish".to_string(),
             };

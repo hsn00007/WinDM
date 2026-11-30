@@ -24,6 +24,8 @@ No accounts, no sign-ins, no ads, no tracking.</p>
 - **FTP, FTPS and SFTP**, queues, a scheduler, speed limits, and a "sign in" window for sites that ask for a password
   (kept only until WinDM closes).
 - **Browser add-on** for Edge and Chrome: downloads go to WinDM, and a **Download video** button appears on videos.
+- **Updates itself**: new versions download in the background and install when you restart or quit WinDM (never
+  during a download). Turn it off in Settings › About to only be told.
 - A native Windows 11 look (Fluent UI, Mica), dark and light themes.
 
 | Download video button | Download window |
@@ -47,6 +49,10 @@ Remove it from **Windows Settings › Apps › Installed apps › WinDM**. Your 
 WinDM has no accounts and sends nothing to its developers. For a download your browser hands over, the add-on gives
 WinDM that site's cookies, referrer and browser name, so the file downloads the way it would in the browser; WinDM
 keeps them encrypted with that download (Windows DPAPI) and deletes them when it's done.
+
+Once a day WinDM asks this repository's latest release whether there's a new version (a plain download of
+`latest.json` from GitHub; nothing about you is sent). Updates are signed, and WinDM installs only a file whose
+signature matches.
 
 ## Project layout
 

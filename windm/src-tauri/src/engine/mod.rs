@@ -228,6 +228,8 @@ pub const MAIN_QUEUE: &str = "main";
 pub struct Settings {
     pub download_dir: PathBuf,
     pub connections: usize,
+    /// Downloads › Connections per server (Round J): all downloads from one site share these (owner: 16).
+    pub connections_per_server: usize,
     pub max_concurrent: usize,
     /// Minutes a download keeps retrying after the network drops, then it
     /// pauses (owner, 2026-11-24, FEEDBACK #11).
@@ -363,6 +365,9 @@ pub struct Settings {
     pub torrent_peer_limit: usize,
     /// Advanced › Video tools › Update automatically (once a day, keeping the old copy to go back to).
     pub tools_auto_update: bool,
+    /// About › Update automatically (owner, 2026-11-30): new WinDM versions download in the background (on by
+    /// default); off = WinDM only says a new version is out (`appupdate.rs`).
+    pub app_auto_update: bool,
     /// Settings format version for one-time default changes (0 in files
     /// written before v0.8, so the migration below runs once).
     #[serde(default)]
@@ -374,6 +379,7 @@ impl Default for Settings {
         Self {
             download_dir: dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir),
             connections: DownloadOptions::default().max_connections,
+            connections_per_server: 16,
             max_concurrent: 3,
             retry_minutes: 5,
             category_folders: false,
@@ -459,6 +465,7 @@ impl Default for Settings {
             torrent_lsd: true,
             torrent_peer_limit: 500,
             tools_auto_update: true,
+            app_auto_update: true,
         }
     }
 }
@@ -470,6 +477,8 @@ pub struct Engine {
     settings: Mutex<Settings>,
     dirty: AtomicBool,
     limiter: Arc<windm_core::RateLimiter>,
+    /// Connections per server, shared by every file download, with the limits learned from sites (Round J).
+    servers: Arc<windm_core::ServerLimits>,
     tools_lock: tokio::sync::Mutex<()>,
     queues: Mutex<Vec<Queue>>,
     /// Last minute each queue's start/stop fired ("<queue>:<start|stop>" → "YYYY-MM-DD HH:MM").
@@ -534,8 +543,11 @@ const CHANGED: &str = "The file changed on the server: starting over";
 
 /// "Waiting for the network… trying again in N s" (FEEDBACK #45).
 fn is_waiting(stage: &str) -> bool {
-    stage.starts_with("Waiting for the network")
+    stage.starts_with("Waiting for the network") || stage == SERVER_BUSY
 }
+
+/// A download whose site's connections are all in use by other downloads (Round J).
+const SERVER_BUSY: &str = "Waiting for a free connection to this site";
 
 /// Deletes the unfinished part of a file download (in the hidden `.windm` folder) and its state.
 fn remove_part(path: &Path) {
@@ -828,6 +840,8 @@ impl Engine {
             tasks: Mutex::new(tasks),
             active: Mutex::new(HashMap::new()),
             limiter: Arc::new(windm_core::RateLimiter::new(0)),
+            // A site's learned limit is kept for a day, also after a restart (owner, Round J).
+            servers: windm_core::ServerLimits::new(settings.connections_per_server, Some(data_dir().join("server-limits.json")), Duration::from_secs(24 * 3600)),
             settings: Mutex::new(settings),
             dirty: AtomicBool::new(true),
             tools_lock: tokio::sync::Mutex::new(()),
@@ -1046,6 +1060,8 @@ impl Engine {
 
     pub fn set_settings(self: &Arc<Self>, mut s: Settings) {
         s.connections = s.connections.clamp(1, 32);
+        s.connections_per_server = s.connections_per_server.clamp(1, 64);
+        self.servers.set_default(s.connections_per_server);
         s.max_concurrent = s.max_concurrent.clamp(1, 50); // one limit for downloads and torrents, 1–50 (owner)
         s.server_wait_secs = s.server_wait_secs.clamp(5, 600);
         s.torrent_port = s.torrent_port.max(1024);
@@ -1436,6 +1452,17 @@ impl Engine {
         task
     }
 
+    /// Shows `SERVER_BUSY` while a download waits for one of its site's connections.
+    fn busy_hook(self: &Arc<Self>, id: &str) -> windm_core::OnBusy {
+        let (engine, id) = (self.clone(), id.to_string());
+        windm_core::OnBusy(Arc::new(move || {
+            engine.update(&id, |t| {
+                t.speed = 0.0;
+                t.stage = Some(SERVER_BUSY.into());
+            });
+        }))
+    }
+
     /// Shows "Waiting for the network… trying again in N s" while a dropped connection is retried (FEEDBACK #45).
     fn wait_hook(self: &Arc<Self>, id: &str) -> windm_core::OnWait {
         let (engine, id) = (self.clone(), id.to_string());
@@ -1477,6 +1504,12 @@ impl Engine {
     }
 
     /// A video or social download is running (other than `except`): yt-dlp / Deno are in use.
+    /// Any download (file, video or torrent) still downloading: an app update waits for it (owner: "never during a
+    /// download"). Seeding torrents don't count.
+    pub fn downloads_running(&self) -> bool {
+        self.tasks.locked().iter().any(|t| t.status == Status::Downloading)
+    }
+
     pub fn videos_running(&self, except: Option<&str>) -> bool {
         let active: Vec<String> = self.active.locked().keys().filter(|k| Some(k.as_str()) != except).cloned().collect();
         let tasks = self.tasks.locked();

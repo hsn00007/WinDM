@@ -10,7 +10,8 @@ import { Slider } from "@fluentui/react-components";
 import { getVersion } from "@tauri-apps/api/app";
 import { Spinner } from "./ui/Spinner";
 import { Switch } from "./ui/Toggles";
-import { api, AppState, Settings, type ToolCheck } from "./api";
+import { api, AppState, Settings, updateText, type AppUpdateState, type ToolCheck } from "./api";
+import { listen } from "@tauri-apps/api/event";
 import { pickFolder } from "./pages";
 import { ColorField, Field, NumberField, Option, Select, TimeField } from "./ui/Field";
 import { I, iconsAnimate, setIconsAnimate } from "./icons";
@@ -58,7 +59,7 @@ const OLD_PAGES: Record<string, PageId> = { after: "downloads" };
 type RowText = { page: PageId; sub?: SubId; title: string; desc?: string; words?: string };
 const ROWS = {
   // General
-  version: { page: "general", title: "WinDM", desc: "Updates come in a later version" },
+  version: { page: "general", title: "WinDM", desc: "Checks for a new version once a day", words: "update upgrade new version" },
   help: { page: "general", title: "Help", desc: "Learn how to use WinDM · the help page comes later" },
   folder: { page: "general", title: "Download folder", desc: "Where your downloads are saved" },
   exists: { page: "general", title: "If a file already exists", desc: "A file with the same name is already there" },
@@ -92,6 +93,7 @@ const ROWS = {
   // Downloads
   maxConcurrent: { page: "downloads", title: "Downloads at once", desc: "Others wait their turn", words: "limit same time parallel" },
   connections: { page: "downloads", title: "Connections per file", desc: "More is often faster. Too many can get you blocked", words: "parts segments threads" },
+  perServer: { page: "downloads", title: "Connections per server", desc: "Shared by all downloads from one site. Lowered by itself for sites that refuse more", words: "site host limit parts threads" },
   showWindow: { page: "downloads", title: "Show the download window", desc: "When a download starts" },
   showComplete: { page: "downloads", title: "Show “Download complete”", desc: "When a download finishes" },
   retry: { page: "downloads", title: "Keep trying for", desc: "Then the download pauses" },
@@ -157,7 +159,7 @@ const ROWS = {
   resetSettings: { page: "advanced", title: "Reset all settings", desc: "Your downloads stay", words: "default" },
   // About & privacy
   about: { page: "about", title: "WinDM", desc: "A download manager for Windows 11" },
-  appUpdates: { page: "about", title: "Update automatically", desc: "New versions download in the background · comes in a later version" },
+  appUpdates: { page: "about", title: "Update automatically", desc: "New versions download in the background and install when you restart WinDM. Off: WinDM only tells you", words: "update upgrade new version" },
   tour: { page: "about", title: "Welcome tour", desc: "See what WinDM can do · comes in a later version" },
   accounts: { page: "about", title: "No accounts", desc: "WinDM never asks you to sign in" },
   cookies: { page: "about", title: "Browser cookies", desc: "Used only to finish that one download" },
@@ -258,6 +260,14 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
   useEffect(() => setTypes(typesText), [typesText]); // the add-on's pop-up changed them
   const [busy, setBusy] = useState(false);
   const [toolNote, setToolNote] = useState("");
+  // Automatic app updates (owner, 2026-11-30): the version row shows where the update is.
+  const [upd, setUpd] = useState<AppUpdateState | null>(null);
+  useEffect(() => {
+    api.appUpdateState().then(setUpd, () => {});
+    const off = listen<AppUpdateState>("app-update", (e) => setUpd(e.payload));
+    return () => void off.then((f) => f());
+  }, []);
+  const updBusy = upd?.state === "checking" || upd?.state === "downloading" || upd?.state === "waiting";
   const [checks, setChecks] = useState<ToolCheck[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [animIcons, setAnimIcons] = useState(iconsAnimate);
@@ -374,9 +384,17 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
       <>
         <PageTitle>General</PageTitle>
         <Group>
-          {/* Owner, 2026-11-29: the update and help rows are built now, their features come later. */}
-          <R id="version" title={versionTitle}>
-            <Button disabled>Check for updates</Button>
+          {/* Owner, 2026-11-29: the help row is built now, its feature comes later. Updates: 2026-11-30. */}
+          <R id="version" title={versionTitle} desc={updateText(upd)}>
+            {upd?.state === "available" ? (
+              <Button onClick={() => api.appUpdateDownload()}>Download</Button>
+            ) : upd?.state === "ready" ? (
+              <Button onClick={() => api.appUpdateInstall()}>Restart now</Button>
+            ) : (
+              <Button disabled={updBusy} onClick={() => api.appUpdateCheck()}>
+                Check for updates
+              </Button>
+            )}
           </R>
           <R id="help">
             <Button disabled>Open</Button>
@@ -488,6 +506,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
           {/* One limit for files, videos, music and torrents (owner, 2026-11-28, docs/plans/limit-dialog.md). */}
           <R id="maxConcurrent">{num(st.maxConcurrent, 1, 50, (v) => ({ maxConcurrent: v }))}</R>
           <R id="connections">{num(st.connections, 1, 32, (v) => ({ connections: v }))}</R>
+          <R id="perServer">{num(st.connectionsPerServer ?? 16, 1, 64, (v) => ({ connectionsPerServer: v }))}</R>
         </Group>
         <Sub card>Windows</Sub>
         <Group>
@@ -746,9 +765,8 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <PageTitle>About & privacy</PageTitle>
         <Group>
           <R id="about" title={versionTitle} />
-          {/* Owner, 2026-11-29: built now, the features come later (updates need the license decision; the tour comes
-              with the onboarding). */}
-          <R id="appUpdates">{localSw(false, () => {}, true)}</R>
+          {/* Owner, 2026-11-29: the tour row is built now, the tour comes with the onboarding. */}
+          <R id="appUpdates">{sw(st.appAutoUpdate ?? true, (v) => ({ appAutoUpdate: v }))}</R>
           <R id="tour">
             <Button disabled>Show</Button>
           </R>

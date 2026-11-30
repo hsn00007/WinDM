@@ -197,8 +197,8 @@ pub enum Request {
         filename: Option<String>,
         directory: Option<String>,
         connections: Option<usize>,
-        /// What the browser knows about this download (owner, 2026-11-23: do what IDM /
-        /// Ghost Downloader do so everything downloads). Cookies go only to this download.
+        /// What the browser knows about this download (owner, 2026-11-23: do what other
+        /// download managers do so everything downloads). Cookies go only to this download.
         #[serde(default)]
         session: Option<BrowserSession>,
     },

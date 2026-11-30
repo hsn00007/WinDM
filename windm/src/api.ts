@@ -206,6 +206,8 @@ export const MAIN_QUEUE = "main";
 export interface Settings {
   downloadDir: string;
   connections: number;
+  /** Downloads › Connections per server: all downloads from one site share these (Round J). */
+  connectionsPerServer: number;
   maxConcurrent: number;
   retryMinutes: number;
   categoryFolders: boolean;
@@ -300,6 +302,8 @@ export interface Settings {
   torrentLsd: boolean;
   torrentPeerLimit: number;
   toolsAutoUpdate: boolean;
+  /** About › Update automatically (default on): new WinDM versions download in the background. */
+  appAutoUpdate: boolean;
   ytdlpUpdated: string;
 }
 
@@ -430,6 +434,10 @@ export const api = {
   describeLinks: (urls: string[]) => invoke<GrabbedLink[]>("describe_links", { urls }),
   installTools: (force: boolean) => invoke<ToolsStatus>("install_tools", { force }),
   checkTools: () => invoke<ToolCheck[]>("check_tools"),
+  appUpdateState: () => invoke<AppUpdateState>("app_update_state"),
+  appUpdateCheck: () => invoke("app_update_check"),
+  appUpdateDownload: () => invoke("app_update_download"),
+  appUpdateInstall: () => invoke("app_update_install"),
   torrentInspect: (src: string) => invoke<TorrentInfo>("torrent_inspect", { src }),
   addTorrent: (a: { src: string; name?: string; onlyFiles?: number[]; directory?: string; start: boolean }) => invoke<Task>("add_torrent", a),
   torrentFiles: (id: string) => invoke<TorrentFile[]>("torrent_files", { id }),
@@ -869,4 +877,37 @@ export interface FolderGrab {
   count: number;
   size: number;
   at: number;
+}
+
+/** Automatic app updates (`appupdate.rs`), also sent as the "app-update" event. */
+export type AppUpdateState =
+  | { state: "idle" }
+  | { state: "checking" }
+  | { state: "latest" }
+  | { state: "available"; version: string }
+  | { state: "downloading"; version: string; percent: number }
+  | { state: "ready"; version: string }
+  | { state: "waiting"; version: string }
+  | { state: "failed"; message: string };
+
+/** The update's state in a few words (Settings › General, under the version). */
+export function updateText(u: AppUpdateState | null): string | undefined {
+  switch (u?.state) {
+    case "checking":
+      return "Checking for updates…";
+    case "latest":
+      return "You have the latest version";
+    case "available":
+      return `WinDM ${u.version} is available`;
+    case "downloading":
+      return `Downloading WinDM ${u.version}… ${u.percent} %`;
+    case "ready":
+      return `WinDM ${u.version} is ready. It installs when you restart or quit WinDM`;
+    case "waiting":
+      return `WinDM ${u.version} installs when the downloads finish`;
+    case "failed":
+      return u.message;
+    default:
+      return undefined;
+  }
 }

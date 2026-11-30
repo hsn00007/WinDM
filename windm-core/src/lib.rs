@@ -3,10 +3,12 @@ pub mod error;
 pub mod ipc;
 pub mod limit;
 pub mod probe;
+pub mod servers;
 pub mod sparse;
 pub mod state;
 
-pub use download::{download, ready_to_play, DownloadOptions, DownloadOutcome, OnWait, ProgressTx};
+pub use download::{download, ready_to_play, DownloadOptions, DownloadOutcome, OnBusy, OnWait, ProgressTx};
+pub use servers::ServerLimits;
 pub use limit::RateLimiter;
 pub use error::{WindmError, Result};
 pub use probe::{probe, TargetInfo};

@@ -35,7 +35,7 @@ pub struct DownloadOptions {
     pub task_limiter: Option<Arc<crate::limit::RateLimiter>>,
     /// When a connection finishes its piece, split the largest piece still
     /// downloading and take its second half (dynamic re-splitting, like
-    /// Ghost Downloader / IDM), so every connection stays busy to the end.
+    /// other download managers do), so every connection stays busy to the end.
     pub dynamic_split: bool,
     /// How long a piece keeps retrying after its connection drops (VPN off,
     /// Wi-Fi gone) before the download pauses. Other errors (a 403, a disk
@@ -48,6 +48,11 @@ pub struct DownloadOptions {
     /// `PLAY_TAIL` bytes first (players read an MP4's index there), then take `IN_ORDER_CHUNK`-sized pieces from the
     /// front, so the start of the file fills up first. Can be switched on while the download runs.
     pub in_order: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Connections per server (Round J): every download from one site shares these, and a site that refuses more
+    /// gets a lower limit it keeps for a while. None = only `max_connections` counts.
+    pub servers: Option<Arc<crate::servers::ServerLimits>>,
+    /// Told when this download has no connection and waits for one of its site's to free up.
+    pub on_server_busy: Option<OnBusy>,
 }
 
 /// Size of one piece in start-first order: small, so the front fills up at the whole download's speed.
@@ -87,6 +92,16 @@ pub fn ready_to_play(state: &DownloadState) -> bool {
 #[derive(Clone)]
 pub struct OnWait(pub Arc<dyn Fn(Duration) + Send + Sync>);
 
+/// See `DownloadOptions::on_server_busy`.
+#[derive(Clone)]
+pub struct OnBusy(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for OnBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnBusy")
+    }
+}
+
 impl std::fmt::Debug for OnWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OnWait")
@@ -106,6 +121,8 @@ impl Default for DownloadOptions {
             retry_for: Duration::from_secs(5 * 60),
             on_wait: None,
             in_order: None,
+            servers: None,
+            on_server_busy: None,
         }
     }
 }
@@ -139,7 +156,7 @@ pub async fn download(
     let mut existing = DownloadState::load(output_path)?;
 
     // Owner (FEEDBACK #46): a server that marks the file as a new version (Drive after some hours, a new link) but
-    // still has the same size keeps the downloaded bytes, like IDM. A different size means another file: the caller
+    // still has the same size keeps the downloaded bytes. A different size means another file: the caller
     // starts over (ContentChanged).
     if let Some(s) = existing.as_mut() {
         // A download under way that now gets a web page (Drive's "download limit" or virus-scan page, a sign-in
@@ -327,6 +344,23 @@ fn next_segment(segs: &LiveSegments, min_split: u64, split: bool, in_order: Opti
     Some(cut(&mut list, &victim, victim.pos() + remaining / 2, true))
 }
 
+/// A piece nobody works on is left (one given back after "too many requests").
+fn has_unclaimed(segs: &LiveSegments) -> bool {
+    segs.lock().unwrap().iter().any(|s| !s.claimed.load(Ordering::Relaxed) && s.remaining() > 0)
+}
+
+/// `next_segment` would find something: a piece nobody works on, or (splitting on) one big enough to share.
+fn has_work(segs: &LiveSegments, min_split: u64, split: bool) -> bool {
+    has_unclaimed(segs)
+        || (split
+            && segs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.end.load(Ordering::Relaxed) != u64::MAX)
+                .any(|s| s.remaining() >= min_split.max(2) * 2))
+}
+
 /// Splits `seg` at `at` (`seg.pos() < at <= seg.end`): `seg` keeps the bytes before `at`, a new piece (claimed or
 /// not) gets the rest.
 fn cut(list: &mut Vec<Arc<LiveSegment>>, seg: &LiveSegment, at: u64, claimed: bool) -> Arc<LiveSegment> {
@@ -412,9 +446,15 @@ async fn run_segments(
     // Connections working right now. One that gets "429 Too Many Requests" steps aside (gives its piece back and
     // waits) only while another is still working, so the download goes on with as many as the site allows.
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(workers));
+    // Connections per server: the site's shared connections, the ones this download holds, and a stop for workers
+    // still waiting for one when nothing is left to fetch.
+    let server = opts.servers.clone().zip(crate::servers::server_key(&state.url));
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let no_work = cancel.child_token();
 
     let mut tasks = JoinSet::new();
     for _ in 0..workers {
+        let (server, held, no_work) = (server.clone(), held.clone(), no_work.clone());
         let active = active.clone();
         let segs = segs.clone();
         let client = client.clone();
@@ -424,8 +464,68 @@ async fn run_segments(
         let cancel = cancel.clone();
         tasks.spawn(async move {
             while !cancel.is_cancelled() {
+                let permit = match &server {
+                    None => None,
+                    Some((pool, host)) => match pool.try_acquire(host) {
+                        Some(p) => Some(p),
+                        None => {
+                            // Don't wait for a connection that wouldn't get anything to do (the download would end
+                            // only when another download frees one).
+                            if !has_work(&segs, min_split, split) {
+                                no_work.cancel();
+                                break;
+                            }
+                            if held.load(Ordering::SeqCst) == 0 {
+                                if let Some(b) = &opts.on_server_busy {
+                                    (b.0)();
+                                }
+                            }
+                            let wait = pool.acquire(host);
+                            tokio::pin!(wait);
+                            tokio::select! {
+                                p = &mut wait => Some(p),
+                                _ = no_work.cancelled() => {
+                                    // Nothing left to fetch, unless a piece was given back meanwhile (a connection
+                                    // that stepped aside after "too many requests" comes back for it).
+                                    if !has_unclaimed(&segs) {
+                                        break;
+                                    }
+                                    // Recheck now and then: the piece may be taken back and finished meanwhile.
+                                    let got = loop {
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => break None,
+                                            p = &mut wait => break Some(p),
+                                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                                if !has_work(&segs, min_split, split) {
+                                                    break None;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    match got {
+                                        Some(p) => Some(p),
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    },
+                };
+                // The site refused a connection a moment ago: give it a second before asking again.
+                if let (Some(_), Some((pool, host))) = (&permit, &server) {
+                    if let Some(d) = pool.calm(host) {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(d) => {}
+                        }
+                    }
+                }
                 let in_order = order_total.filter(|_| opts.in_order.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)));
-                let Some(seg) = next_segment(&segs, min_split, split, in_order) else { break };
+                let Some(seg) = next_segment(&segs, min_split, split, in_order) else {
+                    no_work.cancel();
+                    break;
+                };
+                let _holding = permit.is_some().then(|| Held::new(&held));
                 let step_aside = run_segment(SegmentJob {
                     segs: segs.clone(),
                     in_order: opts.in_order.clone().filter(|_| order_total.is_some()),
@@ -436,11 +536,14 @@ async fn run_segments(
                     retries: opts.retries_per_segment,
                     retry_for: opts.retry_for,
                     on_wait: opts.on_wait.clone(),
+                    on_busy: opts.on_server_busy.clone(),
                     idle_timeout: opts.idle_timeout,
                     limiter: opts.rate_limiter.clone(),
                     task_limiter: opts.task_limiter.clone(),
                     cancel: cancel.clone(),
                     active: active.clone(),
+                    held: server.as_ref().map(|_| held.clone()),
+                    server: server.clone().zip(permit.map(std::sync::Mutex::new)).map(|((pool, host), p)| (pool, host, p)),
                 })
                 .await?;
                 if let Some(wait) = step_aside {
@@ -564,6 +667,43 @@ fn spawn_checkpoint_task(
     })
 }
 
+/// Counts the connections a download holds while alive (see `run_segments`).
+struct Held(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Held {
+    fn new(n: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n.clone())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a connection as getting data until dropped (connections per server learn from it).
+struct Streaming<'a>(Option<&'a std::sync::Mutex<crate::servers::ServerPermit>>);
+
+impl<'a> Streaming<'a> {
+    fn start(job: &'a SegmentJob) -> Self {
+        let p = job.server.as_ref().map(|(_, _, p)| p);
+        if let Some(p) = p {
+            p.lock().unwrap().streaming(true);
+        }
+        Self(p)
+    }
+}
+
+impl Drop for Streaming<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            p.lock().unwrap().streaming(false);
+        }
+    }
+}
+
 struct SegmentJob {
     segs: LiveSegments,
     in_order: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -574,11 +714,16 @@ struct SegmentJob {
     retries: u32,
     retry_for: Duration,
     on_wait: Option<OnWait>,
+    on_busy: Option<OnBusy>,
     idle_timeout: Duration,
     limiter: Option<Arc<crate::limit::RateLimiter>>,
     task_limiter: Option<Arc<crate::limit::RateLimiter>>,
     cancel: CancellationToken,
     active: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the site's connections this download holds (Round J; None without connections per server).
+    held: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// The site's shared connections, its key and the connection this piece holds (Round J).
+    server: Option<(Arc<crate::servers::ServerLimits>, String, std::sync::Mutex<crate::servers::ServerPermit>)>,
 }
 
 /// How long a connection that got "429 Too Many Requests" stays aside when the site doesn't say (Retry-After).
@@ -621,7 +766,13 @@ async fn run_segment(job: SegmentJob) -> Result<Option<Duration>> {
                 // The site limits connections (429): while another connection is working, give this piece back to
                 // the others and wait; the last one waits here and asks again, until `retry_for` with no new bytes.
                 if let WindmError::TooManyRequests(wait) = e {
-                    let others = job.active.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 1).then(|| n - 1)).is_ok();
+                    if let Some((pool, host, _)) = &job.server {
+                        pool.too_many(host);
+                    }
+                    // With connections per server, only connections that hold one of the site's count: workers still
+                    // waiting for one would otherwise make the only working connection step aside.
+                    let connected_others = job.held.as_ref().is_none_or(|h| h.load(Ordering::SeqCst) > 1);
+                    let others = connected_others && job.active.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 1).then(|| n - 1)).is_ok();
                     if others {
                         job.seg.claimed.store(false, Ordering::SeqCst);
                         return Ok(Some(wait.unwrap_or(STEP_ASIDE)));
@@ -631,8 +782,11 @@ async fn run_segment(job: SegmentJob) -> Result<Option<Duration>> {
                     }
                     limited += 1;
                     let backoff = wait.unwrap_or(Duration::from_secs(2u64.pow(limited.min(5)).min(30)));
-                    if let Some(w) = job.on_wait.as_ref() {
-                        (w.0)(backoff);
+                    // The site is busy, not the network (Round J says so when it knows the site).
+                    match (job.on_busy.as_ref(), job.on_wait.as_ref()) {
+                        (Some(b), _) => (b.0)(),
+                        (None, Some(w)) => (w.0)(backoff),
+                        _ => {}
                     }
                     tokio::select! {
                         _ = job.cancel.cancelled() => return Ok(None),
@@ -721,6 +875,7 @@ async fn download_range_once(job: &SegmentJob) -> Result<()> {
     // download ended as "the site sent a web page" (FEEDBACK #175).
     // (Only when its first bytes really are a page: some servers label real files text/html.)
     let mut check_page = crate::probe::is_html_type(resp.headers()) && !crate::probe::saves_a_page(&job.output_path);
+    let _streaming = Streaming::start(job);
 
     let mut file = File::options().write(true).open(&job.output_path).await?;
     file.seek(std::io::SeekFrom::Start(current_start)).await?;

@@ -3,6 +3,7 @@
 use crate::lock::Lock;
 mod keepactive;
 mod accent;
+mod appupdate;
 mod aria2;
 mod cdp;
 mod commands;
@@ -371,6 +372,8 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(appupdate::AppUpdate::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -386,6 +389,7 @@ fn main() {
             let engine = engine::Engine::new(app.handle().clone());
             // Activity (owner, #144): WinDM and Windows versions and the tools, once at start.
             tauri::async_runtime::spawn(errors::note_start(app.handle().clone()));
+            appupdate::start(app.handle().clone());
             control::spawn(engine.clone());
             // Started by a magnet link / .torrent file: open it once the window is ready.
             if let Some(t) = torrent_arg(&std::env::args().collect::<Vec<_>>()) {
@@ -485,6 +489,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             errors::error_log,
+            appupdate::app_update_state, appupdate::app_update_check, appupdate::app_update_download, appupdate::app_update_install,
             commands::tasks::missing_files,
             errors::log_error,
             errors::clear_errors, errors::delete_log_entries, errors::activity_log, errors::clear_activity, errors::export_log,
@@ -535,8 +540,14 @@ fn main() {
             commands::tasks::file_icon,
             commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::play_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running WinDM");
+        .build(tauri::generate_context!())
+        .expect("error while running WinDM")
+        .run(|app, event| {
+            // A downloaded update installs as WinDM quits (owner: "Later" = install when I quit).
+            if let tauri::RunEvent::Exit = event {
+                appupdate::on_exit(app);
+            }
+        });
 }
 
 /// A #RRGGBB color that reads as light (relative luminance above 0.4).

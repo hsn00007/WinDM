@@ -20,6 +20,8 @@ impl Engine {
         opts.task_limiter = Some(self.task_limiter(&task));
         opts.on_wait = Some(self.wait_hook(&id));
         opts.in_order = Some(self.order_flag(&id)); // Play while downloading
+        opts.servers = Some(self.servers.clone());
+        opts.on_server_busy = Some(self.busy_hook(&id));
 
         let result = match task.path.parent().map(std::fs::create_dir_all).transpose() {
             Err(e) => Err(format!("Couldn't create the folder: {e}")),
@@ -258,11 +260,14 @@ impl Engine {
         opts.rate_limiter = Some(self.limiter.clone());
         opts.task_limiter = Some(self.task_limiter(task));
         opts.on_wait = Some(self.wait_hook(&id));
+        opts.servers = Some(self.servers.clone());
+        opts.on_server_busy = Some(self.busy_hook(&id));
         let mut before = 0u64; // bytes of the files already finished
         let planned = task.total.filter(|&p| p > 0);
         for (i, (f, path)) in files.iter().enumerate() {
             let url = f["url"].as_str()?;
             let later: u64 = files[i + 1..].iter().filter_map(|(g, _)| size_of(g)).sum();
+            let later_unknown = files[i + 1..].iter().any(|(g, _)| size_of(g).is_none());
             let state = DownloadState::state_path_for(path);
             if path.exists() && !state.exists() {
                 before += path.metadata().map(|m| m.len()).unwrap_or(0); // finished in an earlier run
@@ -283,8 +288,8 @@ impl Engine {
                 while rx.changed().await.is_ok() {
                     let (done, total) = *rx.borrow();
                     let done = before + done;
-                    // The picker's size, one bar over both files (v1.8 test #62).
-                    let total = planned.map(|p| p.max(done)).or(total.map(|t| before + t + later));
+                    // One bar over both files (v1.8 test #62), with the server's real size (2026-11-30).
+                    let total = video_total(done, before, total, later, later_unknown, planned);
                     let now = Instant::now();
                     let speed = match last {
                         Some((t0, d0)) if now.duration_since(t0) >= Duration::from_millis(500) => {
@@ -543,4 +548,51 @@ pub(crate) fn plain_error(e: &windm_core::WindmError, retry_for: Duration) -> St
         other => return other.to_string(),
     };
     format!("{plain}\n{e}")
+}
+
+/// The size shown for a video downloaded as plain files (`run_video_direct`): the files already done (`before`) + the
+/// current file's size from its server (`file_total`) + the later files' sizes from the lookup (`later`). The
+/// picker's estimate (`planned`) is only used where a size is unknown, and never below what's known or downloaded.
+/// Before 2026-11-30 the estimate always won: a too-low one (YouTube said 61.5 MB for a 91.2 MB file) made the row
+/// show 100 % with the size growing with every byte.
+fn video_total(done: u64, before: u64, file_total: Option<u64>, later: u64, later_unknown: bool, planned: Option<u64>) -> Option<u64> {
+    match file_total {
+        Some(t) => {
+            let known = before + t + later;
+            Some(if later_unknown { planned.map_or(known, |p| p.max(known)) } else { known }.max(done))
+        }
+        None => planned.map(|p| p.max(done)),
+    }
+}
+
+#[cfg(test)]
+mod video_total_tests {
+    use super::video_total;
+    const MB: u64 = 1_000_000;
+
+    #[test]
+    fn the_servers_size_wins_over_a_low_estimate() {
+        // Owner's 360p video, 2026-11-30: YouTube estimated 61.5 MB, the server's file is 91.2 MB, 81 MB done.
+        // Before the fix the row showed "81 MB, 100 %" and grew with every byte.
+        assert_eq!(video_total(81 * MB, 0, Some(91_207_792), 0, false, Some(61_500_000)), Some(91_207_792));
+    }
+
+    #[test]
+    fn video_and_sound_add_up() {
+        // Video file done (40 MB), sound file 5 MB of 10 MB: one bar over both.
+        assert_eq!(video_total(45 * MB, 40 * MB, Some(10 * MB), 0, false, Some(48 * MB)), Some(50 * MB));
+        // While the video downloads, the sound file's size (from the picker) is added.
+        assert_eq!(video_total(5 * MB, 0, Some(40 * MB), 10 * MB, false, Some(48 * MB)), Some(50 * MB));
+    }
+
+    #[test]
+    fn the_estimate_helps_only_when_a_size_is_unknown() {
+        // The server doesn't say the size: the picker's estimate, never below what's downloaded.
+        assert_eq!(video_total(5 * MB, 0, None, 0, false, Some(48 * MB)), Some(48 * MB));
+        assert_eq!(video_total(60 * MB, 0, None, 0, false, Some(48 * MB)), Some(60 * MB));
+        // The sound file's size is unknown: the estimate covers it, but never below the real sizes known so far.
+        assert_eq!(video_total(5 * MB, 0, Some(40 * MB), 0, true, Some(48 * MB)), Some(48 * MB));
+        assert_eq!(video_total(5 * MB, 0, Some(40 * MB), 0, true, Some(30 * MB)), Some(40 * MB));
+        assert_eq!(video_total(5 * MB, 0, None, 0, false, None), None);
+    }
 }
