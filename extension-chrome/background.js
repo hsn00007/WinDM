@@ -1,0 +1,817 @@
+// WinDM browser integration (Chrome and Edge, Manifest V3). Like IDM's:
+// - takes over the browser's downloads (segmented, resumable in WinDM),
+// - "Download with WinDM" button on videos (content.js) and right-click menu,
+// - "Download all links" / "Download selected links" (WinDM shows a checklist),
+// - lists the videos and HLS/DASH streams a page plays (popup + badge count),
+// - take-over rules (size, file types, excluded sites; hold Alt to skip),
+// - SVG grabber (popup) and Save GIF/sticker (hover button, right-click),
+// - Instagram reels saved from the video the page plays (no login),
+// - magnet / .torrent links go to WinDM's torrents.
+// Talks to WinDM through the native messaging host (windm-nmhost), which the
+// WinDM installer registers and which starts WinDM if it isn't running.
+// No accounts and no logins (owner's rule: WinDM is standalone).
+// Original implementation against Chrome's public extensions APIs.
+
+const NATIVE_HOST_ID = "com.windm.host";
+
+/** @type {chrome.runtime.Port | null} */
+let hostPort = null;
+
+/** In-memory mirror of active/recent downloads, persisted to storage.local
+ *  on every change so the popup (and a restarted service worker) can read it. */
+let downloads = {};
+
+async function loadDownloadsFromStorage() {
+  const { downloads: stored } = await chrome.storage.local.get("downloads");
+  downloads = stored || {};
+}
+
+function saveDownloadsToStorage() {
+  chrome.storage.local.set({ downloads });
+}
+
+function connectToHost() {
+  if (hostPort) return hostPort;
+  console.log("windm: connecting to native host", NATIVE_HOST_ID);
+  hostPort = chrome.runtime.connectNative(NATIVE_HOST_ID);
+  hostPort.onMessage.addListener((msg) => {
+    console.log("windm: host message", JSON.stringify(msg));
+    handleHostMessage(msg);
+  });
+  hostPort.onDisconnect.addListener(() => {
+    const err = chrome.runtime.lastError;
+    console.warn("windm: host disconnected", err && err.message);
+    hostPort = null;
+    for (const id of Object.keys(handoff)) {
+      handoff[id](false);
+      delete handoff[id];
+    }
+    if (pingWaiter) pingWaiter(false);
+  });
+  return hostPort;
+}
+
+/** Replies to one-shot requests (grab), keyed by request id. */
+const pending = {};
+
+function request(msg, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    pending[msg.id] = resolve;
+    connectToHost().postMessage(msg);
+    setTimeout(() => {
+      if (pending[msg.id]) {
+        delete pending[msg.id];
+        resolve({ type: "error", message: "WinDM didn't answer. Is it running?" });
+      }
+    }, timeoutMs);
+  });
+}
+
+/**
+ * A video's qualities. If YouTube shows its bot check, WinDM answers
+ * "needs_cookies" (only when its setting allows it): then, and only then,
+ * youtube.com's cookies from this browser are sent for this one video (logged
+ * in or not; never other sites, never kept). Owner's one exception to "no cookies".
+ */
+const ytCookiesFor = {};
+async function videoFormats(url) {
+  // A lookup started early for this page (below) is reused instead of running yt-dlp twice.
+  const early = prefetch.running && prefetch.running.url === url ? await prefetch.running.done : null;
+  const first = early && early.type === "formats" ? early : await request({ type: "formats", id: nextId(), url }, 130000);
+  if (!first || first.type !== "needs_cookies") return first;
+  const cookies = await youtubeCookies();
+  if (!cookies) return { type: "error", message: "YouTube wants to check this network. Try again later or on another network." };
+  const second = await request({ type: "formats", id: nextId(), url, cookies }, 130000);
+  if (second && second.type === "formats") ytCookiesFor[url] = cookies;
+  return second;
+}
+
+/** The qualities of a stream the page played (Round F), asked the way the page asked for it. */
+async function streamFormats(m) {
+  const cookies = await cookiesFor(m.url);
+  return request({ type: "formats", id: nextId(), url: m.url, cookies, referer: m.referer || null, user_agent: m.ua || null }, 130000);
+}
+
+/**
+ * Early quality lookup (owner, 2026-11-24, FEEDBACK #1): when a video page opens or a video is
+ * hovered, WinDM looks up its qualities and keeps them 30 minutes, so the menu is usually ready
+ * at the click. One at a time; while one runs, only the newest page waits. Never sends cookies.
+ */
+const prefetch = { running: null, next: null };
+function prefetchFormats(url) {
+  if (prefetch.running) {
+    if (prefetch.running.url !== url) prefetch.next = url;
+    return;
+  }
+  const done = request({ type: "formats", id: nextId(), url, early: true }, 130000).catch(() => null);
+  prefetch.running = { url, done };
+  done.then(() => {
+    prefetch.running = null;
+    const next = prefetch.next;
+    prefetch.next = null;
+    if (next) prefetchFormats(next);
+  });
+}
+
+/** youtube.com cookies only, as a Netscape cookies.txt text. */
+async function youtubeCookies() {
+  if (!chrome.cookies) return null;
+  const all = await chrome.cookies.getAll({ domain: "youtube.com" });
+  return netscape(all.filter((c) => c.domain === "youtube.com" || c.domain.endsWith(".youtube.com")));
+}
+
+/** The cookies the browser would send with this one link (a stream the page plays, Round F; owner's rule 2026-11-23:
+ *  a download handed to WinDM may take its site's cookies along). */
+async function cookiesFor(url) {
+  if (!chrome.cookies) return null;
+  return netscape(await chrome.cookies.getAll({ url }).catch(() => []));
+}
+
+function netscape(cookies) {
+  const lines = cookies
+    .map((c) =>
+      [
+        c.hostOnly || c.domain.startsWith(".") ? c.domain : "." + c.domain,
+        c.hostOnly ? "FALSE" : "TRUE",
+        c.path,
+        c.secure ? "TRUE" : "FALSE",
+        c.expirationDate ? Math.floor(c.expirationDate) : 0,
+        c.name,
+        c.value,
+      ].join("\t"),
+    );
+  return lines.length ? "# Netscape HTTP Cookie File\n" + lines.join("\n") + "\n" : null;
+}
+
+/** The popup asks whether WinDM can be reached. */
+let pingWaiter = null;
+function ping() {
+  return new Promise((resolve) => {
+    pingWaiter = (ok) => {
+      pingWaiter = null;
+      resolve(ok);
+    };
+    try {
+      connectToHost().postMessage({ type: "ping" });
+    } catch {
+      pingWaiter(false);
+    }
+    setTimeout(() => pingWaiter && pingWaiter(false), 3000);
+  });
+}
+
+function handleHostMessage(msg) {
+  if (msg.type === "pong") {
+    if (pingWaiter) pingWaiter(true);
+    return;
+  }
+  const id = msg.id;
+  if (pending[id]) {
+    pending[id](msg);
+    delete pending[id];
+    return;
+  }
+  switch (msg.type) {
+    case "started":
+      if (handoff[id]) {
+        handoff[id](true);
+        delete handoff[id];
+      }
+      downloads[id] = { ...downloads[id], state: "downloading", totalSize: msg.total_size, downloaded: 0 };
+      break;
+    case "progress":
+      if (downloads[id]) {
+        downloads[id].downloaded = msg.downloaded;
+        downloads[id].totalSize = msg.total_size;
+      }
+      break;
+    case "completed":
+      if (downloads[id]) {
+        downloads[id].state = "completed";
+        downloads[id].path = msg.path;
+      }
+      break;
+    case "paused":
+      if (downloads[id]) downloads[id].state = "paused";
+      break;
+    case "error":
+      if (handoff[id]) {
+        handoff[id](false);
+        delete handoff[id];
+      }
+      if (downloads[id]) {
+        downloads[id].state = "error";
+        downloads[id].error = msg.message;
+      }
+      break;
+    default:
+      return;
+  }
+  saveDownloadsToStorage();
+}
+
+function nextId() {
+  return `d${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+}
+
+/** Hand a URL off to WinDM instead of letting the browser download it itself. */
+/**
+ * What the browser knows about a download it hands over, so WinDM can download it the way the
+ * browser would (owner, 2026-11-23: "do what IDM and Ghost Downloader do"): the final file name,
+ * size and type, the page it came from, the browser's identity and that link's cookies.
+ * The cookies go only to WinDM, only for this download; WinDM keeps them encrypted.
+ */
+async function browserSession(item, url) {
+  let found = item;
+  for (let i = 0; i < 10 && !(found.filename && found.totalBytes > 0); i++) {
+    await new Promise((r) => setTimeout(r, 300));
+    const [again] = await chrome.downloads.search({ id: item.id });
+    if (again) found = again;
+  }
+  let cookie = null;
+  try {
+    const all = await chrome.cookies.getAll({ url });
+    if (all.length) cookie = all.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch {
+    /* no cookies */
+  }
+  const name = (found.filename || "").split(/[\\/]/).pop() || null;
+  return {
+    name,
+    session: {
+      cookie,
+      referrer: found.referrer || item.referrer || null,
+      user_agent: navigator.userAgent,
+      size: found.totalBytes > 0 ? found.totalBytes : found.fileSize > 0 ? found.fileSize : null,
+      mime: found.mime || item.mime || null,
+    },
+  };
+}
+
+function captureDownload(url, suggestedFilename, session) {
+  const id = nextId();
+  downloads[id] = {
+    id,
+    url,
+    filename: suggestedFilename || null,
+    state: "starting",
+    downloaded: 0,
+    totalSize: null,
+    startedAt: Date.now(),
+  };
+  saveDownloadsToStorage();
+
+  console.log("windm: capturing download", id, url);
+  connectToHost().postMessage({
+    type: "download",
+    id,
+    url,
+    filename: suggestedFilename || null,
+    directory: null, // let the host default to the OS downloads folder
+    connections: null, // let the host use its own default
+    session: session || null,
+  });
+  return id;
+}
+
+/** Browser downloads WinDM is taking over: WinDM request id → callback(ok). */
+const handoff = {};
+
+// ---- Take-over rules (popup): smallest size, only some file types, never on
+// some sites; holding Alt while clicking a link lets the browser download it.
+
+const DEFAULT_RULES = { minSizeKB: 0, types: "", exclude: "" };
+let bypassUntil = 0;
+
+function listOf(text) {
+  return String(text || "")
+    .split(/[\s,;]+/)
+    .map((x) => x.trim().toLowerCase().replace(/^\*?\./, ""))
+    .filter(Boolean);
+}
+
+function hostOf(u) {
+  try {
+    return new URL(u).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** Why the browser keeps this download, or null if WinDM should take it. */
+function keepInBrowser(item, url, rules) {
+  if (Date.now() < bypassUntil) {
+    bypassUntil = 0;
+    return "Alt was held";
+  }
+  const sites = listOf(rules.exclude);
+  const hosts = [hostOf(url), hostOf(item.referrer || "")].filter(Boolean);
+  if (sites.some((s) => hosts.some((h) => h === s || h.endsWith("." + s)))) return "excluded site";
+  const types = listOf(rules.types);
+  const name = (item.filename || "").split(/[\\/]/).pop() || new URL(url).pathname.split("/").pop() || "";
+  const ext = (/\.([a-z0-9]{1,8})$/i.exec(name) || [])[1];
+  if (types.length && !(ext && types.includes(ext.toLowerCase()))) return "file type not in the list";
+  const size = item.totalBytes > 0 ? item.totalBytes : item.fileSize;
+  if (rules.minSizeKB > 0 && size > 0 && size < rules.minSizeKB * 1024) return "smaller than the minimum";
+  return null;
+}
+
+/** The same link arriving again within 10 seconds is ignored. */
+const sentAt = new Map();
+function recentlySent(url) {
+  const now = Date.now();
+  for (const [u, t] of sentAt) if (now - t > 10000) sentAt.delete(u);
+  if (sentAt.has(url)) return true;
+  sentAt.set(url, now);
+  return false;
+}
+
+// ---- The browser's own download pop-up (FEEDBACK #5, #21; owner 2026-11-26: hide it). While take-over is on,
+// Edge's pop-up stays off, so a download WinDM takes never flashes there first. A download the browser keeps
+// (rules, Alt+click, blob:, WinDM can't take it) turns it back on until no kept download is running.
+// https://developer.chrome.com/docs/extensions/reference/api/downloads#method-setUiOptions ("downloads.ui")
+const kept = new Set();
+function browserUi(on) {
+  if (chrome.downloads.setUiOptions) chrome.downloads.setUiOptions({ enabled: on }).catch(() => {});
+}
+async function syncBrowserUi() {
+  const { takeover = true } = await chrome.storage.local.get("takeover");
+  browserUi(!takeover || kept.size > 0);
+}
+function keepVisible(id) {
+  kept.add(id);
+  browserUi(true);
+}
+chrome.downloads.onChanged.addListener((d) => {
+  if (kept.has(d.id) && d.state && d.state.current !== "in_progress") {
+    kept.delete(d.id);
+    syncBrowserUi();
+  }
+});
+chrome.storage.onChanged.addListener((c, area) => area === "local" && c.takeover && syncBrowserUi());
+chrome.runtime.onStartup.addListener(syncBrowserUi);
+syncBrowserUi();
+
+// ---- Settings kept in WinDM (Settings › Browser, owner 2026-11-29): Send browser downloads to WinDM, Video button on
+// web pages, Sites to skip. WinDM is the source; the add-on keeps the last copy in storage (used when WinDM isn't
+// running). Asked at most every 30 s: at start, when a page loads (content.js) and when the pop-up opens.
+const browserLabel = (navigator.userAgentData && navigator.userAgentData.brands.some((b) => /Edge/i.test(b.brand))) || /Edg\//.test(navigator.userAgent) ? "Edge" : "Chrome";
+let prefsAt = 0;
+function storePrefs(reply) {
+  if (!reply || reply.type !== "prefs") return false;
+  return chrome.storage.local.get("rules").then(({ rules = DEFAULT_RULES }) =>
+    chrome.storage.local
+      .set({
+        takeover: reply.takeover,
+        videoButton: reply.video_button,
+        // Only these file types / Smallest file to take: in WinDM since 1.9.19 (an older WinDM doesn't send them).
+        rules: { ...rules, exclude: reply.skip_sites.join(" "), ...(Array.isArray(reply.types) ? { types: reply.types.join(", "), minSizeKB: reply.min_size_kb || 0 } : {}) },
+      })
+      .then(() => true)
+  );
+}
+async function syncPrefs(force) {
+  if (!force && Date.now() - prefsAt < 30000) return;
+  prefsAt = Date.now();
+  let reply = await request({ type: "prefs", id: nextId(), browser: browserLabel }, 4000);
+  if (!reply || reply.type !== "prefs") return;
+  // Once: what the pop-up had before WinDM kept these (its switch, a skip list typed there) goes over to WinDM, so the
+  // first sync doesn't replace the person's own choices with WinDM's defaults.
+  const { rules = DEFAULT_RULES, prefsMoved, rulesMoved, takeover = true } = await chrome.storage.local.get(["rules", "prefsMoved", "rulesMoved", "takeover"]);
+  // Once (1.9.19): the pop-up's file types and smallest size go over to WinDM, which keeps them from then on.
+  // Marked as moved only once WinDM has them, so a WinDM that closes in between can't wipe the pop-up's list.
+  if (!rulesMoved && Array.isArray(reply.types)) {
+    const change = {};
+    if (reply.types.length === 0 && listOf(rules.types).length > 0) change.types = listOf(rules.types);
+    if (!reply.min_size_kb && rules.minSizeKB > 0) change.min_size_kb = rules.minSizeKB;
+    if (Object.keys(change).length) {
+      const moved = await request({ type: "set_prefs", id: nextId(), ...change }, 4000);
+      if (!moved || moved.type !== "prefs") return;
+      reply = moved;
+    }
+    await chrome.storage.local.set({ rulesMoved: true });
+  }
+  if (!prefsMoved) {
+    await chrome.storage.local.set({ prefsMoved: true });
+    const change = {};
+    if (takeover !== reply.takeover) change.takeover = takeover;
+    if (reply.skip_sites.length === 0 && listOf(rules.exclude).length > 0) change.skip_sites = listOf(rules.exclude);
+    if (Object.keys(change).length) return storePrefs(await request({ type: "set_prefs", id: nextId(), ...change }, 4000));
+  }
+  await chrome.storage.local.set({ prefsMoved: true });
+  return storePrefs(reply);
+}
+/** The pop-up changed the switch or the skip list: WinDM keeps it (its answer is stored back). */
+async function setPrefs(change) {
+  return storePrefs(await request({ type: "set_prefs", id: nextId(), ...change }, 4000));
+}
+chrome.runtime.onStartup.addListener(() => syncPrefs(true));
+syncPrefs(true);
+
+chrome.downloads.onCreated.addListener(async (item) => {
+  const { takeover = true, rules = DEFAULT_RULES } = await chrome.storage.local.get(["takeover", "rules"]);
+  const url = item.finalUrl || item.url;
+  if (!takeover) return;
+  // Only a download that has just started. When the browser starts again it reports its old
+  // download history too; those must never be sent to WinDM (owner: 20-30 windows at once).
+  const started = Date.parse(item.startTime || "");
+  if (item.state !== "in_progress" || item.exists === false || !(started > 0) || Date.now() - started > 30000) return;
+  if (!/^https?:/i.test(url)) return keepVisible(item.id); // blob:, data: and file: stay in the browser
+  if (recentlySent(url)) return;
+  const keep = keepInBrowser(item, url, { ...DEFAULT_RULES, ...rules });
+  if (keep) {
+    keepVisible(item.id);
+    return console.log("windm: browser keeps download:", keep);
+  }
+  // Pause the browser's copy while WinDM answers: if WinDM can't take it,
+  // the browser simply continues, so nothing is ever lost.
+  chrome.downloads.pause(item.id, () => void chrome.runtime.lastError);
+  const handled = (ok) => {
+    if (ok) {
+      chrome.downloads.cancel(item.id, () => {
+        void chrome.runtime.lastError;
+        // A small file on a fast link can finish before the pause above (Edge add-on test 2026-11-29: a copy stayed
+        // in Downloads): WinDM has it, so the browser's finished copy goes.
+        chrome.downloads.search({ id: item.id }, (found) => {
+          void chrome.runtime.lastError;
+          const done = found && found[0] && found[0].state === "complete" && found[0].exists !== false;
+          const erase = () => chrome.downloads.erase({ id: item.id });
+          if (done) chrome.downloads.removeFile(item.id, () => (void chrome.runtime.lastError, erase()));
+          else erase();
+        });
+      });
+    } else {
+      keepVisible(item.id);
+      chrome.downloads.resume(item.id, () => void chrome.runtime.lastError);
+    }
+  };
+  if (item.mime === "application/x-bittorrent" || /\.torrent(\?|#|$)/i.test(url)) {
+    const reply = await grab(url, "torrent");
+    handled(reply.type === "accepted");
+  } else {
+    const { name, session } = await browserSession(item, url);
+    const id = captureDownload(url, name || (item.filename ? item.filename.split(/[\\/]/).pop() : null), session);
+    handoff[id] = handled;
+    setTimeout(() => {
+      if (handoff[id]) {
+        handoff[id](false);
+        delete handoff[id];
+      }
+    }, 20000);
+  }
+});
+
+// ---- Send a page with a video to WinDM (it opens its quality window)
+
+function grab(url, kind) {
+  return request({ type: "grab", id: nextId(), url, kind: kind || "video" });
+}
+
+// ---- Media on the page (videos, audio, HLS .m3u8 and DASH .mpd streams),
+// noticed from the responses the page loads; listed in the popup with a count
+// on the toolbar icon. Kept in session storage (the worker can sleep).
+
+const MEDIA_TYPES = /^(video\/|audio\/|application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+xml))/i;
+const SEGMENT = /\.(ts|m4s|m4f|cmfv|cmfa|vtt|webvtt)(\?|$)/i;
+
+function mediaKind(url, type) {
+  if (/\.m3u8(\?|$)/i.test(url) || /mpegurl/i.test(type)) return "HLS stream";
+  if (/\.mpd(\?|$)/i.test(url) || /dash\+xml/i.test(type)) return "DASH stream";
+  if (/^audio\//i.test(type)) return "Audio";
+  return "Video";
+}
+
+// Round F: the referrer and user agent the page sent with each request it made for media, so WinDM can ask for a
+// caught stream the same way (some video servers check them). Recent requests only, in memory.
+const sentHeaders = new Map();
+chrome.webRequest.onSendHeaders.addListener(
+  (d) => {
+    if (d.tabId < 0) return;
+    const h = (n) => ((d.requestHeaders || []).find((x) => x.name.toLowerCase() === n) || {}).value || "";
+    sentHeaders.delete(d.url);
+    sentHeaders.set(d.url, { referer: h("referer"), ua: h("user-agent") });
+    if (sentHeaders.size > 300) sentHeaders.delete(sentHeaders.keys().next().value);
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
+  ["requestHeaders", "extraHeaders"],
+);
+
+// Never DRM (owner): a stream list that names a DRM system (Widevine, PlayReady, FairPlay) or SAMPLE-AES, and a DASH
+// list with ContentProtection, are marked "drm"; WinDM never fetches keys or licences. A list that names other lists
+// (HLS master) is marked "master": it holds every quality.
+async function inspectStream(tabId, url) {
+  let text = "";
+  try {
+    const r = await fetch(url, { credentials: "include" });
+    if (!r.ok) return;
+    text = (await r.text()).slice(0, 200000);
+  } catch {
+    return;
+  }
+  const drm = /#EXT-X-(SESSION-)?KEY:[^\n]*(METHOD=SAMPLE-AES|KEYFORMAT="?(?!identity\b)[a-z])/i.test(text) || /<ContentProtection\b/i.test(text);
+  const master = /\.mpd(\?|$)/i.test(url) || /dash\+xml|<MPD\b/i.test(text) || /#EXT-X-STREAM-INF/i.test(text);
+  const key = `media_${tabId}`;
+  const { [key]: list = [] } = await chrome.storage.session.get(key);
+  const m = list.find((x) => x.url === url);
+  if (!m) return;
+  Object.assign(m, { drm, master });
+  await chrome.storage.session.set({ [key]: list });
+}
+
+async function addMedia(tabId, entry) {
+  const key = `media_${tabId}`;
+  const { [key]: list = [] } = await chrome.storage.session.get(key);
+  const id = entry.url.split("?")[0];
+  if (list.some((m) => m.url.split("?")[0] === id)) return false;
+  list.push(entry);
+  await chrome.storage.session.set({ [key]: list.slice(-30) });
+  chrome.action.setBadgeBackgroundColor({ tabId, color: "#0067c0" });
+  chrome.action.setBadgeText({ tabId, text: String(Math.min(list.length, 99)) });
+  return true;
+}
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (d) => {
+    if (d.tabId < 0 || d.statusCode >= 400) return;
+    const header = (n) => (d.responseHeaders || []).find((h) => h.name.toLowerCase() === n);
+    const type = (header("content-type") || {}).value || "";
+    const manifest = /\.(m3u8|mpd)(\?|$)/i.test(d.url);
+    if (!manifest && !MEDIA_TYPES.test(type)) return;
+    // YouTube is handled from the page address (Download video), and stream
+    // pieces aren't downloads on their own.
+    if (/(^|\.)googlevideo\.com$/i.test(hostOf(d.url)) || SEGMENT.test(d.url)) return;
+    if (IG_HOST.test(hostOf(d.url))) return; // Instagram tracks are handled below (video + sound together)
+    const range = /\/(\d+)$/.exec((header("content-range") || {}).value || "");
+    const size = range ? Number(range[1]) : Number((header("content-length") || {}).value || 0);
+    const kind = mediaKind(d.url, type);
+    if (!kind.includes("stream") && size > 0 && size < 512 * 1024) return; // short clips and pieces
+    const sent = sentHeaders.get(d.url) || {};
+    addMedia(d.tabId, { url: d.url, kind, size: kind.includes("stream") ? 0 : size, name: decodeURIComponent(new URL(d.url).pathname.split("/").pop() || "media"), referer: sent.referer || "", ua: sent.ua || "", at: Date.now() }).then(
+      // Once per stream: a live stream's list is asked for again every few seconds.
+      (added) => added && kind.includes("stream") && inspectStream(d.tabId, d.url),
+    );
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
+  ["responseHeaders"],
+);
+
+// ---- Instagram (no login): Instagram blocks yt-dlp for people who aren't
+// logged in, so on Instagram WinDM saves the reel the browser is playing. The
+// page plays it as two tracks (video, sound) from Instagram's video servers in
+// byte-range pieces; without the range parameters each link is the whole
+// track. WinDM downloads both and joins them with FFmpeg. No cookies are read.
+
+const IG_HOST = /(^|\.)(cdninstagram\.com|fbcdn\.net)$/i;
+
+function igTrack(rawUrl, headers) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!IG_HOST.test(u.hostname) || !/\.mp4$/i.test(u.pathname)) return null;
+  const start = Number(u.searchParams.get("bytestart") || 0);
+  u.searchParams.delete("bytestart");
+  u.searchParams.delete("byteend");
+  let tag = "";
+  try {
+    tag = atob(decodeURIComponent(u.searchParams.get("efg") || "").replace(/-/g, "+").replace(/_/g, "/"));
+  } catch {
+    /* no tag: decide by the content type */
+  }
+  const type = ((headers || []).find((h) => h.name.toLowerCase() === "content-type") || {}).value || "";
+  const audio = /audio/i.test(tag) || /^audio\//i.test(type);
+  const range = /\/(\d+)$/.exec(((headers || []).find((h) => h.name.toLowerCase() === "content-range") || {}).value || "");
+  // The tag names the reel ("xpv_asset_id"): the video and sound of one reel share it.
+  let asset = "";
+  try {
+    asset = String(JSON.parse(tag).xpv_asset_id || "");
+  } catch {
+    /* older tags: paired by time */
+  }
+  return { url: u.toString(), kind: audio ? "audio" : "video", size: range ? Number(range[1]) : 0, t: Date.now(), start, asset };
+}
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (d) => {
+    if (d.tabId < 0 || d.statusCode >= 400) return;
+    const track = igTrack(d.url, d.responseHeaders);
+    if (!track) return;
+    const key = `ig_${d.tabId}`;
+    chrome.storage.session.get(key).then((r) => {
+      const old = (r[key] || []).find((x) => x.url === track.url);
+      const list = (r[key] || []).filter((x) => x.url !== track.url);
+      // Instagram preloads the next reels (only their first piece); the reel on screen keeps
+      // asking for further pieces while it plays. Count both to tell them apart (owner: wrong reel).
+      list.push({ ...track, hits: (old ? old.hits : 0) + 1, maxStart: Math.max(old ? old.maxStart : 0, track.start), first: old ? old.first : track.t, size: track.size || (old ? old.size : 0) });
+      chrome.storage.session.set({ [key]: list.slice(-30) });
+    });
+  },
+  { urls: ["https://*.cdninstagram.com/*", "https://*.fbcdn.net/*"], types: ["media", "xmlhttprequest", "other"] },
+  ["responseHeaders"],
+);
+
+/**
+ * The reels the Instagram tab loaded, the one playing first. A reel is "playing" when its video
+ * track was asked for more than its first piece. `sure` is false when WinDM can't tell which reel is
+ * on screen: then the page shows thumbnails of the last few to pick from (owner).
+ */
+async function igStreams(tabId) {
+  const key = `ig_${tabId}`;
+  const list = (await chrome.storage.session.get(key))[key] || [];
+  const playing = (x) => x.hits >= 2 && x.maxStart > 0;
+  const videos = list.filter((x) => x.kind === "video").sort((a, b) => Number(playing(b)) - Number(playing(a)) || b.t - a.t);
+  const audios = list.filter((x) => x.kind === "audio");
+  const reels = videos.slice(0, 6).map((v) => {
+    const same = v.asset && audios.find((a) => a.asset === v.asset);
+    // no shared tag: the sound track that was busy at the same time
+    const near = audios.filter((a) => playing(a) === playing(v)).sort((a, b) => Math.abs(a.t - v.t) - Math.abs(b.t - v.t))[0];
+    return { video: v, audio: same || near || null, playing: playing(v) };
+  });
+  const sure = reels.length > 0 && reels[0].playing && !(reels[1] && reels[1].playing && Math.abs(reels[0].video.t - reels[1].video.t) < 2000);
+  return { video: reels[0] ? reels[0].video : null, audio: reels[0] ? reels[0].audio : null, reels, sure };
+}
+
+// A new page in the tab: start a new list (its main request comes before the media's).
+chrome.webRequest.onBeforeRequest.addListener(
+  (d) => {
+    if (d.tabId < 0) return;
+    chrome.storage.session.remove(`media_${d.tabId}`);
+    chrome.storage.session.remove(`ig_${d.tabId}`);
+    chrome.action.setBadgeText({ tabId: d.tabId, text: "" });
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] },
+);
+chrome.tabs.onRemoved.addListener((tabId) => chrome.storage.session.remove(`media_${tabId}`));
+
+// ---- Right-click menu
+
+chrome.runtime.onInstalled.addListener(() => {
+  // Pages already open keep the old content script, which can't reach this new copy (owner, v1.9.5 test #8): give
+  // them a fresh one (the old one steps aside, content.js). Browser pages and the store refuse; that's fine.
+  chrome.tabs.query({ url: ["http://*/*", "https://*/*"] }, (tabs) => {
+    for (const tab of tabs) chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ["content.js"] }).catch(() => {});
+  });
+  // The page readers too (Edge add-on test 2026-11-29: an X post opened before the update waited ~5 s for WinDM's
+  // own lookup instead of showing its qualities at once). YouTube's open video is read at once; X and Instagram see
+  // what loads from now on.
+  const readers = [
+    { file: "page-data.js", url: ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://x.com/*", "https://twitter.com/*", "https://mobile.x.com/*"] },
+    { file: "ig-page.js", url: ["https://www.instagram.com/*"] },
+  ];
+  for (const r of readers)
+    chrome.tabs.query({ url: r.url }, (tabs) => {
+      for (const tab of tabs) chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [r.file], world: "MAIN" }).catch(() => {});
+    });
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: "windm-link", title: "Download with WinDM", contexts: ["link", "image", "video", "audio"] });
+    chrome.contextMenus.create({ id: "windm-video", title: "Download video from this page with WinDM", contexts: ["page", "video"] });
+    chrome.contextMenus.create({ id: "windm-all", title: "Download all links with WinDM", contexts: ["page", "link"] });
+    chrome.contextMenus.create({ id: "windm-selected", title: "Download selected links with WinDM", contexts: ["selection"] });
+    chrome.contextMenus.create({ id: "windm-gif", title: "Save GIF/sticker with WinDM", contexts: ["image", "video"] });
+  });
+});
+
+// ---- GIFs & stickers: saved by WinDM into Downloads\GIFs & Stickers\<site>.
+
+function saveGif(url, page, name) {
+  return request({ type: "gif", id: nextId(), url, page, name: name || null });
+}
+
+// ---- SVG grabber: the page script collects the SVGs; .svg files it only
+// knows by address are fetched here (the extension may read any site, the
+// page script may not), then everything goes to WinDM's SVG grabber page.
+
+async function grabSvgs(tab) {
+  const found = await new Promise((resolve) =>
+    chrome.tabs.sendMessage(tab.id, { type: "collect_svgs" }, { frameId: 0 }, (r) => resolve(chrome.runtime.lastError ? null : r)),
+  );
+  if (!found) return { type: "error", message: "Reload the page once, then try again." };
+  const items = found.items.slice();
+  const queue = found.urls.slice();
+  const worker = async () => {
+    while (queue.length) {
+      const u = queue.shift();
+      try {
+        const res = await fetch(u.url, { credentials: "omit" });
+        const text = await res.text();
+        if (/<svg[\s>]/i.test(text) && text.length < 2_000_000) items.push({ name: u.name, svg: text.slice(text.indexOf("<svg")), source: u.source });
+      } catch {
+        /* unreachable file: skip it */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  if (items.length === 0) return { type: "error", message: "No SVGs found on this page." };
+  const reply = await request({ type: "svgs", id: nextId(), page: tab.url, title: tab.title || "", items });
+  return reply.type === "accepted" ? { type: "accepted", count: items.length } : reply;
+}
+
+/** Send the page's links (all, or only those in the selection) to WinDM's checklist. */
+function sendLinks(tab, frameId, selection) {
+  chrome.tabs.sendMessage(tab.id, { type: "collect_links", selection }, { frameId: frameId || 0 }, (reply) => {
+    if (chrome.runtime.lastError || !reply || !reply.links || reply.links.length === 0) return;
+    request({ type: "links", id: nextId(), page: tab.url, urls: reply.links.map((l) => l.url), names: reply.links.map((l) => l.name) });
+  });
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === "windm-link") {
+    const url = info.srcUrl || info.linkUrl;
+    if (url && /^magnet:/i.test(url)) grab(url, "torrent");
+    else if (url && /^https?:/.test(url)) captureDownload(url, null);
+  } else if (info.menuItemId === "windm-video") {
+    grab(info.frameUrl || info.pageUrl, "video");
+  } else if (info.menuItemId === "windm-gif" && info.srcUrl && /^https?:/i.test(info.srcUrl)) {
+    saveGif(info.srcUrl, info.pageUrl || (tab && tab.url) || "", null);
+  } else if ((info.menuItemId === "windm-all" || info.menuItemId === "windm-selected") && tab) {
+    sendLinks(tab, info.frameId, info.menuItemId === "windm-selected");
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message && message.type === "grab_page") {
+    grab(message.url, message.kind).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "prefetch_formats") {
+    prefetchFormats(message.url);
+    return false;
+  }
+  if (message && message.type === "video_formats") {
+    (message.referer !== undefined ? streamFormats(message) : videoFormats(message.url)).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "page_streams" && _sender.tab) {
+    // Round F: the streams and video files this tab loaded, newest first, for the Download video button on sites
+    // WinDM doesn't know by name; with the tab's title for the file name.
+    const key = `media_${_sender.tab.id}`;
+    chrome.storage.session.get(key).then((r) => sendResponse({ media: (r[key] || []).slice().reverse(), title: _sender.tab.title || "" }));
+    return true;
+  }
+  if (message && message.type === "save_gif") {
+    saveGif(message.url, message.page, message.name).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "grab_svgs" && message.tab) {
+    grabSvgs(message.tab).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "ig_streams" && _sender.tab) {
+    igStreams(_sender.tab.id).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "sync_prefs") {
+    syncPrefs(!!message.force).then(() => sendResponse(true), () => sendResponse(false));
+    return true;
+  }
+  if (message && message.type === "set_prefs") {
+    setPrefs(message.change || {}).then(sendResponse, () => sendResponse(false));
+    return true;
+  }
+  if (message && message.type === "video_download") {
+    // youtube.com cookies go along only if this video's qualities needed them; a caught stream takes its own site's.
+    const stream = message.referer !== undefined;
+    const cookies = stream ? null : ytCookiesFor[message.url] || null;
+    delete ytCookiesFor[message.url];
+    (stream ? cookiesFor(message.url) : Promise.resolve(cookies))
+      .then((c) =>
+        request({ type: "video", id: nextId(), url: message.url, quality: message.quality, title: message.title || null, thumbnail: message.thumbnail || null, site: message.site || null, label: message.label || null, size: message.size || null, streams: message.streams || [], cookies: c, ...(stream ? { referer: message.referer || null, user_agent: message.ua || null } : {}) }),
+      )
+      .then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "grab_video") {
+    grab(message.url, "video").then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "bypass") {
+    bypassUntil = Date.now() + 10000; // the next download (Alt+click) stays in the browser
+    return false;
+  }
+  if (message && message.type === "list_media") {
+    const key = `media_${message.tabId}`;
+    chrome.storage.session.get(key).then((r) => sendResponse({ media: r[key] || [] }));
+    return true;
+  }
+  if (message && message.type === "send_links" && message.tab) {
+    sendLinks(message.tab, 0, false);
+    return false;
+  }
+  if (message && message.type === "ping") {
+    ping().then((ok) => sendResponse({ ok }));
+    return true;
+  }
+  if (message && message.type === "list_downloads") {
+    sendResponse({ downloads });
+    return true;
+  }
+  if (message && message.type === "cancel_download" && message.id) {
+    connectToHost().postMessage({ type: "cancel", id: message.id });
+    return false;
+  }
+  return false;
+});
+
+loadDownloadsFromStorage();

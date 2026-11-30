@@ -1,0 +1,110 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>WinDM</title>
+  <style>
+    /* Figma "Extension pop-up · 340 px" (175060-11913), exact values; see docs/plans/phase-8.md. */
+    :root {
+      --frost: rgba(44, 44, 44, 0.98); --flyout-stroke: rgba(0, 0, 0, 0.2); --divider: rgba(255, 255, 255, 0.08);
+      --button: rgba(255, 255, 255, 0.06); --button-hover: rgba(255, 255, 255, 0.09); --box: rgba(255, 255, 255, 0.03);
+      --card-stroke: rgba(0, 0, 0, 0.1); --text2: rgba(255, 255, 255, 0.77); --text3: rgba(255, 255, 255, 0.53);
+      --accent: #76b9ed; --base: #202020; --field: rgba(255, 255, 255, 0.04);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: #2c2c2c; }
+    body { width: 340px; font: 400 13px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #fff; }
+    .card { background: var(--frost); border: 1px solid var(--flyout-stroke); display: flex; flex-direction: column; overflow: hidden; }
+    header { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--divider); }
+    header .logo { width: 24px; height: 24px; }
+    .who { display: flex; flex-direction: column; gap: 2px; }
+    .who b { font-size: 14px; font-weight: 600; }
+    .state { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text2); }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text3); }
+    .dot.on { background: #6ccb5f; } .dot.off { background: #ff99a4; }
+    .grow { flex: 1; min-width: 0; }
+    .icon-btn { all: unset; width: 32px; height: 32px; flex-shrink: 0; border-radius: 8px; background: var(--button); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+    .icon-btn:hover { background: var(--button-hover); }
+    .icon-btn:disabled { opacity: 0.4; cursor: default; }
+    .ico { width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .ico20 { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    main { display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 14px; }
+    h2 { margin: 0; padding: 2px 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text2); }
+    .box { background: var(--box); border: 1px solid var(--card-stroke); border-radius: 8px; padding: 4px; display: flex; flex-direction: column; }
+    .box > * + * { border-top: 1px solid var(--divider); }
+    .video { display: flex; align-items: center; gap: 10px; padding: 6px; }
+    .thumb { width: 56px; height: 32px; border-radius: 4px; flex-shrink: 0; object-fit: cover; background: var(--button); display: flex; align-items: center; justify-content: center; }
+    .lines { display: flex; flex-direction: column; gap: 1px; }
+    .name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { font-size: 11px; color: var(--text3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tool { display: flex; align-items: center; gap: 12px; padding: 8px 6px 8px 10px; }
+    .tool .t { font-size: 13px; }
+    .btn { all: unset; height: 28px; padding: 0 10px; border-radius: 8px; background: var(--button); font-size: 13px; line-height: 18px; display: flex; align-items: center; cursor: pointer; white-space: nowrap; }
+    .btn:hover { background: var(--button-hover); }
+    .btn:disabled { opacity: 0.4; cursor: default; }
+    .empty { padding: 8px 6px; font-size: 11px; color: var(--text3); }
+    footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; background: var(--base); border-top: 1px solid var(--divider); font-size: 11px; }
+    footer .grow { color: var(--text3); }
+    footer .msg { color: var(--text2); } footer .err { color: #ff99a4; }
+    .link { all: unset; color: var(--accent); cursor: pointer; white-space: nowrap; }
+    .link:hover { text-decoration: underline; }
+    /* "Change": take-over switch and rules (owner 2026-11-26: behind Change). */
+    .rule { display: flex; flex-direction: column; gap: 4px; padding: 8px 6px 8px 10px; font-size: 11px; color: var(--text3); }
+    .rule input { font: inherit; font-size: 13px; color: #fff; height: 28px; padding: 0 10px; background: var(--field); border: 1px solid var(--divider); border-radius: 8px; outline: none; }
+    .rule input:focus { border-color: var(--accent); }
+    .switch { position: relative; width: 40px; height: 20px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .track { position: absolute; inset: 0; border-radius: 10px; border: 1px solid rgba(255,255,255,0.6); cursor: pointer; transition: background 120ms; }
+    .track::after { content: ""; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: rgba(255,255,255,0.8); top: 3px; left: 4px; transition: left 120ms; }
+    .switch input:checked + .track { background: var(--accent); border-color: transparent; }
+    .switch input:checked + .track::after { left: 23px; background: #000; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <header>
+      <img class="logo" src="images/ui/logo.png" alt="" />
+      <div class="who"><b>WinDM</b><div class="state"><span class="dot" id="dot"></span><span id="statusText">Checking…</span></div></div>
+      <div class="grow"></div>
+      <button class="icon-btn" id="settings" title="WinDM Settings › Browser"><span class="ico"><img src="images/ui/settings.svg" alt="" /></span></button>
+      <button class="icon-btn" id="openApp" title="Open WinDM"><span class="ico"><img src="images/ui/open.svg" alt="" /></span></button>
+    </header>
+    <main id="mainView">
+      <h2 id="videosTitle">Videos on this page</h2>
+      <div class="box" id="videos"></div>
+      <h2>This page</h2>
+      <div class="box">
+        <div class="tool">
+          <span class="ico20"><img src="images/ui/svg.svg" alt="" /></span>
+          <div class="grow lines"><span class="t">SVGs</span><span class="sub">Icons and logos on this page</span></div>
+          <button class="btn" id="svgs">Grab SVGs</button>
+        </div>
+        <div class="tool">
+          <span class="ico20"><img src="images/ui/link.svg" alt="" /></span>
+          <div class="grow lines"><span class="t">Grab this page</span><span class="sub">Links, images, videos, PDF or PNG</span></div>
+          <button class="btn" id="grabPage">Grab page</button>
+        </div>
+      </div>
+    </main>
+    <main id="changeView" hidden>
+      <h2>Browser downloads</h2>
+      <div class="box">
+        <div class="tool">
+          <div class="grow lines"><span class="t">Take over browser downloads</span><span class="sub">Files download in WinDM, faster and resumable</span></div>
+          <label class="switch"><input type="checkbox" id="takeover" /><span class="track"></span></label>
+        </div>
+        <label class="rule">Smallest file to take (KB, 0 = any)<input type="number" id="minSize" min="0" step="100" /></label>
+        <label class="rule">Only these file types (empty = all)<input type="text" id="types" placeholder="zip, exe, mp4, pdf" /></label>
+        <label class="rule">Never on these sites<input type="text" id="exclude" placeholder="example.com" /></label>
+        <div class="empty">Hold Alt while clicking a link to let the browser download it.</div>
+      </div>
+    </main>
+    <footer>
+      <span class="grow" id="footText"></span>
+      <button class="link" id="change">Change</button>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

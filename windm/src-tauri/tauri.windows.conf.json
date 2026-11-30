@@ -1,0 +1,32 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/x86_64-pc-windows-gnu/release/windm-nmhost.exe": "windm-nmhost.exe",
+      "../../extension-chrome/manifest.json": "browser-extension/manifest.json",
+      "../../extension-chrome/background.js": "browser-extension/background.js",
+      "../../extension-chrome/content.js": "browser-extension/content.js",
+      "../../extension-chrome/ig-page.js": "browser-extension/ig-page.js",
+      "../../extension-chrome/page-data.js": "browser-extension/page-data.js",
+      "../../extension-chrome/images/ui/logo.png": "browser-extension/images/ui/logo.png",
+      "../../extension-chrome/images/ui/dot.svg": "browser-extension/images/ui/dot.svg",
+      "../../extension-chrome/images/ui/settings.svg": "browser-extension/images/ui/settings.svg",
+      "../../extension-chrome/images/ui/open.svg": "browser-extension/images/ui/open.svg",
+      "../../extension-chrome/images/ui/download.svg": "browser-extension/images/ui/download.svg",
+      "../../extension-chrome/images/ui/svg.svg": "browser-extension/images/ui/svg.svg",
+      "../../extension-chrome/images/ui/link.svg": "browser-extension/images/ui/link.svg",
+      "../../extension-chrome/images/ui/video.svg": "browser-extension/images/ui/video.svg",
+      "../../extension-chrome/images/ui/audio.svg": "browser-extension/images/ui/audio.svg",
+      "../../extension-chrome/popup.html": "browser-extension/popup.html",
+      "../../extension-chrome/popup.js": "browser-extension/popup.js",
+      "../../extension-chrome/images/icon16.png": "browser-extension/images/icon16.png",
+      "../../extension-chrome/images/icon32.png": "browser-extension/images/icon32.png",
+      "../../extension-chrome/images/icon48.png": "browser-extension/images/icon48.png",
+      "../../extension-chrome/images/icon128.png": "browser-extension/images/icon128.png"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  }
+}

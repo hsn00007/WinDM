@@ -1,0 +1,26 @@
+name: Build check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windm/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Frontend
+        working-directory: windm
+        run: npm ci && npm run build
+      - name: Engine tests
+        run: cargo test -p windm-core
+      - name: App tests
+        run: cargo test -p windm --bin windm

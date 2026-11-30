@@ -1,0 +1,4 @@
+/target
+windm/node_modules/
+windm/dist/
+extension-chrome/keys/*.pem

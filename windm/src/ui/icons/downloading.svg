@@ -1,0 +1,6 @@
+<!-- WinDM icon "downloading": Hugeicons duotone from the owner's Figma (UI kit (Copy)), normalized to 24x24. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g transform="translate(1.249 1.249) scale(1.5001 1.5001)"><g>
+<circle cx="7.16667" cy="7.16667" r="6.66667" fill="currentColor" fill-opacity="0.15"/>
+<circle cx="7.16667" cy="7.16667" r="6.66667" stroke="currentColor" stroke-opacity="0.773"/>
+<path vector-effect="non-scaling-stroke" d="M7.16667 4.5V7.16667L8.5 8.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" stroke-opacity="0.773"/>
+</g></g></svg>

@@ -1,0 +1,66 @@
+/* Thin, minimal scrollbars in the WinUI style (thumb = ControlStrongFillColorDefault, no arrows). */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+/* Hidden until the pointer comes near the scroll bar (owner, 2026-11-28; scrollnear.ts marks the list), then thin; a
+   little wider when pointed at itself (owner, #111 / Q3: Windows 11 style). */
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 5px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+[data-scroll-near]::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb:active { background-color: var(--windm-scroll-thumb, rgba(128, 128, 128, 0.5)); }
+::-webkit-scrollbar-thumb:hover { border-width: 2px; }
+
+/* Like a native app: dragging the mouse never selects page text (owner, FEEDBACK #90); text fields, and anything
+   marked .selectable (error messages), still can. */
+body { -webkit-user-select: none; user-select: none; }
+input, textarea, [contenteditable="true"], .selectable { -webkit-user-select: text; user-select: text; }
+
+/* Button labels stay on one line ("Download later", not two lines). */
+.fui-Button { white-space: nowrap; }
+
+/* Windows "Animation effects" off (prefers-reduced-motion): no sliding or scaling, only quick fades,
+   so changes stay visible (impeccable audit, docs/PRE_BUILD_REVIEW.md §1). */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* No keyboard focus box (owner, v1.9.8 test: a white box showed after a click + Ctrl / Tab, e.g. on the Error log
+   tabs). Covers Fluent's focus outline and Animate UI's (Tailwind) focus ring; shadows that aren't the ring stay. */
+*:focus-visible { outline: none !important; --tw-ring-shadow: 0 0 #0000 !important; --tw-ring-offset-shadow: 0 0 #0000 !important; }
+[data-fui-focus-visible] { outline: none !important; }
+[data-fui-focus-visible]::after, [data-fui-focus-within]::after { border-color: transparent !important; outline: none !important; }
+
+/* "Frosted surfaces" off (owner, Appearance page): dialogs, small windows and pop-ups solid, without blur. */
+/* Set on every element, not only the root (owner, v1.9.9 test #3): the main window's FluentProvider sets its own
+   --v2-frost (98 %) lower down, which won over the root's, so "off" stayed 2 % see-through with no blur. */
+:root[data-solid-surfaces], :root[data-solid-surfaces] * { --v2-frost: var(--windm-acrylic-fallback) !important; --windm-acrylic: var(--windm-acrylic-fallback) !important; }
+:root[data-solid-surfaces] *, :root[data-solid-surfaces] *::before { backdrop-filter: none !important; }
+
+/* Frosted theme (stored as "glass"): Mica shows on the window only. Panels, dialogs, menus and pop-ups are the nearly
+   solid frost of the Dark theme (owner, 2026-11-28: WebView2 can't blur over a see-through page, and a blurred page
+   behind dialogs only was not wanted). */
+/* The main window's pages show Mica (owner, 2026-11-28): the table header is see-through while its list is at the top
+   and gets the window's solid base color once the list is scrolled (scrollnear.ts sets data-scrolled), so rows don't
+   show behind the column names. Error log cards are see-through cards instead of the pop-up color. */
+:root[data-see-through] [data-sticky-head] { background-color: transparent; background-image: none; }
+:root[data-see-through] [data-scrolled] [data-sticky-head] { background-color: var(--windm-base); }
+:root[data-see-through] [data-errorlog-card]:not([data-selected]) { background-color: var(--v2-card); border-color: var(--v2-strokeCard); }
+
+/* Light mode (owner, 2026-11-28: Linear's colors): fields and the segmented switcher sit on white, so they get Linear's
+   1 px field line (--v2-fieldLine, transparent in dark themes) or they vanish. */
+:root:not(.dark) :is(.fui-Input, .fui-Textarea, .fui-SearchBox, .fui-SpinButton, [data-slot="select-trigger"], [data-slot="input"], textarea) {
+  box-shadow: inset 0 0 0 1px var(--v2-fieldLine);
+}
+:root:not(.dark) [role="tablist"] { box-shadow: inset 0 0 0 1px var(--v2-divider); }
+/* Speed box (Settings › Speed, owner 2026-11-28, design B): number + unit drop-down are one box, so the field line goes
+   around the box, not around each part. */
+:root:not(.dark) [data-speedbox] :is(.fui-SpinButton, [data-slot="select-trigger"]) { box-shadow: none; }
+:root:not(.dark) [data-speedbox] { box-shadow: inset 0 0 0 1px var(--v2-fieldLine); }

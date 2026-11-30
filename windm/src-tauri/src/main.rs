@@ -1,0 +1,560 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use crate::lock::Lock;
+mod keepactive;
+mod accent;
+mod aria2;
+mod cdp;
+mod commands;
+mod credentials;
+mod control;
+mod engine;
+mod fonts;
+mod notify;
+mod pcside;
+mod logfile;
+mod errors;
+mod grabber;
+mod links;
+mod lock;
+mod stats;
+mod icon;
+mod media;
+mod post;
+mod secure;
+mod site;
+mod spotify;
+mod tools;
+mod remote;
+mod torrent;
+
+use engine::Shared;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+
+/// A small window of its own (owner, v1.4 "dialogs first"): Download file / Download video /
+/// download progress. Windows' own title bar gives Minimize and Close; it can't be maximized.
+pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, width: f64, height: f64) {
+    // Window labels allow letters, digits, '-' and '_' (the extension's ids use '_').
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+    let label = format!("{kind}-{safe}");
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        bring_to_front(w);
+        return;
+    }
+    let settings = app.state::<Shared>().settings();
+    let theme = match settings.theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "system" => None,
+        // A Custom theme is light when its background is light (same rule as the page, theme.ts `customTheme`).
+        "custom" if light_color(&settings.custom_background) => Some(tauri::Theme::Light),
+        _ => Some(tauri::Theme::Dark),
+    };
+    let url = tauri::WebviewUrl::App(format!("index.html?w={kind}&id={safe}").into());
+    let builder = tauri::WebviewWindowBuilder::new(app, &label, url)
+        .title(title)
+        .inner_size(width, height)
+        .resizable(false)
+        .maximizable(false)
+        .theme(theme)
+        .center()
+        .focused(true)
+        .always_on_top(true);
+    // Small windows are solid in every theme (owner, 2026-11-28: Mica only on the main window; it turned gray whenever a
+    // flyout took the focus). Painted in the theme's base color from the first frame, so no see-through strip shows
+    // before the page draws.
+    let builder = builder.background_color(base_color(&settings));
+    // Hidden until its page has drawn and sized itself (owner, 2026-11-28: Add download flashed a faint outline, then a
+    // big empty box, then shrank). The page calls `window_ready`; if it can't, the window shows anyway after 1.5 s.
+    let builder = builder.visible(false);
+    if let Ok(w) = builder.build() {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if w.is_visible().is_ok_and(|v| !v) {
+                let _ = w.center();
+                let _ = w.show();
+                bring_to_front(w);
+            }
+        });
+    }
+}
+
+/// WinDM's main window with Settings open at `page` (the limit dialog's "Change download limit": "speed").
+#[tauri::command]
+fn open_settings_page(app: AppHandle, page: String) {
+    let _ = show_main(&app);
+    let _ = tauri::Emitter::emit(&app, "open-settings", page);
+}
+
+/// A small window's page has drawn itself at its size: show it, in front (see `open_small_window`).
+#[tauri::command]
+fn window_ready(window: tauri::WebviewWindow) {
+    if window.is_visible().is_ok_and(|v| !v) {
+        // Centered at its final size here, right before it shows (owner, 2026-11-28 late: the download window showed,
+        // then jumped to the middle: the page's own center() ran ~0.6 s after the window was shown).
+        let _ = window.center();
+        let _ = window.show();
+        bring_to_front(window);
+    }
+}
+
+/// FEEDBACK #9 / #20: Windows keeps a window that another program (the browser) is using in front of a new one.
+/// The small window opens "always on top", takes the focus, then becomes a normal window again.
+fn bring_to_front(w: tauri::WebviewWindow) {
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_focus();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+    });
+}
+
+/// What a small window shows (kept until the window is done).
+#[tauri::command]
+fn window_payload(engine: State<Shared>, id: String) -> Option<serde_json::Value> {
+    engine.window_payloads.locked().get(&id).cloned()
+}
+
+/// The Download audio window for a Spotify link (Figma 175043-10489 / -10614).
+// async: opening a window from a sync command deadlocks on Windows (Tauri docs, WebviewWindowBuilder::new;
+// v1.8 test #64: white window, app frozen).
+#[tauri::command]
+async fn open_spotify_window(app: AppHandle, engine: State<'_, Shared>, url: String) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = engine.sorted_dir("Music", &url);
+    engine.window_payloads.locked().insert(id.clone(), serde_json::json!({ "id": id, "url": url, "folder": folder }));
+    open_small_window(&app, "spotify", &id, "Download audio · WinDM", 580.0, 480.0);
+    Ok(())
+}
+
+/// The Download playlist window (Figma 175043-10780): a playlist link pasted in WinDM.
+// async: opening a window from a sync command deadlocks on Windows (Tauri docs, WebviewWindowBuilder::new;
+// v1.8 test #64: white window, app frozen).
+#[tauri::command]
+async fn open_playlist_window(app: AppHandle, engine: State<'_, Shared>, url: String) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = engine.sorted_dir("Video", &url);
+    let music = engine.sorted_dir("Music", &url);
+    engine.window_payloads.locked().insert(id.clone(), serde_json::json!({ "id": id, "url": url, "folder": folder, "musicFolder": music }));
+    open_small_window(&app, "playlist", &id, "Download playlist · WinDM", 640.0, 600.0);
+    Ok(())
+}
+
+/// The Download video window (Figma picker) for a video link pasted in WinDM (FEEDBACK #32).
+// async: opening a window from a sync command deadlocks on Windows (Tauri docs, WebviewWindowBuilder::new;
+// v1.8 test #64: white window, app frozen).
+#[tauri::command]
+async fn open_video_window(app: AppHandle, engine: State<'_, Shared>, url: String) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = engine.sorted_dir("Video", &url);
+    engine.window_payloads.locked().insert(id.clone(), serde_json::json!({ "id": id, "url": url, "quality": "best", "title": null, "thumbnail": null, "site": null, "label": null, "size": null, "folder": folder }));
+    open_small_window(&app, "video", &id, "Download video · WinDM", 580.0, 360.0);
+    Ok(())
+}
+
+/// The Add download window (owner, 2026-11-28, pop-ups plan part 1): a file link pasted in WinDM or + Add opens the
+/// same movable small window the browser's downloads use, instead of a dialog inside the main window.
+// async: opening a window from a sync command deadlocks on Windows (see open_spotify_window).
+#[tauri::command]
+async fn open_add_window(app: AppHandle, engine: State<'_, Shared>, url: String) -> Result<(), String> {
+    // + Add (no link) has one window only: clicking it again brings that window to the front (owner, 2026-11-28).
+    // A pasted link still opens a window of its own, like the browser's downloads.
+    let id = if url.is_empty() { "plus".to_string() } else { uuid::Uuid::new_v4().to_string() };
+    if url.is_empty() && app.get_webview_window("add-plus").is_some() {
+        open_small_window(&app, "add", &id, "Add download · WinDM", 580.0, 300.0);
+        return Ok(());
+    }
+    engine.window_payloads.locked().insert(id.clone(), serde_json::json!({ "id": id, "url": url }));
+    open_small_window(&app, "add", &id, "Add download · WinDM", 580.0, 300.0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_download_window(app: AppHandle, engine: State<'_, Shared>, id: String) -> Result<(), String> {
+    let name = engine.task(&id).map(|t| t.file_name).unwrap_or_default();
+    open_small_window(&app, "dl", &id, &format!("{name} · WinDM"), 460.0, 440.0);
+    Ok(())
+}
+
+/// A flyout of a small window (the download window's Speed) as a window of its own, so it can reach past the
+/// window's edges (owner, v1.8 test #55; Figma 175012-4758: under the button). Borderless, with Windows' Acrylic
+/// behind it; it closes itself when it loses the focus. A second call while it's open closes it.
+/// `x`, `y`: its top-left corner on the screen, in logical pixels. Async: building a window from a sync command
+/// deadlocks on Windows (v1.8 test #64).
+#[tauri::command]
+async fn open_flyout(app: AppHandle, window: tauri::WebviewWindow, kind: String, id: String, x: f64, y: f64, width: f64, height: f64, show: Option<bool>, top: Option<f64>) -> Result<bool, String> {
+    // show = false: build it hidden ahead of time, so a click only has to show it (owner, 2026-11-28: it was slow and
+    // sometimes needed two clicks, because every click built a new window).
+    let show = show.unwrap_or(true);
+    // Speed (#55), When done (owner, v1.9.2 #102) and the Download later queue list (owner, 2026-11-28 late: it was cut
+    // by the window's edge) open under their buttons as windows of their own.
+    let title = match kind.as_str() {
+        "speed" | "prespeed" => "Speed · WinDM",
+        "when" => "When done · WinDM",
+        "queues" => "Queues · WinDM",
+        _ => return Err("Unknown flyout".into()),
+    };
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+    let label = format!("fly-{kind}-{safe}");
+    if let Some(w) = app.get_webview_window(&label) {
+        if !show {
+            return Ok(false);
+        }
+        // One click closes an open flyout (owner, 2026-11-28: it took two). Clicking its button first takes the focus
+        // from the flyout, which hides it; that same click must not show it again.
+        if w.is_visible().unwrap_or(false) || hidden_just_now(&label) {
+            hide_flyout(&app, &w);
+            return Ok(false);
+        }
+        // Only one flyout per window: Speed closes when When done opens (owner, 2026-11-28).
+        hide_flyouts_of(&app, &safe);
+        // Built already: move it under the button (or wherever it fits whole, `flyout_pos`) and show it.
+        let (fw, fh) = w.outer_size().ok().zip(w.scale_factor().ok()).map(|(s, f)| (s.width as f64 / f, s.height as f64 / f)).unwrap_or((width, height));
+        let (px, py) = flyout_pos(&window, x, y, fw, fh, top);
+        let _ = w.set_position(tauri::LogicalPosition::new(px, py));
+        keepactive::hold(&window);
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(true);
+    }
+    if show {
+        hide_flyouts_of(&app, &safe);
+    }
+    let url = tauri::WebviewUrl::App(format!("index.html?w={kind}&id={safe}{}", if show { "&show=1" } else { "" }).into());
+    let builder = tauri::WebviewWindowBuilder::new(&app, &label, url)
+        .title(title)
+        .decorations(false)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .shadow(true)
+        .focused(true)
+        // Hidden until the page has drawn itself at its real size with the right theme (launch review M7: it used to
+        // show an empty Acrylic box, a spinner, then jump to its size).
+        .visible(false)
+        .inner_size(width, height)
+        .position(flyout_pos(&window, x, y, width, height, top).0, flyout_pos(&window, x, y, width, height, top).1)
+        .parent(&window)
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let builder = builder.transparent(true).effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Acrylic).build());
+    let fly = builder.build().map_err(|e| e.to_string())?;
+    // The download window keeps its see-through look while the flyout has the focus (#101).
+    keepactive::track(&window, &fly);
+    if !show {
+        return Ok(false);
+    }
+    keepactive::hold(&window);
+    // If the page can't show itself (an error in it), show it anyway after a moment, never an invisible window.
+    let late = fly.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if late.is_visible().is_ok_and(|v| !v) {
+            let _ = late.show();
+            let _ = late.set_focus();
+        }
+    });
+    Ok(true)
+}
+
+/// Where a flyout goes, so it's always whole on the screen, like Windows' own menus (owner, 2026-11-28 late: Speed
+/// was cut off at the bottom, then at the right edge, "for all the corners"): under its button (`below`), or above it
+/// (`top` = the button's top edge) when there's no room under it; if neither fits, as low as still fits. Left / right:
+/// moved in so it doesn't pass the screen's sides. Logical pixels; the work area (without the taskbar) of the screen
+/// the window is on.
+fn flyout_pos(owner: &tauri::WebviewWindow, x: f64, below: f64, width: f64, height: f64, top: Option<f64>) -> (f64, f64) {
+    let Ok(Some(m)) = owner.current_monitor() else { return (x, below) };
+    let f = m.scale_factor();
+    let a = m.work_area();
+    let (left, top_edge) = (a.position.x as f64 / f, a.position.y as f64 / f);
+    let (right, bottom) = (left + a.size.width as f64 / f, top_edge + a.size.height as f64 / f);
+    let y = if below + height <= bottom {
+        below
+    } else if let Some(t) = top.map(|t| t - 4.0 - height).filter(|&above| above >= top_edge) {
+        t
+    } else {
+        (bottom - height).max(top_edge)
+    };
+    let x = x.min(right - width).max(left);
+    (x, y)
+}
+
+/// When each flyout last hid itself (label → time), so the click on its button that caused it doesn't reopen it.
+static FLY_HIDDEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+
+fn hidden_just_now(label: &str) -> bool {
+    FLY_HIDDEN.get_or_init(Default::default).lock().map(|m| m.get(label).is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350))).unwrap_or(false)
+}
+
+/// Hides a flyout and tells its window (the button shows it closed): `flyout-hidden` with the flyout's label.
+fn hide_flyout(app: &AppHandle, w: &tauri::WebviewWindow) {
+    use tauri::Emitter;
+    if w.is_visible().unwrap_or(false) {
+        if let Ok(mut m) = FLY_HIDDEN.get_or_init(Default::default).lock() {
+            m.insert(w.label().to_string(), std::time::Instant::now());
+        }
+    }
+    let _ = w.hide();
+    let _ = app.emit("flyout-hidden", w.label().to_string());
+}
+
+/// Hides every flyout that belongs to the window with this id (Speed, When done, Speed before the start).
+fn hide_flyouts_of(app: &AppHandle, safe: &str) {
+    let end = format!("-{safe}");
+    for (label, w) in app.webview_windows() {
+        if label.starts_with("fly-") && label.ends_with(&end) && w.is_visible().unwrap_or(false) {
+            hide_flyout(app, &w);
+        }
+    }
+}
+
+/// A flyout lost the focus or got Esc: it hides (the flyout page calls this).
+#[tauri::command]
+fn flyout_done(app: AppHandle, window: tauri::WebviewWindow) {
+    hide_flyout(&app, &window);
+}
+
+/// A click anywhere else in the window closes its flyouts (owner, 2026-11-28).
+#[tauri::command]
+fn hide_flyouts(app: AppHandle, id: String) {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+    hide_flyouts_of(&app, &safe);
+}
+
+pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.unminimize()?;
+        w.show()?;
+        w.set_focus()?;
+    }
+    Ok(())
+}
+
+/// Opens the browser-extension folder the installer puts next to WinDM
+/// (for "Load unpacked" in Edge or Chrome) and returns its path.
+#[tauri::command]
+fn open_extension_folder(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let dir = app.path().resource_dir().map_err(|e| e.to_string())?.join("browser-extension");
+    if !dir.is_dir() {
+        return Err("The extension folder wasn't found next to WinDM.".into());
+    }
+    let _ = std::process::Command::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" }).arg(&dir).spawn();
+    Ok(dir.display().to_string())
+}
+
+// ------------------------------------------------------------ queues (IDM-style scheduler)
+
+/// Windows Settings > Apps > Default apps > WinDM (magnet links, .torrent files).
+#[tauri::command]
+fn open_default_apps() {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("explorer.exe").arg("ms-settings:defaultapps?registeredAppUser=WinDM").spawn();
+    }
+}
+
+/// A magnet link or .torrent file WinDM was started with (Windows "Open with"
+/// / protocol handler), handed to the window to open in Add torrent.
+fn torrent_arg(args: &[String]) -> Option<String> {
+    args.iter().skip(1).find(|a| a.starts_with("magnet:") || a.to_ascii_lowercase().ends_with(".torrent")).cloned()
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "windm=info".into()))
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let _ = show_main(app);
+            if let Some(t) = torrent_arg(&args) {
+                use tauri::Emitter;
+                let _ = app.emit("open-torrent", t);
+            }
+        }))
+        .setup(|app| {
+            errors::init();
+            let engine = engine::Engine::new(app.handle().clone());
+            // Activity (owner, #144): WinDM and Windows versions and the tools, once at start.
+            tauri::async_runtime::spawn(errors::note_start(app.handle().clone()));
+            control::spawn(engine.clone());
+            // Started by a magnet link / .torrent file: open it once the window is ready.
+            if let Some(t) = torrent_arg(&std::env::args().collect::<Vec<_>>()) {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    use tauri::Emitter;
+                    let _ = handle.emit("open-torrent", t);
+                });
+            }
+            // Started by Windows at sign-in (Settings › Start with Windows): stay in the tray.
+            if std::env::args().any(|a| a == pcside::TRAY_ARG) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+            // Keep the Run value pointing at this WinDM (it may have been installed somewhere else since).
+            if engine.settings().start_with_windows {
+                std::thread::spawn(|| pcside::set_start_with_windows(true));
+            }
+            let busy = engine.clone();
+            pcside::spawn_keep_awake(move || busy.settings().keep_awake && busy.tasks().iter().any(|t| t.status == engine::Status::Downloading));
+            let sweeper = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    sweeper.sweep_finished();
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
+            app.manage(engine);
+            aria2::apply(app.handle()); // aria2 RPC, when switched on (Round H); needs the engine managed
+
+            let show = MenuItem::with_id(app, "show", "Open WinDM", true, None::<&str>)?;
+            let pause = MenuItem::with_id(app, "pause_all", "Pause all", true, None::<&str>)?;
+            let resume = MenuItem::with_id(app, "resume_all", "Resume all", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit WinDM", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&show, &sep, &pause, &resume, &sep, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main").tooltip("WinDM").menu(&menu).show_menu_on_left_click(false);
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.on_menu_event(|app, event| {
+                let engine = app.state::<Shared>();
+                match event.id().as_ref() {
+                    "show" => {
+                        let _ = show_main(app);
+                    }
+                    "pause_all" => engine.pause_all(),
+                    "resume_all" => engine.resume_all(),
+                    "quit" => {
+                        engine.pause_all(); // checkpoints running downloads so they resume next time
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            app.exit(0);
+                        });
+                    }
+                    _ => {}
+                }
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    let _ = show_main(tray.app_handle());
+                }
+            })
+            .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps WinDM running in the tray (PRD §4).
+            // Small windows (Download file, download progress…) really close.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    // Settings › When you close the window: keep running in the tray (default) or exit.
+                    let exit = window.app_handle().try_state::<engine::Shared>().is_some_and(|e| e.settings().close_action == "exit");
+                    if exit {
+                        window.app_handle().exit(0);
+                    } else {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+            // A window that moves takes no open flyout along, so its flyout closes, like Windows' menus (owner,
+            // 2026-11-29: the When done flyout stayed behind where it had opened).
+            if let WindowEvent::Moved(_) = event {
+                if !window.label().starts_with("fly-") {
+                    let app = window.app_handle();
+                    for (label, w) in app.webview_windows() {
+                        if label.starts_with("fly-") && w.is_visible().unwrap_or(false) {
+                            hide_flyout(app, &w);
+                        }
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            errors::error_log,
+            commands::tasks::missing_files,
+            errors::log_error,
+            errors::clear_errors, errors::delete_log_entries, errors::activity_log, errors::clear_activity, errors::export_log,
+            commands::tasks::set_task_url,
+            commands::media::analyze_playlist,
+            commands::site::grab_page,
+            commands::tasks::confirm_download,
+            commands::tasks::answer_prestarted,
+            open_playlist_window,
+            open_spotify_window, open_video_window, open_add_window, commands::media::open_in_browser,
+            commands::media::spotify_read,
+            commands::media::spotify_find,
+            commands::tasks::speed_stats,
+            commands::site::last_svgs,
+            commands::site::list_svg_grabs,
+            commands::tasks::rename_task,
+            window_payload,
+            open_download_window,
+            open_flyout,
+            flyout_done,
+            window_ready,
+            open_settings_page,
+            hide_flyouts,
+            commands::site::list_folder_grabs,
+            commands::site::list_grab_files,
+            commands::site::get_svg_grab,
+            commands::site::delete_svg_grab,
+            commands::site::save_page,
+            commands::site::copy_files,
+            commands::site::copy_files_to,
+            commands::site::save_files,
+            commands::site::existing_names,
+            commands::site::grab_folder,
+            commands::site::open_folder,
+            commands::site::list_gifs,
+            commands::site::read_media,
+            commands::site::describe_links,
+            open_default_apps,
+            fonts::list_fonts,
+            commands::tasks::addon_status,
+            commands::tasks::open_log_folder,
+            commands::tasks::export_settings,
+            commands::tasks::import_settings,
+            commands::tasks::reset_settings,
+            commands::tasks::task_segments, commands::tasks::set_task_options,
+            open_extension_folder,
+            commands::tasks::put_queue, commands::tasks::delete_queue, commands::tasks::start_queue, commands::tasks::stop_queue, commands::tasks::set_task_queue, commands::tasks::move_task, commands::tasks::cancel_queue_action,
+            commands::tasks::file_icon,
+            commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::play_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running WinDM");
+}
+
+/// A #RRGGBB color that reads as light (relative luminance above 0.4).
+/// The page's base color for a new window (theme.ts: v2 base; Custom: its background). "System" uses the dark one.
+fn base_color(settings: &engine::Settings) -> tauri::window::Color {
+    let hex = match settings.theme.as_str() {
+        "light" => "#F9F8F9",
+        "custom" => settings.custom_background.as_str(),
+        _ => "#202020",
+    };
+    let h = hex.trim_start_matches('#');
+    let ch = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("20"), 16).unwrap_or(0x20);
+    tauri::window::Color(ch(0), ch(2), ch(4), 255)
+}
+
+fn light_color(hex: &str) -> bool {
+    let h = hex.trim_start_matches('#');
+    let ch = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0) as f64 / 255.0;
+    let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(ch(0)) + 0.7152 * lin(ch(2)) + 0.0722 * lin(ch(4)) > 0.4
+}

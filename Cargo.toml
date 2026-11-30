@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["windm-core", "windm-nmhost", "windm/src-tauri", "windm-setup"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["WinDM"]
+license = "MIT"

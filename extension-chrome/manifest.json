@@ -1,0 +1,87 @@
+{
+  "manifest_version": 3,
+  "name": "WinDM Integration",
+  "description": "Download files and videos with WinDM: takes over browser downloads and adds a Download video button to videos.",
+  "version": "1.9.23",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuSVM3n2I5LUvYfUc3R5hDIMsbby+pjqksGmGFMpPvIPX3tfYm8TyU0d6gohO2Ht08xPbDCnWkpCH3vKVkS9CZeqcmOS5EFvfFsl33RKraxJ0TE1smXj0bBzYuTPquKD9Fjg5sVre1ly/KFtKD7+vU3Afcq5wHU5RLYr1fv3ESFnPxfqPjuQ2+zarsSkj6rt9ONvDEk78BPL24mZiZ2b323dQpUGProG2wsOJTOOUiAl8L99Er9vGE64OPD/4esmjo65tcwY2JzsTmvpiwshGXcjYY99ULspmLtFttrDV8yTRLE1HMCJrZZUuNCasOOKCEjmn4NuhEC/r0YVJ7yONeQIDAQAB",
+  "icons": {
+    "16": "images/icon16.png",
+    "32": "images/icon32.png",
+    "48": "images/icon48.png",
+    "128": "images/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "images/icon16.png",
+      "32": "images/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "downloads",
+    "downloads.ui",
+    "nativeMessaging",
+    "storage",
+    "contextMenus",
+    "tabs",
+    "webRequest",
+    "cookies",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "minimum_chrome_version": "111.0",
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://mobile.x.com/*"
+      ],
+      "js": [
+        "page-data.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.instagram.com/*"
+      ],
+      "js": [
+        "ig-page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "images/icon32.png",
+        "images/ui/*"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ]
+}

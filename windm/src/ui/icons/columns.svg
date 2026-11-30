@@ -1,0 +1,8 @@
+<!-- WinDM icon "columns": Hugeicons duotone from the owner's Figma (UI kit (Copy)), normalized to 24x24. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g transform="translate(1.750 1.748) scale(1.4999 1.5002)"><g>
+<path vector-effect="non-scaling-stroke" d="M12.239 1.42749C11.3115 0.499998 9.8187 0.499998 6.83314 0.499998C3.84758 0.499998 2.3548 0.499998 1.4273 1.42749C0.724923 2.12987 0.556351 3.07978 0.514974 4.83333L13.1513 4.83333C13.1096 3.08438 12.9404 2.12887 12.239 1.42749Z" fill="currentColor" fill-opacity="0.15"/>
+<path vector-effect="non-scaling-stroke" d="M1.4275 12.2392C2.35499 13.1667 3.84777 13.1667 6.83333 13.1667C9.8189 13.1667 11.3117 13.1667 12.2392 12.2392C13.1667 11.3117 13.1667 9.8189 13.1667 6.83333V4.83333H0.515166C0.5 5.41394 0.5 6.07555 0.5 6.83333C0.5 9.8189 0.5 11.3117 1.4275 12.2392Z" fill="currentColor" fill-opacity="0.15"/>
+<path vector-effect="non-scaling-stroke" d="M0.5 6.83333C0.5 9.8189 0.500001 11.3117 1.4275 12.2392C2.35499 13.1667 3.84777 13.1667 6.83333 13.1667C9.8189 13.1667 11.3117 13.1667 12.2392 12.2392C13.1667 11.3117 13.1667 9.81889 13.1667 6.83333C13.1667 3.84777 13.1667 2.35499 12.2392 1.42749C11.3117 0.5 9.8189 0.5 6.83333 0.5C3.84777 0.5 2.35499 0.5 1.4275 1.4275C0.5 2.35499 0.5 3.84777 0.5 6.83333Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>
+<path vector-effect="non-scaling-stroke" d="M0.500001 4.83333L13.1667 4.83333" stroke="currentColor"/>
+<path vector-effect="non-scaling-stroke" d="M4.16667 13.1667L4.16667 4.83333" stroke="currentColor"/>
+</g></g></svg>

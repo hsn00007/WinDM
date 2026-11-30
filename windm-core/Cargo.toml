@@ -1,0 +1,29 @@
+[package]
+name = "windm-core"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+tokio-util = "0.7"
+futures-core = "0.3"
+dirs = "5"
+# control-port handshake (launch review M2); both already in Cargo.lock
+sha2 = "0.10"
+getrandom = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# sparse files (FEEDBACK #14); already in Cargo.lock through tokio/mio
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Storage_FileSystem"] }
+
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net"] }
