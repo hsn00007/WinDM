@@ -9,6 +9,16 @@ WinDM builds on Windows 10 / 11 (x64).
 - [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and WebView2 (already on
   Windows 11) — see [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/)
 
+## First: the browser helper
+
+The app bundles the small browser helper (`windm-nmhost.exe`) and expects it in
+`target\x86_64-pc-windows-gnu\release\`. Build it once (and again when `windm-nmhost/` changes), from the repository
+root in PowerShell:
+
+```powershell
+cargo build --release -p windm-nmhost; New-Item -ItemType Directory -Force target\x86_64-pc-windows-gnu\release | Out-Null; Copy-Item target\release\windm-nmhost.exe target\x86_64-pc-windows-gnu\release\
+```
+
 ## Run it while developing
 
 ```powershell
@@ -26,11 +36,8 @@ cargo test -p windm --bin windm
 
 ## Build the installer
 
-From the repository root, in PowerShell:
+After the browser helper (above), from the repository root, in PowerShell:
 
-```powershell
-cargo build --release -p windm-nmhost
-```
 ```powershell
 cd windm; npm install; npm run build; npx tauri build; cd ..
 ```
