@@ -190,6 +190,10 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const [busy, setBusy] = useState(false);
   const streams = !!pending.streams?.length; // Instagram: the browser's own tracks, no choice
   const [info, setInfo] = useState<VideoInfo | null>(null);
+  // Why the video couldn't be read, shown in the window instead of an empty quality list (owner, 2026-12-01). A link
+  // with no video at all (an Instagram photo post) can't be started.
+  const [lookupErr, setLookupErr] = useState("");
+  const noVideo = /no video formats found|there is no video in this post/i.test(lookupErr);
   const [tab, setTab] = useState<"video" | "audio">(pending.quality.startsWith("audio") ? "audio" : "video");
   const [chosen, setChosen] = useState(pending.quality);
 
@@ -201,7 +205,11 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       .analyzeVideo(pending.url)
       .then((v) => alive && setInfo(v))
       // Lookup failed: the quality picked on the page is the only row (Start still works).
-      .catch(() => alive && setInfo({ title: "", thumbnail: null, duration: null, uploader: null, site: null, qualities: pending.quality.startsWith("audio") ? [] : [{ id: pending.quality, label: pending.label ?? pending.quality, size: pending.size }], audios: pending.quality.startsWith("audio") ? [{ id: pending.quality, label: pending.label ?? "Best audio", size: pending.size }] : [], subtitles: [] }));
+      .catch((e) => {
+        if (!alive) return;
+        setLookupErr(String(e));
+        setInfo({ title: "", thumbnail: null, duration: null, uploader: null, site: null, qualities: pending.quality.startsWith("audio") ? [] : [{ id: pending.quality, label: pending.label ?? pending.quality, size: pending.size }], audios: pending.quality.startsWith("audio") ? [{ id: pending.quality, label: pending.label ?? "Best audio", size: pending.size }] : [], subtitles: [] });
+      });
     return () => {
       alive = false;
     };
@@ -272,7 +280,7 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const site = pending.site ?? info?.site ?? null;
   const audio = chosen.startsWith("audio");
   if (exists.view) return exists.view;
-  const headLine = current ? [current.label, current.note?.split(" · ")[0], size(current)].filter(Boolean).join(" · ") : [pending.label ?? (audio ? `Audio only · ${musicFormat}` : "Best quality · MP4"), pending.size ? formatBytes(pending.size) : null].filter(Boolean).join(" · ");
+  const headLine = noVideo ? "No video" : current ? [current.label, current.note?.split(" · ")[0], size(current)].filter(Boolean).join(" · ") : [pending.label ?? (audio ? `Audio only · ${musicFormat}` : "Best quality · MP4"), pending.size ? formatBytes(pending.size) : null].filter(Boolean).join(" · ");
   return (
     <WindowBody role="dialog" aria-label="Download video">
       <div className={s.head}>
@@ -295,7 +303,10 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       {!pending.taskId && tasks?.some((t) => t.url === pending.url) && (
         <Note tone="warning">This video is already in your list. Downloading it again saves a second copy.</Note>
       )}
-      {!streams && (
+      {lookupErr && (
+        <RowError>{noVideo ? "This post has no video, so there's nothing to download. WinDM saves videos, not photos." : lookupErr}</RowError>
+      )}
+      {!streams && !noVideo && !(lookupErr && rows.length === 0) && (
         <div className={s.quality}>
           <Switcher
             label="Video or audio"
@@ -344,7 +355,7 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <SaveTo directory={directory} setDirectory={setDirectory} placeholder={typeFolder(settings.downloadDir, tab === "audio" ? "music" : "video")} />
       </div>
-      <StartFooter id={pending.id} url={pending.url} queues={queues} busy={busy} onCancel={cancel} onLater={(q) => start(true, q)} onStart={() => start()} />
+      <StartFooter id={pending.id} url={pending.url} queues={queues} busy={busy} ready={!noVideo} onCancel={cancel} onLater={(q) => start(true, q)} onStart={() => start()} />
     </WindowBody>
   );
 }

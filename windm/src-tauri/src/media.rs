@@ -462,8 +462,39 @@ fn explain(err: &str) -> String {
         "Instagram didn't let WinDM read this post without an account (it limits this at times, and private posts \
          always need one). Open the reel in your browser and use its Download video button."
             .into()
+    } else if lower.contains("account authentication is required") || lower.contains("--cookies") || lower.contains("login required") {
+        // A site that shows the video only to signed-in people (full test 2026-12-01: Facebook, Reddit). WinDM never
+        // signs in (owner's rule); the add-on's button works where the browser can play it.
+        format!(
+            "{} only shows this video to people who are signed in, so WinDM can't read it from a link. If you can watch it \
+             in your browser, use the add-on's Download video button there.",
+            site_name(&lower)
+        )
+    } else if lower.contains("ip address is blocked") || lower.contains("not available in your country") || lower.contains("geo restrict") {
+        format!("{} doesn't allow this video from your internet connection right now. Try again later or on another network.", site_name(&lower))
+    } else if lower.contains("http error 404") {
+        "The video wasn't found. It may have been deleted or made private.".into()
     } else {
         err.replace("ERROR: ", "").trim().to_string()
+    }
+}
+
+/// The site's name from yt-dlp's "[reddit] …" prefix, for the messages above.
+fn site_name(lower: &str) -> String {
+    let tag = lower.split('[').nth(1).and_then(|s| s.split(']').next()).unwrap_or("");
+    match tag.split(':').next().unwrap_or("") {
+        "facebook" => "Facebook".into(),
+        "reddit" => "Reddit".into(),
+        "tiktok" => "TikTok".into(),
+        "vimeo" => "Vimeo".into(),
+        "twitter" => "X".into(),
+        "instagram" => "Instagram".into(),
+        "youtube" => "YouTube".into(),
+        "" => "The site".into(),
+        other => {
+            let mut c = other.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_else(|| "The site".into())
+        }
     }
 }
 
@@ -1156,6 +1187,23 @@ mod tests {
         let e = super::explain("ERROR: [Instagram] abc: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously.");
         assert!(e.starts_with("Instagram didn't let WinDM read this post"), "{e}");
         assert_eq!(super::explain("ERROR: [generic] other"), "[generic] other");
+    }
+
+    #[test]
+    fn site_refusals_in_plain_words() {
+        // The real texts yt-dlp gave in the full test (2026-12-01).
+        let reddit = super::explain("ERROR: [Reddit] 6rrwyj: Account authentication is required. Use --cookies-from-browser or --cookies for the authentication.");
+        assert!(reddit.starts_with("Reddit only shows this video to people who are signed in"), "{reddit}");
+        let fb = super::explain("ERROR: [facebook] 367: No video found. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication.");
+        assert!(fb.starts_with("Facebook only shows"), "{fb}");
+        let tt = super::explain("ERROR: [TikTok] 674: Your IP address is blocked from accessing this post");
+        assert!(tt.starts_with("TikTok doesn't allow this video from your internet connection"), "{tt}");
+        let gone = super::explain("ERROR: [vimeo] 560: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)");
+        assert_eq!(gone, "The video wasn't found. It may have been deleted or made private.");
+        // The photo-post text the Download video window looks for stays as it is.
+        assert!(super::explain("ERROR: [Instagram] x: No video formats found!; please report this issue").contains("No video formats found"));
+        // YouTube's bot check still wins.
+        assert!(super::explain("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser").starts_with(super::BOT_CHECK));
     }
 
     use super::*;
