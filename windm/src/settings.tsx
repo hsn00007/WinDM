@@ -204,7 +204,7 @@ const sizeLabels: Record<"100" | "112" | "125", string> = { "100": "Normal", "11
 const closeLabels: Record<Settings["closeAction"], string> = { tray: "Keep running in the tray", exit: "Exit WinDM" };
 // Owner, 2026-11-30: Do nothing, Sleep, Shut down, Close.
 const allDoneLabels: Record<Settings["allDoneAction"], string> = { nothing: "Do nothing", sleep: "Sleep", shutdown: "Shut down", exit: "Close WinDM" };
-// Claude's choice (owner: "do what you think is best"), finished downloads only.
+// Owner: "do what you think is best"; finished downloads only.
 const removeLabels: Record<Settings["removeFinished"], string> = { never: "Never", now: "Right away", day: "After a day", week: "After a week" };
 const musicLabels: Record<Settings["musicFormat"], string> = { mp3: "MP3", m4a: "M4A", opus: "Opus" };
 const NOTIFY = ["notifyFinished", "notifyFailed", "notifyTorrent", "notifyQueue", "notifyNeedsYou"] as const;

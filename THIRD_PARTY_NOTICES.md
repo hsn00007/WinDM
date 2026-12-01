@@ -18,6 +18,7 @@ permissive licence (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode, CC0, 0BSD
 | [librqbit](https://github.com/ikatson/rqbit) | Torrents | Apache-2.0 |
 | [reqwest](https://github.com/seanmonstar/reqwest), [tokio](https://github.com/tokio-rs/tokio) | Networking | MIT (reqwest: MIT or Apache-2.0) |
 | [suppaftp](https://github.com/veeso/suppaftp), [russh](https://github.com/Eugeny/russh) | FTP / FTPS / SFTP | MIT / Apache-2.0 |
+| [quick-xml](https://github.com/tafia/quick-xml), [aes / cbc (RustCrypto)](https://github.com/RustCrypto/block-ciphers) | Video streams (DASH playlists, encrypted HLS pieces) | MIT / MIT or Apache-2.0 |
 
 **Animate UI** is "MIT + Commons Clause": it may be used, including commercially, as part of an application, but its
 components may not be sold or redistributed on their own. WinDM includes them only as part of the app. If you reuse

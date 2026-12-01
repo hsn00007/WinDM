@@ -1,4 +1,4 @@
-// Key caps ("Ctrl" "Shift" "P"), like the reference (Claude's Settings › Keyboard shortcuts): small boxes with a thin
+// Key caps ("Ctrl" "Shift" "P"), like the owner's reference: small boxes with a thin
 // line, 12 px text in the secondary color. Used on the Keyboard shortcuts page and as small hints in fields.
 import { makeStyles, mergeClasses } from "@fluentui/react-components";
 import { c } from "../theme";

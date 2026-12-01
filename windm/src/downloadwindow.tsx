@@ -1,4 +1,4 @@
-// The download window (v2, Figma "WinDM v2.2 – Download flow": simple top (IDM-like) with details shown / hidden,
+// The download window (v2, Figma "WinDM v2.2 – Download flow": simple top with details shown / hidden,
 // Speed and When done flyouts, "Download complete"; "§11" paused / failed with copy + Change). A real window of its
 // own: Close / Cancel close only the window, the download stays in the list (owner, FEEDBACK #8).
 import { useEffect, useRef, useState } from "react";

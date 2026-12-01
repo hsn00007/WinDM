@@ -1,6 +1,6 @@
 // Scheduler (owner's Figma "Scheduler (#169)", 45-14694, in the Settings look; before: "§5 Scheduler", 175034-9807):
 // the queues on the left (icon, name, status pill + line, start / stop button), the picked queue on the right: name,
-// status, Start now · Stop · Delete queue, then Schedule / Files in the queue. Same settings as v1.5 (IDM-like queues):
+// status, Start now · Stop · Delete queue, then Schedule / Files in the queue. Same settings as v1.5:
 // start / stop times, days, files at the same time, repeat, and what to do when the queue finishes.
 import { moveToQueue, startQueue } from "./queuemove";
 import { useEffect, useState } from "react";

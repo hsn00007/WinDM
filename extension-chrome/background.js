@@ -1,4 +1,4 @@
-// WinDM browser integration (Chrome and Edge, Manifest V3). Like IDM's:
+// WinDM browser integration (Chrome and Edge, Manifest V3):
 // - takes over the browser's downloads (segmented, resumable in WinDM),
 // - "Download with WinDM" button on videos (content.js) and right-click menu,
 // - "Download all links" / "Download selected links" (WinDM shows a checklist),
@@ -217,7 +217,7 @@ function nextId() {
 /** Hand a URL off to WinDM instead of letting the browser download it itself. */
 /**
  * What the browser knows about a download it hands over, so WinDM can download it the way the
- * browser would (owner, 2026-11-23: "do what IDM and Ghost Downloader do"): the final file name,
+ * browser would (owner, 2026-11-23: so everything downloads): the final file name,
  * size and type, the page it came from, the browser's identity and that link's cookies.
  * The cookies go only to WinDM, only for this download; WinDM keeps them encrypted.
  */

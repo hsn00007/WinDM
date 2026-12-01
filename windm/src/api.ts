@@ -183,7 +183,7 @@ export interface TaskOptions {
   shutdownWhenDone: boolean;
 }
 
-/** An IDM-style queue with its own schedule (see engine.rs `Queue`). */
+/** A queue with its own schedule (see engine.rs `Queue`). */
 export interface Queue {
   id: string;
   name: string;

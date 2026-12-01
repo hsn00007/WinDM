@@ -1,3 +1,5 @@
+// First: changes Animate UI's motion defaults before any of its parts load (lib/motion-defaults.ts).
+import "./lib/motion-defaults";
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import type { SmallKind } from "./smallwindow";
@@ -6,6 +8,7 @@ const App = lazy(() => import("./App").then((m) => ({ default: m.App })));
 const SmallWindow = lazy(() => import("./smallwindow").then((m) => ({ default: m.SmallWindow })));
 import "./global.css";
 import { watchScrollBars } from "./scrollnear";
+import { watchPress } from "./press";
 import "./tailwind.css";
 import { AnimateUIProvider } from "@animate-ui/react/provider";
 
@@ -13,6 +16,7 @@ import { AnimateUIProvider } from "@animate-ui/react/provider";
 const params = new URLSearchParams(location.search);
 const small = params.get("w") as SmallKind | null;
 watchScrollBars();
+watchPress();
 
 // No browser menu or browser keys in any WinDM window (owner, 2026-11-28: right-click showed WebView2's Back, Refresh,
 // Save as, Print, More tools). Text fields keep their Cut / Copy / Paste menu. Blocked keys: reload (F5, Ctrl+R),

@@ -729,7 +729,7 @@ struct SegmentJob {
 /// How long a connection that got "429 Too Many Requests" stays aside when the site doesn't say (Retry-After).
 const STEP_ASIDE: Duration = Duration::from_secs(30);
 
-fn is_connection_error(e: &WindmError) -> bool {
+pub(crate) fn is_connection_error(e: &WindmError) -> bool {
     match e {
         WindmError::Http(e) => !e.is_builder() && !e.is_status(),
         WindmError::Io(e) => matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof),

@@ -1,5 +1,7 @@
+pub mod dash;
 pub mod download;
 pub mod error;
+pub mod hls;
 pub mod ipc;
 pub mod limit;
 pub mod probe;

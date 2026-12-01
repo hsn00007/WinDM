@@ -92,7 +92,7 @@ pub struct Task {
     pub connections: usize,
     pub added_at: u64,
     pub completed_at: Option<u64>,
-    /// The queue this download belongs to (IDM-style), if any.
+    /// The queue this download belongs to, if any.
     #[serde(default)]
     pub queue: Option<String>,
     /// This download's own speed limit in KiB/s (0 = none), from its download window.
@@ -174,8 +174,7 @@ pub struct TaskOptions {
     pub shutdown_when_done: bool,
 }
 
-/// An IDM-style download queue with its own schedule (owner's request,
-/// modeled on IDM's Scheduler): start/stop times on chosen days, how many
+/// A download queue with its own schedule (owner's request): start/stop times on chosen days, how many
 /// files at once, what to do when it finishes, and an optional repeat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -265,7 +264,7 @@ pub struct Settings {
     pub public_trackers: bool,
     /// Per-site speed limits remembered from the download window (host → KiB/s).
     pub site_limits: HashMap<String, u64>,
-    /// Open the download window when a download starts (IDM-style).
+    /// Open the download window when a download starts.
     pub show_download_window: bool,
     /// The download window shows "Download complete" at the end; off = it closes itself (owner, 2026-11-28:
     /// "Don't show this again" in Download complete).
@@ -1287,6 +1286,8 @@ impl Engine {
         // A Giphy WebP is saved as its GIF version, whichever way it arrives (GIF button, browser download, pasted
         // link), so Copy pastes a moving GIF in chat apps (v1.8 test #78, FEEDBACK #99).
         let (url, file_name) = crate::site::gif_version(&url, file_name);
+        // A login written in the link stays in memory, not in the saved list (Round K).
+        let (url, link_login) = crate::remote::split_login(&url);
         let name = windm_core::ipc::clean_file_name(&file_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| windm_core::guess_filename(&url)));
         let site_limit = host_of(&url).and_then(|h| self.settings().site_limits.get(&h).copied()).unwrap_or(0);
         let path = self.output_path(&name, &url, directory);
@@ -1335,6 +1336,9 @@ impl Engine {
             video_name: None,
             replaces: None,
         };
+        if let Some(login) = link_login {
+            self.logins.locked().insert(task.id.clone(), login);
+        }
         self.tasks.locked().push(task.clone());
         self.save();
         self.schedule();
@@ -1706,7 +1710,7 @@ impl Engine {
             });
         }
         // A finished video's path is its file. Without this, "Delete with the file" and Cancel on a Download video
-        // window whose background download had already finished both left the file behind (Claude's v1.9.6 test).
+        // window whose background download had already finished both left the file behind (v1.9.6 test).
         if let Some(t) = removed.as_ref().filter(|t| delete_file && matches!(t.kind, Kind::Video | Kind::Social) && t.status == Status::Completed && t.path.is_file()) {
             let _ = std::fs::remove_file(&t.path);
         }

@@ -85,8 +85,7 @@ fn limits(down_bps: u64, up_bps: u64) -> librqbit::limits::LimitsConfig {
     librqbit::limits::LimitsConfig { download_bps: nz(down_bps), upload_bps: nz(up_bps) }
 }
 
-// ---- Public tracker lists (the same 4 sources Ghost Downloader 3 uses,
-// features/bittorrent_pack/config.py DEFAULT_TRACKER_LIST_SOURCES).
+// ---- Public tracker lists (4 well-known public sources).
 pub const TRACKER_SOURCES: [&str; 4] = [
     "https://trackerslist.com/best.txt",
     "https://cdn.jsdelivr.net/gh/XIU2/TrackersListCollection/best.txt",
@@ -171,8 +170,7 @@ impl Torrents {
         Arc::new(Self { api: OnceCell::new(), init_error: std::sync::Mutex::new(None), last_limits: std::sync::Mutex::new(None), port_note: std::sync::Mutex::new(None) })
     }
 
-    /// Start (once) or get the torrent session. Settings follow Ghost
-    /// Downloader 3's libtorrent setup where librqbit has an equivalent:
+    /// Start (once) or get the torrent session. Settings:
     /// uTP + TCP, UPnP, 1500 outstanding requests per peer, 500 peers,
     /// and the public tracker lists (librqbit adds session trackers to every
     /// non-private torrent; it doesn't for private ones).

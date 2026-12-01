@@ -1,5 +1,5 @@
 // Keyboard shortcuts (owner, 2026-11-28 late: a page in Settings to see them and change the keys; design reference:
-// Claude's Settings › Keyboard shortcuts). One list: every place that handles a key asks `pressed(id, e)`, so a changed
+// the owner's reference app's Settings › Keyboard shortcuts). One list: every place that handles a key asks `pressed(id, e)`, so a changed
 // key works at once. Changes are kept on this PC (localStorage); "" = the shortcut was removed.
 import { useEffect, useState } from "react";
 

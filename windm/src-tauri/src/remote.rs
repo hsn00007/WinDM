@@ -19,6 +19,20 @@ pub fn is_remote(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ftp" | "ftps" | "ftpes" | "sftp"))
 }
 
+/// A link with a login in it (`ftp://user:pass@host/…`, also http): the link without it, and the login. WinDM keeps
+/// the login in memory only, like the Sign in window's (Round K: it was saved with the link in the download list).
+pub fn split_login(link: &str) -> (String, Option<(String, String)>) {
+    let Ok(mut u) = url::Url::parse(link) else { return (link.to_string(), None) };
+    if u.username().is_empty() && u.password().is_none() {
+        return (link.to_string(), None);
+    }
+    let dec = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_string();
+    let login = (dec(u.username()), dec(u.password().unwrap_or("")));
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    (u.to_string(), Some(login))
+}
+
 #[derive(Debug)]
 pub enum RemoteError {
     /// The server wants a user name and password (none was given).
@@ -301,5 +315,14 @@ mod tests {
         assert!(is_remote("ftps://example.test/a.zip"));
         assert!(!is_remote("https://example.test/a.zip"));
         assert!(!is_remote("not a link"));
+    }
+
+    #[test]
+    fn a_login_in_a_link_comes_off() {
+        let (link, login) = split_login("ftp://al%40ice:p%3Ass@files.example.test/pub/a.zip");
+        assert_eq!(link, "ftp://files.example.test/pub/a.zip");
+        assert_eq!(login, Some(("al@ice".to_string(), "p:ss".to_string())));
+        assert_eq!(split_login("https://example.test/a.zip"), ("https://example.test/a.zip".to_string(), None));
+        assert_eq!(split_login("magnet:?xt=urn:btih:abc").1, None);
     }
 }

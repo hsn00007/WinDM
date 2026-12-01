@@ -1,6 +1,6 @@
 [package]
 name = "windm"
-version = "1.9.30"
+version = "1.9.35"
 license = "MIT"
 edition = "2021"
 
@@ -14,7 +14,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 windm-core = { path = "../../windm-core" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "system-proxy", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "system-proxy", "socks", "cookies"] }
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"

@@ -21,6 +21,32 @@ input, textarea, [contenteditable="true"], .selectable { -webkit-user-select: te
 /* Button labels stay on one line ("Download later", not two lines). */
 .fui-Button { white-space: nowrap; }
 
+/* Press feedback (owner, 2026-12-01; Emil Kowalski): a button scales to 0.97 while the pointer is down (press.ts sets
+   data-pressed; never for keys). `scale`, not `transform`, so Tailwind translates and Motion transforms stay; a
+   transition, so letting go mid-way turns back at once. Fluent's own colour transition (background, border, color,
+   100 ms, curveEasyEase) is listed again because this rule replaces Fluent's transition list. Off with Windows
+   "Animation effects" off, and never on disabled buttons. Element + class so it beats Griffel's single classes. */
+@media (prefers-reduced-motion: no-preference) {
+  button.fui-Button, a.fui-Button {
+    transition-property: background, border, color, scale;
+    transition-duration: 100ms, 100ms, 100ms, 140ms;
+    transition-timing-function: cubic-bezier(0.33, 0, 0.67, 1), cubic-bezier(0.33, 0, 0.67, 1), cubic-bezier(0.33, 0, 0.67, 1), cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  /* The segmented switcher (ui/Switcher.tsx, Fluent buttons with role="tab") keeps its own 300 ms colour change. */
+  button.fui-Button[role="tab"] {
+    transition-property: color, scale;
+    transition-duration: 300ms, 140ms;
+    transition-timing-function: cubic-bezier(0.33, 0, 0.67, 1), cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  /* Animate UI's button keeps its Tailwind `transition-all` (150 ms) for colours; the scale gets the strong ease-out. */
+  button[data-slot="button"][data-variant] {
+    transition-property: all, scale;
+    transition-duration: var(--tw-duration, var(--default-transition-duration, 150ms)), 140ms;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1))), cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  :is(button, a)[data-pressed]:not(:disabled, [aria-disabled="true"]) { scale: 0.97; }
+}
+
 /* Windows "Animation effects" off (prefers-reduced-motion): no sliding or scaling, only quick fades,
    so changes stay visible (impeccable audit, docs/PRE_BUILD_REVIEW.md §1). */
 @media (prefers-reduced-motion: reduce) {

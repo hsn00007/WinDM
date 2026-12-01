@@ -1,4 +1,4 @@
-// Settings › Keyboard shortcuts (owner, 2026-11-28 late; design reference: Claude's Settings › Keyboard shortcuts):
+// Settings › Keyboard shortcuts (owner, 2026-11-28 late; design reference: the owner's reference app):
 // Each group's shortcuts with their key caps and a pencil (search and "Changed" went to Settings search, final design
 // 2026-11-29: tighter top, no hint line). The pencil
 // turns the keys into "Press a shortcut" with "Esc to cancel, Backspace to remove" beside it; the next key press is

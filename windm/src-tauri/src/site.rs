@@ -177,6 +177,8 @@ fn edge_extra_args() -> Vec<String> {
         args.push("--no-sandbox".into()); // development runs on Linux as root only; Edge on Windows keeps its sandbox
     }
     if let Some(p) = crate::engine::proxy_arg() {
+        // Edge can't take a proxy login on its command line (and it would be visible there): the address only.
+        let p = crate::remote::split_login(&p).0.trim_end_matches('/').to_string();
         args.push(format!("--proxy-server={p}"));
     }
     args

@@ -141,7 +141,7 @@ const useStyles = makeStyles({
   },
   // Error log (Open, Solved, Activity): its entries are cards, so no gray panel around them (owner, 2026-11-28).
   mainPlain: { backgroundColor: "transparent" },
-  // Settings and Scheduler: frosted pop-ups over WinDM (owner's Claude reference)
+  // Settings and Scheduler: frosted pop-ups over WinDM (owner's reference)
   dim: { position: "absolute", inset: 0, zIndex: 30, backgroundColor: "var(--windm-smoke)", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px" },
 });
 

@@ -158,6 +158,15 @@ impl Engine {
             if let Some(streams) = task.streams.as_ref().filter(|s| !s.is_empty()) {
                 let total = task.total;
                 let ext = if quality.starts_with("audio") { "m4a" } else { "mp4" };
+                // WinDM's own engine first (resumable, Round M3); FFmpeg reading the links itself is the fallback.
+                match self.run_streams_direct(&task, streams, ext, &cancel).await {
+                    // Failed before any data arrived (a server that refuses WinDM's requests): FFmpeg tries, as before.
+                    Some(Err(_)) if !cancel.is_cancelled() && self.task(&id).is_none_or(|t| t.downloaded == 0) => {
+                        remove_video_work(&task.path, &task.id);
+                    }
+                    Some(r) => return r,
+                    None => {}
+                }
                 return media::run_streams(streams, &task.path, &task.file_name, ext, total, cancel.clone(), emit).await;
             }
             let info_cache = data_dir().join("cache").join(format!("{id}.info.json"));
@@ -238,7 +247,9 @@ impl Engine {
 
     /// FEEDBACK #18 / #16: a video whose video and sound are plain https files (YouTube) is downloaded by WinDM's
     /// own engine, each file with several connections and resumable, then joined by FFmpeg; one progress with the
-    /// real total. None = not possible here (HLS, no FFmpeg, lookup failed): yt-dlp downloads it as before.
+    /// real total. Since Round M1 also HLS streams (pieces, AES-128, resumable; `windm_core::hls`), since Round M2
+    /// DASH streams (`windm_core::dash`). None = not possible here (live, DRM, no FFmpeg, lookup failed): yt-dlp
+    /// downloads it as before.
     pub(super) async fn run_video_direct(self: &Arc<Self>, task: &Task, quality: &str, info_cache: &Path, cookies: Option<&Path>, cancel: &CancellationToken) -> Option<Result<(), String>> {
         use crate::media;
         let info = media::info_json(&task.url, info_cache, cookies).await.ok()?;
@@ -247,9 +258,53 @@ impl Engine {
         let work = video_work_dir(&task.path, &task.id).ok()?;
         let mut files: Vec<(serde_json::Value, PathBuf)> = Vec::new();
         for (name, f) in std::iter::once(("video", video)).chain(audio.map(|a| ("audio", a))) {
-            let path = work.join(format!("{name}.{}", f["ext"].as_str().unwrap_or("bin")));
+            // An HLS stream's pieces are joined into one file of the stream's own kind (TS or fragmented MP4);
+            // FFmpeg reads what it is (Round M1).
+            let ext = if media::is_hls(&f) || media::is_dash(&f) { "stream" } else { f["ext"].as_str().unwrap_or("bin") };
+            let path = work.join(format!("{name}.{ext}"));
             files.push((f, path));
         }
+        let title = format!("{}{} [{}]", media::number_prefix(task.number), info["title"].as_str().unwrap_or("video"), info["id"].as_str().unwrap_or(""));
+        let out = match task.video_name.as_deref() {
+            Some(name) => task.path.join(format!("{name}.mp4")),
+            None => media::free_name(&task.path, &title, "mp4"),
+        };
+        self.fetch_and_join(task, files, out, Some(info_cache), cancel).await
+    }
+
+    /// A reel the browser was playing (Instagram: its video and sound tracks as plain MP4 files): downloaded by
+    /// WinDM's own engine like any file (several connections, limits, Pause / Resume continue), then joined by FFmpeg
+    /// (Round M3; before, FFmpeg read the links itself and started over after a pause). None = FFmpeg is missing:
+    /// the caller lets FFmpeg read them as before.
+    pub(super) async fn run_streams_direct(self: &Arc<Self>, task: &Task, streams: &[String], ext: &str, cancel: &CancellationToken) -> Option<Result<(), String>> {
+        crate::tools::exe(crate::tools::Tool::Ffmpeg)?;
+        let work = video_work_dir(&task.path, &task.id).ok()?;
+        let mut files = Vec::new();
+        let names: &[&str] = if ext == "m4a" { &["audio"] } else { &["video", "audio"] }; // "Sound only": one track
+        for (name, s) in names.iter().zip(streams.iter()) {
+            let url = crate::media::web_url(s).ok()?;
+            files.push((serde_json::json!({ "url": url, "protocol": "https" }), work.join(format!("{name}.mp4"))));
+        }
+        if files.is_empty() {
+            return None;
+        }
+        // One name for the whole run (Resume finds the same one): set on the first run.
+        let out = match task.video_name.as_deref() {
+            Some(name) => task.path.join(format!("{name}.{ext}")),
+            None => {
+                let out = crate::media::free_name(&task.path, &task.file_name, ext);
+                let stem = out.file_stem().map(|s| s.to_string_lossy().to_string());
+                self.update(&task.id, |t| t.video_name = stem.clone());
+                out
+            }
+        };
+        self.fetch_and_join(task, files, out, None, cancel).await
+    }
+
+    /// Downloads `files` (yt-dlp formats or plain links, each to its path) with WinDM's own engine, one progress for
+    /// all, then FFmpeg joins them into `out`. None = a stream only yt-dlp can do (checked before anything starts).
+    async fn fetch_and_join(self: &Arc<Self>, task: &Task, files: Vec<(serde_json::Value, PathBuf)>, out: PathBuf, info_cache: Option<&Path>, cancel: &CancellationToken) -> Option<Result<(), String>> {
+        use crate::media;
         let size_of = |f: &serde_json::Value| f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64());
         let id = task.id.clone();
         self.update(&id, |t| t.stage = Some("Downloading".into()));
@@ -262,10 +317,26 @@ impl Engine {
         opts.on_wait = Some(self.wait_hook(&id));
         opts.servers = Some(self.servers.clone());
         opts.on_server_busy = Some(self.busy_hook(&id));
+        // A DASH track WinDM can't do (live, DRM, several parts): yt-dlp downloads the whole video, before any file
+        // here starts (else a finished picture file would leave the sound failing on every Resume). Round M2.
+        for (f, _) in &files {
+            if media::is_dash(f) {
+                let client = crate::engine::client_for_format(f);
+                let (url, want) = (f["manifest_url"].as_str()?, media::dash_want(f));
+                let check = tokio::select! {
+                    _ = cancel.cancelled() => return Some(Ok(())), // paused while looking
+                    c = windm_core::dash::check(&client, url, &want) => c,
+                };
+                if let Err(windm_core::WindmError::Unsupported(_)) = check {
+                    return None;
+                }
+            }
+        }
         let mut before = 0u64; // bytes of the files already finished
         let planned = task.total.filter(|&p| p > 0);
         for (i, (f, path)) in files.iter().enumerate() {
-            let url = f["url"].as_str()?;
+            // A DASH track's link is its playlist (Round M2).
+            let url = if media::is_dash(f) { f["manifest_url"].as_str()? } else { f["url"].as_str()? };
             let later: u64 = files[i + 1..].iter().filter_map(|(g, _)| size_of(g)).sum();
             let later_unknown = files[i + 1..].iter().any(|(g, _)| size_of(g).is_none());
             let state = DownloadState::state_path_for(path);
@@ -274,7 +345,8 @@ impl Engine {
                 continue;
             }
             // Resuming with a fresh lookup: same file, new link.
-            if let Ok(Some(mut st)) = DownloadState::load(path) {
+            // (Not for a DASH track: its link is the playlist, not the file.)
+            if let (false, Ok(Some(mut st))) = (media::is_dash(f), DownloadState::load(path)) {
                 if st.url != url {
                     st.url = url.to_string();
                     let _ = st.save();
@@ -314,15 +386,26 @@ impl Engine {
                     });
                 }
             });
-            let r = download(&client_with_headers(&f["http_headers"]), url, path, &opts, cancel.clone(), Some(tx)).await;
+            let client = crate::engine::client_for_format(f);
+            let r = if media::is_hls(f) {
+                windm_core::hls::download_hls(&client, url, path, &opts, cancel.clone(), Some(tx)).await
+            } else if media::is_dash(f) {
+                windm_core::dash::download_dash(&client, url, &media::dash_want(f), path, &opts, cancel.clone(), Some(tx)).await
+            } else {
+                download(&client, url, path, &opts, cancel.clone(), Some(tx)).await
+            };
             progress.abort();
             match r {
+                // Live, protected (DRM) or in several parts: yt-dlp tries it, as before Rounds M1 / M2.
+                Err(windm_core::WindmError::Unsupported(_)) if before == 0 => return None,
                 Ok(DownloadOutcome::Completed) => before += path.metadata().map(|m| m.len()).unwrap_or(0),
                 Ok(DownloadOutcome::Paused) => return Some(Ok(())),
                 Err(e) => {
                     // Old links (403) or a changed file: the next Resume looks the video up again; a changed file
                     // starts over.
-                    let _ = std::fs::remove_file(info_cache);
+                    if let Some(c) = info_cache {
+                        let _ = std::fs::remove_file(c);
+                    }
                     if matches!(e, windm_core::WindmError::ContentChanged) {
                         let _ = std::fs::remove_file(&state);
                         let _ = std::fs::remove_file(path);
@@ -335,11 +418,6 @@ impl Engine {
             t.stage = Some("Joining".into());
             t.speed = 0.0;
         });
-        let title = format!("{}{} [{}]", media::number_prefix(task.number), info["title"].as_str().unwrap_or("video"), info["id"].as_str().unwrap_or(""));
-        let out = match task.video_name.as_deref() {
-            Some(name) => task.path.join(format!("{name}.mp4")),
-            None => media::free_name(&task.path, &title, "mp4"),
-        };
         let r = media::join_streams(&files[0].1, files.get(1).map(|(_, p)| p.as_path()), &out, cancel.clone()).await;
         if cancel.is_cancelled() {
             return Some(Ok(()));
@@ -348,7 +426,9 @@ impl Engine {
             return Some(Err(format!("Couldn't join the video and sound: {e}")));
         }
         remove_video_work(&task.path, &task.id);
-        let _ = std::fs::remove_file(info_cache);
+        if let Some(c) = info_cache {
+            let _ = std::fs::remove_file(c);
+        }
         let size = out.metadata().map(|m| m.len()).unwrap_or(before);
         self.update(&id, |t| {
             t.file_name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

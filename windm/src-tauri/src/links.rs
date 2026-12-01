@@ -1,10 +1,8 @@
-//! Special links WinDM turns into normal downloads (v1.6, owner's list from the Ghost Downloader comparison):
+//! Special links WinDM turns into normal downloads (v1.6, owner's list):
 //! - wrapped links `thunder://`, `flashget://`, `qqdl://`: a normal link in base64
 //!   (thunder: "AA" + link + "ZZ"; flashget: "[FLASHGET]" + link + "[FLASHGET]"; qqdl: the link);
 //! - arXiv papers: `arxiv:1706.03762`, `1706.03762v7`, `hep-th/9901001`, arxiv.org/abs|pdf|html links, alphaxiv.org and
 //!   huggingface.co/papers links → the PDF, named "<number> <title>.pdf" from the paper's page.
-//! Rules read from Ghost Downloader 3's source (`features/wrapped_link_pack`, `features/arxiv_pack`,
-//! https://github.com/XiaoYouChR/Ghost-Downloader-3); this is WinDM's own code.
 
 use base64::Engine as _;
 

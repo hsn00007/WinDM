@@ -1,4 +1,4 @@
-// "Download with WinDM" button on videos, like IDM's download panel.
+// "Download with WinDM" button on videos.
 // When the pointer is over a video (YouTube, X, Instagram, any site), a small
 // button appears at its top-right corner. Clicking it lists the video's
 // qualities with their sizes (read by WinDM with yt-dlp); picking one
@@ -514,7 +514,7 @@
     lookupPage(false);
   }
 
-  // Round F (owner: "the grabber on every video", like IDM's panel). On a site WinDM doesn't know by name, the list
+  // Round F (owner: "the grabber on every video"). On a site WinDM doesn't know by name, the list
   // shows the qualities of the stream this tab is playing (the link you'd copy from Inspect), asked for the way the
   // page asked for it. Nothing caught yet: the page's address, as before. Protected (DRM) videos say so instead.
   function openCaught(show, lookupPage) {

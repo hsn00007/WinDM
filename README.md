@@ -19,6 +19,7 @@ No accounts, no sign-ins, no ads, no tracking.</p>
   connection or a crash, and goes on with fewer connections when a site limits them.
 - **Videos and music** from YouTube, X, Instagram and many other sites, through [yt-dlp](https://github.com/yt-dlp/yt-dlp)
   and [FFmpeg](https://ffmpeg.org) (WinDM fetches them the first time you need them). Play a video while it downloads.
+  HLS and DASH streams download in WinDM's own engine: several pieces at once, and Pause / Resume go on where they stopped.
 - **Torrents and magnet links**, built in (no extra program).
 - **Site grabber** — every file, image, SVG or GIF on a page, picked from one list.
 - **FTP, FTPS and SFTP**, queues, a scheduler, speed limits, and a "sign in" window for sites that ask for a password

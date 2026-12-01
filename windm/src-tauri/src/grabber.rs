@@ -1,5 +1,5 @@
 //! Page grabber: list the files linked from a web page (and, optionally,
-//! from the pages it links to on the same site), like IDM's Site Grabber.
+//! from the pages it links to on the same site).
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;

@@ -351,7 +351,15 @@ pub struct PlaylistInfo {
 
 fn add_proxy(cmd: &mut tokio::process::Command) {
     if let Some(p) = crate::engine::proxy_arg() {
-        cmd.arg("--proxy").arg(p);
+        // A proxy with its login (Credential Manager) goes through the environment, which yt-dlp reads too: a
+        // command line is visible to every program on the PC (Round K review).
+        if url::Url::parse(&p).is_ok_and(|u| !u.username().is_empty()) {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                cmd.env(k, &p);
+            }
+        } else {
+            cmd.arg("--proxy").arg(p);
+        }
     }
 }
 
@@ -565,14 +573,79 @@ pub async fn info_json(url: &str, info_cache: &Path, cookies: Option<&Path>) -> 
 }
 
 /// The video and audio stream WinDM downloads itself for `quality` ("best" or a height): the ones yt-dlp would pick
-/// (`bv*[height<=h]+ba`, MP4 / M4A first). None when a stream isn't a plain https file (HLS / DASH pieces, e.g. X):
-/// then yt-dlp downloads it.
+/// (`bv*[height<=h]+ba`, MP4 / M4A first). Plain https files first; when a video has none, its HLS streams (Round M1,
+/// `is_hls`), then its DASH streams (Round M2, `is_dash`). None otherwise (audio only, live, DRM): then yt-dlp
+/// downloads it.
 pub fn pick_streams(formats: &[serde_json::Value], quality: &str) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
     if quality.starts_with("audio") {
         return None;
     }
+    let plain = |f: &serde_json::Value| matches!(f["protocol"].as_str(), Some("https" | "http")) && f["url"].is_string();
+    pick_with(formats, quality, &plain)
+        .or_else(|| pick_with(formats, quality, &|f| plain(f) || (is_hls(f) && f["url"].is_string())))
+        .or_else(|| pick_with(formats, quality, &|f| plain(f) || is_dash(f)))
+        .or_else(|| single_stream(formats))
+}
+
+/// A stream the add-on caught that has only one quality (an HLS piece list without a list of qualities): yt-dlp
+/// knows nothing about its picture or sound, so `pick_with` can't tell it's a video. It's the whole video, picture and
+/// sound together (Round M3).
+fn single_stream(formats: &[serde_json::Value]) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
+    let [f] = formats else { return None };
+    let unknown = |k: &str| f[k].is_null();
+    (is_hls(f) && f["url"].is_string() && unknown("vcodec") && unknown("acodec") && unknown("height")).then(|| (f.clone(), None))
+}
+
+/// The site's cookies the browser handed over for this download (cookie rule, 2026-11-23), as yt-dlp keeps
+/// them in a format's `cookies` ("name=value; Domain=…; Path=/;name2=value2; …"): one Set-Cookie line per cookie,
+/// with its own attributes, for a cookie jar (`engine::client_for_format`). Round M3.
+pub fn split_cookies(text: &str) -> Vec<String> {
+    const ATTRS: [&str; 9] = ["domain", "path", "expires", "max-age", "secure", "httponly", "samesite", "comment", "version"];
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(';').map(str::trim).filter(|p| !p.is_empty() && !p.chars().any(char::is_control)) {
+        let key = part.split_once('=').map_or(part, |(k, _)| k).trim().to_ascii_lowercase();
+        match (ATTRS.contains(&key.as_str()), out.last_mut()) {
+            (true, Some(c)) => {
+                c.push_str("; ");
+                c.push_str(part);
+            }
+            (true, None) => {}
+            (false, _) if part.contains('=') => {
+                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                out.push(format!("{}={}", k.trim(), v.trim().trim_matches('"')));
+            }
+            (false, _) => {}
+        }
+    }
+    out
+}
+
+/// A DASH stream (yt-dlp's `http_dash_segments`) with its playlist (`manifest_url`), WinDM downloads it itself
+/// (Round M2): not live (`…_generator`), not DRM, nothing only yt-dlp's site code knows.
+pub fn is_dash(f: &serde_json::Value) -> bool {
+    let extras = ["hls_aes", "extra_param_to_segment_url"].iter().any(|k| !f[*k].is_null()) || f["has_drm"].as_bool() == Some(true);
+    f["protocol"].as_str() == Some("http_dash_segments") && f["manifest_url"].is_string() && !extras
+}
+
+/// Which DASH track a yt-dlp format is: its id (yt-dlp names formats after it), kind, height and bitrate.
+pub fn dash_want(f: &serde_json::Value) -> windm_core::dash::Want {
+    windm_core::dash::Want {
+        id: f["format_id"].as_str().map(String::from),
+        audio: !has_video(f),
+        height: f["height"].as_u64(),
+        bandwidth: f["tbr"].as_f64().map(|k| (k * 1000.0) as u64),
+    }
+}
+
+/// An HLS stream (yt-dlp's `m3u8` / `m3u8_native`): its `url` is the stream's piece list. Not one whose pieces need
+/// something only yt-dlp's site code knows (a key from the site, extra link parameters, its own piece list, DRM).
+pub fn is_hls(f: &serde_json::Value) -> bool {
+    let extras = ["hls_aes", "extra_param_to_segment_url", "fragments"].iter().any(|k| !f[*k].is_null()) || f["has_drm"].as_bool() == Some(true);
+    matches!(f["protocol"].as_str(), Some("m3u8" | "m3u8_native")) && !extras
+}
+
+fn pick_with(formats: &[serde_json::Value], quality: &str, direct: &dyn Fn(&serde_json::Value) -> bool) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
     let max_h = quality.parse::<u64>().unwrap_or(u64::MAX);
-    let direct = |f: &serde_json::Value| matches!(f["protocol"].as_str(), Some("https" | "http")) && f["url"].is_string();
     let size = |f: &serde_json::Value| f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64()).unwrap_or(0);
     let has = |f: &serde_json::Value, k: &str| f[k].is_string() && f[k] != "none";
     // YouTube offers most heights both as plain files and as HLS pieces: only plain files count here.
@@ -583,7 +656,8 @@ pub fn pick_streams(formats: &[serde_json::Value], quality: &str) -> Option<(ser
     if has_both(video) {
         return Some((video.clone(), None)); // one file with sound (X: one progress, exact size; FEEDBACK #27)
     }
-    let audio = formats.iter().filter(|f| direct(f) && !has(f, "vcodec") && has(f, "acodec")).max_by_key(|f| (f["ext"] == "m4a", f["abr"].as_f64().unwrap_or(0.0) as u64))?;
+    // HLS sound tracks often name no codec (X): "no picture" is enough there.
+    let audio = formats.iter().filter(|f| direct(f) && !has(f, "vcodec") && (has(f, "acodec") || (is_hls(f) && f["vcodec"] == "none"))).max_by_key(|f| (f["ext"] == "m4a", f["abr"].as_f64().unwrap_or(0.0) as u64))?;
     Some((video.clone(), Some(audio.clone())))
 }
 
@@ -1119,7 +1193,7 @@ X-Evil: 1"), None);
         assert_eq!(p.step(0, Some(9 * mb)), (61 * mb, Some(70 * mb)));
     }
 
-    // FEEDBACK #18: WinDM downloads YouTube's plain https streams itself; HLS (X) stays with yt-dlp.
+    // FEEDBACK #18: WinDM downloads YouTube's plain https streams itself; HLS only when there's no plain file (M1).
     #[test]
     fn picks_the_streams_yt_dlp_would() {
         let f: Vec<serde_json::Value> = serde_json::from_str(r#"[
@@ -1136,7 +1210,49 @@ X-Evil: 1"), None);
         assert_eq!(id(&pick_streams(&f, "best").unwrap().0), "137");
         assert!(pick_streams(&f, "audio").is_none());
         let hls: Vec<serde_json::Value> = serde_json::from_str(r#"[{"ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":720,"protocol":"m3u8_native","url":"https://x/m.m3u8"}]"#).unwrap();
-        assert!(pick_streams(&hls, "best").is_none());
+        assert_eq!(pick_streams(&hls, "best").unwrap().0["url"], "https://x/m.m3u8");
+        // Only HLS, picture and sound apart (X without plain files): both streams, the sound without a codec name.
+        let split: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"format_id":"hls-audio","protocol":"m3u8_native","vcodec":"none","url":"https://x/a.m3u8"},
+            {"format_id":"hls-720","protocol":"m3u8_native","ext":"mp4","vcodec":"avc1","acodec":"none","height":720,"url":"https://x/720.m3u8"},
+            {"format_id":"hls-1080","protocol":"m3u8_native","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080,"url":"https://x/1080.m3u8"}
+        ]"#).unwrap();
+        let (v, a) = pick_streams(&split, "720").unwrap();
+        assert_eq!((id(&v), a.map(|a| id(&a))), ("hls-720".to_string(), Some("hls-audio".to_string())));
+        // A stream that needs yt-dlp's site code (a key from the site) stays with yt-dlp.
+        let keyed: Vec<serde_json::Value> = serde_json::from_str(r#"[{"ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":720,"protocol":"m3u8_native","url":"https://x/k.m3u8","hls_aes":{"key":"00"}}]"#).unwrap();
+        assert!(pick_streams(&keyed, "best").is_none());
+        // Only DASH (Round M2): picture + sound from the playlist; a live one stays with yt-dlp.
+        let dash: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"format_id":"dash-aac","protocol":"http_dash_segments","manifest_url":"https://x/m.mpd","vcodec":"none","acodec":"mp4a.40.2","tbr":128},
+            {"format_id":"dash-v720","protocol":"http_dash_segments","manifest_url":"https://x/m.mpd","ext":"mp4","vcodec":"avc1","acodec":"none","height":720,"tbr":3000},
+            {"format_id":"dash-live","protocol":"http_dash_segments_generator","manifest_url":"https://x/l.mpd","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080}
+        ]"#).unwrap();
+        let (v, a) = pick_streams(&dash, "best").unwrap();
+        assert_eq!((id(&v), a.map(|a| id(&a))), ("dash-v720".to_string(), Some("dash-aac".to_string())));
+        assert_eq!(dash_want(&v).id.as_deref(), Some("dash-v720"));
+        assert!(dash_want(&dash[0]).audio);
+        // The site's cookies, each with its own attributes, for the cookie jar of WinDM's own engine (Round M3).
+        let text = "sid=abc; Domain=.site.test; Path=/; Secure; Expires=Tue, 01 Dec 2026 10:00:00 GMT;lang=\"en\"; Path=/";
+        assert_eq!(split_cookies(text), ["sid=abc; Domain=.site.test; Path=/; Secure; Expires=Tue, 01 Dec 2026 10:00:00 GMT", "lang=en; Path=/"]);
+        assert!(split_cookies("").is_empty());
+        // In a jar they go to the site (and its subdomains), never to another server the pieces come from.
+        use reqwest::cookie::CookieStore;
+        let jar = reqwest::cookie::Jar::default();
+        let site = reqwest::Url::parse("https://www.site.test/v/list.m3u8").unwrap();
+        for c in split_cookies("sid=abc; Domain=.site.test; Path=/") {
+            jar.add_cookie_str(&c, &site);
+        }
+        let header = |u: &str| jar.cookies(&reqwest::Url::parse(u).unwrap()).map(|h| h.to_str().unwrap().to_string());
+        assert_eq!(header("https://cdn.site.test/p/1.ts").as_deref(), Some("sid=abc"));
+        assert_eq!(header("https://cdn.other.test/p/1.ts"), None);
+        // A caught stream with one quality (Round M3): yt-dlp knows nothing about it, it's the whole video.
+        let single: Vec<serde_json::Value> = serde_json::from_str(r#"[{"format_id":"0","protocol":"m3u8_native","url":"https://x/one.m3u8","ext":"mp4"}]"#).unwrap();
+        assert_eq!(pick_streams(&single, "best").map(|(v, a)| (id(&v), a.is_none())), Some(("0".to_string(), true)));
+        assert!(pick_streams(&single, "audio").is_none());
+        // Only for that case: a known sound-only stream stays with yt-dlp.
+        let sound: Vec<serde_json::Value> = serde_json::from_str(r#"[{"format_id":"a","protocol":"m3u8_native","url":"https://x/a.m3u8","vcodec":"none","acodec":"mp4a"}]"#).unwrap();
+        assert!(pick_streams(&sound, "best").is_none());
     }
 
     // FEEDBACK #16: the picker shows both files that get downloaded and their real total.

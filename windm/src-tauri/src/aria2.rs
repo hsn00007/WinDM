@@ -383,8 +383,9 @@ async fn add_torrent(engine: &Shared, params: &[Value]) -> RpcResult {
     std::fs::create_dir_all(&dir).map_err(|e| err(&e.to_string()))?;
     let file = dir.join(format!("rpc-{}.torrent", uuid::Uuid::new_v4().simple()));
     std::fs::write(&file, bytes).map_err(|e| err(&e.to_string()))?;
-    let t = engine.add_torrent(file.display().to_string(), None, None, None, true).await.map_err(|e| err(&e))?;
-    Ok(json!(gid(&t)))
+    let t = engine.add_torrent(file.display().to_string(), None, None, None, true).await;
+    let _ = std::fs::remove_file(&file); // WinDM keeps its own copy of an added torrent
+    Ok(json!(gid(&t.map_err(|e| err(&e))?)))
 }
 
 #[cfg(test)]

@@ -350,7 +350,7 @@ fn open_extension_folder(app: tauri::AppHandle) -> Result<String, String> {
     Ok(dir.display().to_string())
 }
 
-// ------------------------------------------------------------ queues (IDM-style scheduler)
+// ------------------------------------------------------------ queues (scheduler)
 
 /// Windows Settings > Apps > Default apps > WinDM (magnet links, .torrent files).
 #[tauri::command]

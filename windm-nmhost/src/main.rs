@@ -244,8 +244,8 @@ async fn run_one_download(
 
 /// Sends one request to the running app and returns its first reply.
 /// Connect to the running WinDM. If it isn't running, start it (it's
-/// installed next to this host) and wait up to 15 seconds for it, like IDM
-/// opening when the browser hands it a download.
+/// installed next to this host) and wait up to 15 seconds for it, so it opens
+/// when the browser hands it a download.
 async fn connect_app(launch: bool) -> Option<TcpStream> {
     let mut s = connect_raw(launch).await?;
     // The secret WinDM keeps in a file only this user can read. It never crosses the port (launch review M2): the app

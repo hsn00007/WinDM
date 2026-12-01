@@ -111,6 +111,32 @@ pub fn client_with_headers(headers: &serde_json::Value) -> reqwest::Client {
     with_proxy(reqwest::Client::builder().default_headers(h), &mode, &url)
 }
 
+/// The client for one yt-dlp format in WinDM's own engine: its request headers, and the site's cookies (yt-dlp's
+/// `cookies`) in a cookie jar, so they only go to that site's addresses, never to another server the stream's pieces
+/// or a redirect lead to (cookie rule: only that site gets its cookies). Round M3.
+pub fn client_for_format(f: &serde_json::Value) -> reqwest::Client {
+    let (mode, url) = PROXY.locked().clone();
+    let mut h = reqwest::header::HeaderMap::new();
+    for (k, v) in f["http_headers"].as_object().into_iter().flatten() {
+        if k.eq_ignore_ascii_case("cookie") {
+            continue; // only through the jar below
+        }
+        if let (Ok(k), Some(Ok(v))) = (reqwest::header::HeaderName::from_bytes(k.as_bytes()), v.as_str().map(reqwest::header::HeaderValue::from_str)) {
+            h.insert(k, v);
+        }
+    }
+    let mut b = reqwest::Client::builder().default_headers(h);
+    let site = f["url"].as_str().or(f["manifest_url"].as_str()).and_then(|u| reqwest::Url::parse(u).ok());
+    if let (Some(site), Some(text)) = (site, f["cookies"].as_str()) {
+        let jar = reqwest::cookie::Jar::default();
+        for c in crate::media::split_cookies(text) {
+            jar.add_cookie_str(&c, &site);
+        }
+        b = b.cookie_provider(std::sync::Arc::new(jar));
+    }
+    with_proxy(b, &mode, &url)
+}
+
 pub(super) fn with_proxy(mut b: reqwest::ClientBuilder, mode: &str, url: &str) -> reqwest::Client {
     match mode {
         "none" => b = b.no_proxy(),

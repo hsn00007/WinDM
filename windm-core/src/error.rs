@@ -34,6 +34,10 @@ pub enum WindmError {
     #[error("the server kept answering 429 Too Many Requests")]
     TooManyRequests(Option<std::time::Duration>),
 
+    /// A video stream WinDM's own engine doesn't download (live, DRM, not a playlist); yt-dlp may still (Round M1).
+    #[error("this stream can't be downloaded by WinDM's engine: {0}")]
+    Unsupported(String),
+
     #[error("segment {0} exceeded its retry budget")]
     SegmentFailed(usize),
 }
