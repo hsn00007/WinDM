@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { makeStyles } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { Radio, RadioGroup } from "./ui/Toggles";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, AppState, formatBytes, hostOf, mp3Size, typeFolder, isPlaylist, isSpotify, isUrl, linkKind, LinkInfo, normalizeUrl, Queue, Quality, Settings, statusLabel, Task, VideoInfo } from "./api";
 import { I } from "./icons";
@@ -518,11 +518,31 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
   );
 }
 
+/** The tool being fetched right now ("tools-progress" from the engine, whichever window started it): its progress,
+ * "done" once every tool is in, or null (none being fetched, or the fetch failed). */
+function useToolsProgress() {
+  const [p, setP] = useState<{ name: string; done: number; total: number | null } | "done" | null>(null);
+  useEffect(() => {
+    const un = listen<[string, number, number | null]>("tools-progress", (e) => {
+      const [name, done, total] = e.payload;
+      setP(name === "" ? "done" : name === "failed" ? null : { name, done, total });
+    });
+    return () => void un.then((f) => f());
+  }, []);
+  return p;
+}
+
+const TOOL_NAMES: Record<string, string> = { "yt-dlp": "yt-dlp", ffmpeg: "FFmpeg", deno: "Deno" };
+
 /** yt-dlp / FFmpeg not there yet (Figma 100:20856): say so and offer to get them now. */
 function ToolsNote({ tools }: { tools?: AppState["tools"] }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  if (!tools || (tools.ytDlp && tools.ffmpeg)) return null;
+  const progress = useToolsProgress();
+  if (!tools || (tools.ytDlp && tools.ffmpeg) || progress === "done") return null;
+  const getting =
+    progress &&
+    `Getting ${TOOL_NAMES[progress.name] ?? progress.name} (first time only): ${formatBytes(progress.done)}${progress.total ? ` of ${formatBytes(progress.total)}` : ""}`;
   return (
     <Note
       tone="info"
@@ -545,7 +565,7 @@ function ToolsNote({ tools }: { tools?: AppState["tools"] }) {
         </Button>
       }
     >
-      {err || "The first time you download a video, WinDM gets yt-dlp (about 23 MB) and FFmpeg (about 200 MB) from their official GitHub pages."}
+      {err || getting || "The first time you download a video, WinDM gets yt-dlp (about 23 MB) and FFmpeg (about 200 MB) from their official GitHub pages."}
     </Note>
   );
 }

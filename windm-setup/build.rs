@@ -2,6 +2,8 @@
 use std::path::PathBuf;
 
 fn main() {
+    // The Visual C++ runtime goes inside the exe: a clean PC has no VCRUNTIME140.dll (Sandbox test, 2026-12-01).
+    static_vcruntime::metabuild();
     println!("cargo:rerun-if-env-changed=WINDM_INSTALLER");
     println!("cargo:rerun-if-changed=setup.rc");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("installer.bin");

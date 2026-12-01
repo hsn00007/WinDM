@@ -7953,7 +7953,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windm"
-version = "1.9.35"
+version = "1.9.36"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8024,6 +8024,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "static_vcruntime",
  "tokio",
  "tokio-util",
  "tracing",
@@ -8034,9 +8035,10 @@ dependencies = [
 
 [[package]]
 name = "windm-setup"
-version = "1.9.35"
+version = "1.9.36"
 dependencies = [
  "embed-resource",
+ "static_vcruntime",
  "windows",
 ]
 

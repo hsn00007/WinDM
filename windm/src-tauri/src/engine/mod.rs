@@ -479,6 +479,12 @@ pub struct Engine {
     /// Connections per server, shared by every file download, with the limits learned from sites (Round J).
     servers: Arc<windm_core::ServerLimits>,
     tools_lock: tokio::sync::Mutex<()>,
+    /// Downloads waiting for the video tools: they show the fetch's progress, also when the download window started
+    /// the fetch (Sandbox test 2026-12-01: the row said "Connecting" while yt-dlp and Deno came in).
+    tool_waiters: Mutex<Vec<String>>,
+    /// Held while yt-dlp / Deno update themselves: a video whose tools are all there waits for it (so it never runs
+    /// an exe being replaced) without waiting for a first-time fetch of another tool under `tools_lock`.
+    update_lock: tokio::sync::Mutex<()>,
     queues: Mutex<Vec<Queue>>,
     /// Last minute each queue's start/stop fired ("<queue>:<start|stop>" → "YYYY-MM-DD HH:MM").
     fired: Mutex<HashMap<String, String>>,
@@ -844,6 +850,8 @@ impl Engine {
             settings: Mutex::new(settings),
             dirty: AtomicBool::new(true),
             tools_lock: tokio::sync::Mutex::new(()),
+            tool_waiters: Mutex::new(Vec::new()),
+            update_lock: tokio::sync::Mutex::new(()),
             queues: Mutex::new(Self::load_queues(&settings_for_queues)),
             fired: Mutex::new(HashMap::new()),
             action_cancelled: AtomicBool::new(false),
@@ -881,6 +889,15 @@ impl Engine {
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 interval.tick().await;
+                // Missing tools are fetched in the background right after install, so the first video doesn't wait
+                // for ~260 MB (owner, 2026-12-01: "C: fetch after install"). A failed fetch is tried again next hour
+                // or by the first video; it continues where it stopped (`tools::fetch`).
+                if cfg!(windows) {
+                    let all = [crate::tools::Tool::YtDlp, crate::tools::Tool::Deno, crate::tools::Tool::Ffmpeg];
+                    if let Err(e) = updater.ensure_tools(&all, None).await {
+                        tracing::warn!("background video tools fetch: {e}");
+                    }
+                }
                 let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                 let s = updater.settings();
                 if !cfg!(windows) || !s.tools_auto_update {
@@ -892,6 +909,7 @@ impl Engine {
                     continue;
                 }
                 let _guard = updater.tools_lock.lock().await; // never while a tool is being fetched
+                let _updating = updater.update_lock.lock().await; // a starting video waits (`ensure_tools`)
                 if crate::tools::exe(crate::tools::Tool::YtDlp).is_some() && s.ytdlp_updated != today && crate::media::update_ytdlp().await.is_ok() {
                     updater.update_settings(|s| s.ytdlp_updated = today.clone());
                 }
@@ -1491,6 +1509,7 @@ impl Engine {
     pub async fn update_ytdlp_after_failure(&self, id: &str) -> bool {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let _guard = self.tools_lock.lock().await;
+        let _updating = self.update_lock.lock().await;
         let s = self.settings();
         // Another video still running holds yt-dlp.exe, so it can't be replaced now: the last of them to fail updates
         // (the day is only used up by an update that ran, review v1.9.19).
@@ -1521,28 +1540,53 @@ impl Engine {
     }
 
     pub async fn ensure_tools(&self, needed: &[crate::tools::Tool], task_id: Option<&str>) -> Result<(), String> {
+        if needed.iter().all(|&t| crate::tools::exe(t).is_some()) {
+            let _updating = self.update_lock.lock().await;
+            return Ok(());
+        }
+        let waiting = task_id.map(|id| {
+            self.tool_waiters.locked().push(id.to_string());
+            self.update(id, |t| t.stage = Some("Getting the video tools (first use only)".into()));
+            id.to_string()
+        });
+        let result = self.fetch_tools(needed).await;
+        if let Some(id) = waiting {
+            let mut w = self.tool_waiters.locked();
+            if let Some(i) = w.iter().position(|x| *x == id) {
+                w.remove(i);
+            }
+        }
+        result
+    }
+
+    async fn fetch_tools(&self, needed: &[crate::tools::Tool]) -> Result<(), String> {
         let _guard = self.tools_lock.lock().await;
         for &tool in needed {
             if crate::tools::exe(tool).is_some() {
                 continue;
             }
-            let label = format!("Getting {} (first use only)", tool.name());
-            if let Some(id) = task_id {
-                self.update(id, |t| t.stage = Some(label.clone()));
-            }
+            let label = format!("Getting {} (first use only)", tool.label());
             let app = self.app.clone();
             let name = tool.name();
-            crate::tools::install(tool, &|done, total| {
+            let show = |done: u64, total: Option<u64>| {
                 let _ = app.emit("tools-progress", (name, done, total));
-                if let Some(id) = task_id {
-                    self.update(id, |t| {
+                let ids = self.tool_waiters.locked().clone();
+                for id in ids {
+                    self.update(&id, |t| {
+                        t.stage = Some(label.clone());
                         t.downloaded = done;
                         t.total = total;
                     });
                 }
-            })
-            .await?;
+            };
+            show(0, None);
+            if let Err(e) = crate::tools::install(tool, &show).await {
+                // "failed": the download window drops its progress line and offers "Get them now" again.
+                let _ = self.app.emit("tools-progress", ("failed", 0u64, None::<u64>));
+                return Err(e);
+            }
         }
+        let _ = self.app.emit("tools-progress", ("", 0u64, None::<u64>));
         Ok(())
     }
 

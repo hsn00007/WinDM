@@ -9,7 +9,6 @@
 //! Each download is checked against the SHA-256 its project publishes, extracted through a `.part` file and
 //! test-started before WinDM uses it (launch review M3).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -27,6 +26,15 @@ impl Tool {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
             Tool::Deno => "deno",
+        }
+    }
+
+    /// The name people see ("Getting FFmpeg…").
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::YtDlp => "yt-dlp",
+            Tool::Ffmpeg => "FFmpeg",
+            Tool::Deno => "Deno",
         }
     }
 }
@@ -94,49 +102,57 @@ pub(crate) fn sha256_from_list(text: &str, asset: &str) -> Option<String> {
     on_line.or(if all.len() == 1 { Some(all[0]) } else { None }).map(|h| h.to_ascii_lowercase())
 }
 
-/// Download `url` to `dest` through a `.part` file, checked against `sha256` before it gets its real name.
+/// Download `url` to `dest` with WinDM's own engine (several connections; a dropped connection is retried for a few
+/// minutes, and what's downloaded stays in the tools folder's `.windm` work folder, so the next try continues instead
+/// of starting over: Sandbox test 2026-12-01, a slow line to GitHub restarted FFmpeg from zero after each drop). The
+/// finished file is checked against `sha256`; a damaged one is deleted so the next try starts clean.
 async fn fetch(url: &str, dest: &Path, sha256: &str, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<(), String> {
-    use sha2::Digest;
-    let mut resp = crate::engine::tools_client().get(url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("{url} returned {}", resp.status()));
-    }
-    let total = resp.content_length();
-    let tmp = dest.with_extension("part");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut hasher = sha2::Sha256::new();
-    let mut done = 0u64;
-    let mut result: Result<(), String> = Ok(());
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if let Err(e) = file.write_all(&chunk) {
-                    result = Err(e.to_string());
-                    break;
+    // Downloaded under another name and renamed only after the checksum: a half or damaged `yt-dlp.exe` never looks
+    // installed (`exe`).
+    let got = dest.with_extension("download");
+    let client = crate::engine::tools_client();
+    let (tx, mut rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+    let opts = windm_core::DownloadOptions::default();
+    let run = windm_core::download(&client, url, &got, &opts, tokio_util::sync::CancellationToken::new(), Some(tx));
+    tokio::pin!(run);
+    let outcome = loop {
+        tokio::select! {
+            r = &mut run => break r,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break (&mut run).await;
                 }
-                hasher.update(&chunk);
-                done += chunk.len() as u64;
+                let (done, total) = *rx.borrow_and_update();
                 on_progress(done, total);
             }
-            Ok(None) => break,
-            Err(e) => {
-                result = Err(format!("The download stopped: {e}"));
-                break;
-            }
         }
+    };
+    match outcome {
+        Ok(windm_core::DownloadOutcome::Completed) => {}
+        Ok(windm_core::DownloadOutcome::Paused) => return Err("The download was stopped".into()),
+        Err(windm_core::WindmError::ContentChanged) => {
+            // A newer release replaced the file: drop the half file, the next try fetches the new one.
+            let _ = windm_core::DownloadState::clear(&got);
+            let _ = std::fs::remove_file(windm_core::state::part_path_for(&got));
+            return Err("The tool was updated on GitHub while downloading. Try again".into());
+        }
+        Err(e) => return Err(format!("The download stopped: {e}. Try again: it continues where it stopped")),
     }
-    if result.is_ok() {
-        result = file.sync_all().map_err(|e| e.to_string());
+    let file = got.clone();
+    let hash = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        std::io::copy(&mut std::fs::File::open(&file)?, &mut hasher)?;
+        Ok(format!("{:x}", hasher.finalize()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if hash != sha256 {
+        let _ = std::fs::remove_file(&got);
+        return Err(format!("The download of {} was damaged (its checksum didn't match). Try again", dest.file_name().unwrap_or_default().to_string_lossy()));
     }
-    drop(file);
-    if result.is_ok() && format!("{:x}", hasher.finalize()) != sha256 {
-        result = Err(format!("The download of {} was damaged (its checksum didn't match). Try again", dest.file_name().unwrap_or_default().to_string_lossy()));
-    }
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return result;
-    }
-    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+    std::fs::rename(&got, dest).map_err(|e| e.to_string())
 }
 
 /// Copy one zip entry to `dest` through a `.part` file, so a broken extract never looks installed.
