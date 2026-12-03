@@ -133,7 +133,12 @@ impl Engine {
         let cookie_text = self.yt_cookies_for(&task.url);
         let quality = task.quality.clone().unwrap_or_else(|| "best".into());
         let result = async {
-            self.ensure_tools(needed, Some(&id)).await?;
+            // Pause while the video tools come in stops the wait (the run counts as paused below); the tools'
+            // half download is kept and continues on the next try.
+            tokio::select! {
+                r = self.ensure_tools(needed, Some(&id)) => r?,
+                _ = cancel.cancelled() => return Ok(()),
+            }
             std::fs::create_dir_all(&task.path).map_err(|e| format!("Couldn't create the folder: {e}"))?;
             if task.kind != Kind::Video {
                 return Err("Photo posts aren't supported any more. Paste the link again to save its video.".to_string());
@@ -170,7 +175,7 @@ impl Engine {
                 return media::run_streams(streams, &task.path, &task.file_name, ext, total, cancel.clone(), emit).await;
             }
             let info_cache = data_dir().join("cache").join(format!("{id}.info.json"));
-            let cookies = cookie_text.as_deref().and_then(media::CookieFile::new);
+            let cookies = cookie_text.as_deref().and_then(|t| media::CookieFile::new(t, &task.url));
             // FEEDBACK #17: start from the lookup the window already made.
             media::prime_info_cache(&task.url, &info_cache);
             // One name for both ways of downloading (owner, 2026-11-28): the one File already exists settled, or on

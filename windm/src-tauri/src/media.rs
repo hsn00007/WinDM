@@ -258,7 +258,7 @@ pub async fn search_urls(url: &str, n: u32) -> Result<Vec<String>, String> {
     let mut cmd = tools::command(&need(Tool::YtDlp)?);
     cmd.args(["-J", "--flat-playlist", "--no-warnings", "--encoding", "utf-8", "--playlist-end", &n.to_string()]);
     add_common(&mut cmd, None);
-    let out = cmd.arg("--").arg(web_url(url)?).output().await.map_err(|e| e.to_string())?;
+    let out = cmd.arg("--").arg(ytdlp_url(url)?).output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err("YouTube Music didn't answer".into());
     }
@@ -381,6 +381,27 @@ pub fn web_url(s: &str) -> Result<&str, String> {
     }
 }
 
+/// The link yt-dlp gets: a web link, with Vimeo's page link turned into its player link. yt-dlp's Vimeo page reader
+/// wants an account now ("The web client only works when logged-in"); the player link gives every quality without
+/// one (full add-on test 2026-12-02). An unlisted video's hash (vimeo.com/ID/HASH) goes along as ?h=HASH.
+pub fn ytdlp_url(s: &str) -> Result<String, String> {
+    let s = web_url(s)?;
+    if let Ok(u) = url::Url::parse(s) {
+        let host = u.host_str().unwrap_or("").trim_start_matches("www.");
+        let parts: Vec<&str> = u.path_segments().map(|p| p.filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+        if host == "vimeo.com" {
+            if let Some(i) = parts.iter().rposition(|p| p.len() >= 6 && p.chars().all(|c| c.is_ascii_digit())) {
+                let hash = parts.get(i + 1).filter(|h| h.chars().all(|c| c.is_ascii_hexdigit()) && h.len() >= 6);
+                return Ok(match hash {
+                    Some(h) => format!("https://player.vimeo.com/video/{}?h={h}", parts[i]),
+                    None => format!("https://player.vimeo.com/video/{}", parts[i]),
+                });
+            }
+        }
+    }
+    Ok(s.to_string())
+}
+
 /// YouTube or not (YouTube needs the JavaScript runtime).
 pub fn is_youtube(url: &str) -> bool {
     crate::engine::host_of(url).is_some_and(|h| h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtube-nocookie.com")
@@ -498,20 +519,22 @@ fn site_name(lower: &str) -> String {
     }
 }
 
-/// youtube.com cookies (Netscape text from the extension) in a private file
-/// that's deleted when this value is dropped.
+/// The browser's cookies for one link (Netscape text from the extension) in a private file that's deleted when this
+/// value is dropped. Owner's rule (2026-11-23): a download the browser hands over may take that site's cookies along.
 pub struct CookieFile(PathBuf);
 
 impl CookieFile {
-    pub fn new(text: &str) -> Option<Self> {
+    pub fn new(text: &str, url: &str) -> Option<Self> {
+        let host = crate::engine::host_of(url)?.to_ascii_lowercase();
         let dir = std::env::temp_dir().join("WinDM-yt");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
-        // Only youtube.com lines are kept, whatever was sent.
+        // Only the lines the browser would send to this link's site are kept, whatever was sent (a youtube.com video
+        // keeps youtube.com's, as before; a caught stream its own server's; any other page its own site's).
         let mut out = String::from("# Netscape HTTP Cookie File\n");
         for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
-            let domain = line.split('\t').next().unwrap_or("").trim_start_matches('.');
-            if domain == "youtube.com" || domain.ends_with(".youtube.com") {
+            let domain = line.split('\t').next().unwrap_or("").trim_start_matches('.').to_ascii_lowercase();
+            if !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}"))) {
                 out.push_str(line);
                 out.push('\n');
             }
@@ -587,20 +610,63 @@ pub async fn info_json(url: &str, info_cache: &Path, cookies: Option<&Path>) -> 
             return Ok(v);
         }
     }
-    let mut cmd = tools::command(&need(Tool::YtDlp)?);
-    cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8"]);
-    add_common(&mut cmd, cookies);
-    add_page(&mut cmd, url);
-    let out = cmd.arg("--").arg(web_url(url)?).output().await.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link")));
-    }
+    let stdout = ytdlp_json(url, cookies).await?;
     if let Some(dir) = info_cache.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(info_cache, &out.stdout);
-    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+    let _ = std::fs::write(info_cache, &stdout);
+    serde_json::from_slice(&stdout).map_err(|e| e.to_string())
+}
+
+/// yt-dlp's lookup (`-J`) of a page. A page yt-dlp reads only as a web page (its generic reader, one "html" format)
+/// under a language folder (`/en/`, `/de-de/`) is read once more without that folder: sites send visitors to their
+/// own language's address, which yt-dlp's reader for the site doesn't know (add-on test 2026-12-02: Bilibili's
+/// `/en/video/…` gave the web page itself as "Best quality", and the download failed with "extension html").
+async fn ytdlp_json(url: &str, cookies: Option<&Path>) -> Result<Vec<u8>, String> {
+    async fn run(url: &str, link: String, cookies: Option<&Path>) -> Result<Vec<u8>, String> {
+        let mut cmd = tools::command(&need(Tool::YtDlp)?);
+        cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8"]);
+        add_common(&mut cmd, cookies);
+        add_page(&mut cmd, url);
+        let out = cmd.arg("--").arg(link).output().await.map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link")));
+        }
+        Ok(out.stdout)
+    }
+    let first = run(url, ytdlp_url(url)?, cookies).await?;
+    if only_page(&first) {
+        if let Some(plain) = without_language(url) {
+            if let Ok(again) = run(url, ytdlp_url(&plain)?, cookies).await {
+                if !only_page(&again) {
+                    return Ok(again);
+                }
+            }
+        }
+    }
+    Ok(first)
+}
+
+/// yt-dlp's answer is only the web page itself (no video or sound format, just HTML).
+fn only_page(json: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else { return false };
+    let formats = v["formats"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
+    !formats.is_empty() && formats.iter().all(|f| matches!(f["ext"].as_str(), Some("html" | "htm" | "php" | "asp" | "aspx")))
+}
+
+/// The link without a leading language folder (`/en/`, `/pt-br/`), when it has one and more path after it.
+fn without_language(url: &str) -> Option<String> {
+    let mut u = url::Url::parse(url).ok()?;
+    let parts: Vec<String> = u.path_segments()?.map(str::to_string).collect();
+    let lang = parts.first()?;
+    let is_lang = (lang.len() == 2 && lang.chars().all(|c| c.is_ascii_alphabetic()))
+        || (lang.len() == 5 && matches!(lang.as_bytes()[2], b'-' | b'_') && lang.chars().filter(|c| c.is_ascii_alphabetic()).count() == 4);
+    if !is_lang || parts.len() < 2 || parts[1..].iter().all(|p| p.is_empty()) {
+        return None;
+    }
+    u.set_path(&format!("/{}", parts[1..].join("/")));
+    Some(u.to_string())
 }
 
 /// The video and audio stream WinDM downloads itself for `quality` ("best" or a height): the ones yt-dlp would pick
@@ -722,18 +788,21 @@ pub fn quality_rung(width: Option<u64>, height: u64) -> u64 {
 }
 
 pub async fn analyze_video(url: &str, cookies: Option<&Path>) -> Result<VideoInfo, String> {
-    let mut cmd = tools::command(&need(Tool::YtDlp)?);
-    cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8"]);
-    add_common(&mut cmd, cookies);
-    add_page(&mut cmd, url);
-    let out = cmd.arg("--").arg(web_url(url)?).output().await.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link")));
+    let stdout = ytdlp_json(url, cookies).await?;
+    if only_page(&stdout) {
+        // yt-dlp read it only as a web page: there's no video here it knows (the add-on's other ways take over).
+        return Err(format!("Unsupported URL: {url}"));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    RAW.locked().put(url.to_string(), std::sync::Arc::new(out.stdout), std::time::Instant::now());
+    let v: serde_json::Value = serde_json::from_slice(&stdout).map_err(|e| e.to_string())?;
+    RAW.locked().put(url.to_string(), std::sync::Arc::new(stdout), std::time::Instant::now());
     let mut formats = v["formats"].as_array().cloned().unwrap_or_default();
+    // Never DRM (owner): a protected format can't be saved, so it isn't offered (add-on test 2026-12-02: Vimeo listed
+    // qualities, then every download said "protected (DRM)"). All of them protected: say so now.
+    let all = formats.len();
+    formats.retain(|f| f["has_drm"].as_bool() != Some(true));
+    if all > 0 && formats.is_empty() {
+        return Err(explain("DRM"));
+    }
     exact_sizes(&mut formats).await;
     let size = |f: &serde_json::Value| f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64());
     let best_audio = formats
@@ -799,7 +868,7 @@ pub async fn analyze_playlist(url: &str) -> Result<PlaylistInfo, String> {
     let mut cmd = tools::command(&need(Tool::YtDlp)?);
     cmd.args(["-J", "--flat-playlist", "--yes-playlist", "--no-warnings", "--encoding", "utf-8"]);
     add_common(&mut cmd, None);
-    let out = cmd.arg("--").arg(web_url(url)?).output().await.map_err(|e| e.to_string())?;
+    let out = cmd.arg("--").arg(ytdlp_url(url)?).output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this playlist")));
@@ -986,7 +1055,7 @@ async fn run_video_once(
         }
         let stem = info_cache.with_extension("");
         cmd.arg("--write-info-json").arg("-o").arg(format!("infojson:{}", stem.with_extension("").display()));
-        cmd.arg("--").arg(web_url(url)?);
+        cmd.arg("--").arg(ytdlp_url(url)?);
     }
     // yt-dlp reports the video and the audio one after the other, each from 0. WinDM shows one size (the picker's)
     // and one bar over both parts (v1.8 test #62, #63).
@@ -1190,6 +1259,15 @@ mod tests {
     }
 
     #[test]
+    fn vimeo_links_become_player_links() {
+        assert_eq!(super::ytdlp_url("https://vimeo.com/76979871").unwrap(), "https://player.vimeo.com/video/76979871");
+        assert_eq!(super::ytdlp_url("https://vimeo.com/channels/staffpicks/76979871").unwrap(), "https://player.vimeo.com/video/76979871");
+        assert_eq!(super::ytdlp_url("https://vimeo.com/76979871/abc123def0").unwrap(), "https://player.vimeo.com/video/76979871?h=abc123def0");
+        assert_eq!(super::ytdlp_url("https://www.youtube.com/watch?v=x").unwrap(), "https://www.youtube.com/watch?v=x");
+        assert!(super::ytdlp_url("file:///c:/x").is_err());
+    }
+
+    #[test]
     fn site_refusals_in_plain_words() {
         // The real texts yt-dlp gave in the full test (2026-12-01).
         let reddit = super::explain("ERROR: [Reddit] 6rrwyj: Account authentication is required. Use --cookies-from-browser or --cookies for the authentication.");
@@ -1363,5 +1441,29 @@ X-Evil: 1"), None);
         assert_eq!(c.get("https://youtu.be/x", t0 + Duration::from_secs(29 * 60)), Some(7));
         assert_eq!(c.get("https://youtu.be/x", t0 + Duration::from_secs(31 * 60)), None);
         assert_eq!(c.get("https://youtu.be/other", t0), None);
+    }
+
+    #[test]
+    fn cookie_file_keeps_only_the_links_site() {
+        let text = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tA\t1\n.google.com\tTRUE\t/\tTRUE\t0\tB\t2\n\
+                    .example.com\tTRUE\t/\tTRUE\t0\tC\t3\nvideo.example.com\tFALSE\t/\tTRUE\t0\tD\t4\nnotexample.com\tFALSE\t/\tTRUE\t0\tE\t5\n";
+        let read = |url: &str| std::fs::read_to_string(CookieFile::new(text, url).unwrap().path()).unwrap();
+        let yt = read("https://www.youtube.com/watch?v=x");
+        assert!(yt.contains("\tA\t1") && !yt.contains("\tB\t2") && !yt.contains("\tC\t3"));
+        let ex = read("https://video.example.com/a.m3u8");
+        assert!(ex.contains("\tC\t3") && ex.contains("\tD\t4") && !ex.contains("\tE\t5") && !ex.contains("\tA\t1"));
+        let other = read("https://www.example.com/");
+        assert!(other.contains("\tC\t3") && !other.contains("\tD\t4"));
+    }
+
+    #[test]
+    fn language_folder_and_page_only_answers() {
+        assert_eq!(without_language("https://www.bilibili.com/en/video/BV1bK411W797/").as_deref(), Some("https://www.bilibili.com/video/BV1bK411W797/"));
+        assert_eq!(without_language("https://example.com/pt-br/watch?v=1").as_deref(), Some("https://example.com/watch?v=1"));
+        assert_eq!(without_language("https://example.com/videos/123"), None);
+        assert_eq!(without_language("https://example.com/en/"), None);
+        assert!(only_page(br#"{"formats":[{"ext":"html","url":"https://x/"}]}"#));
+        assert!(only_page(br#"{"ext":"html","url":"https://x/"}"#));
+        assert!(!only_page(br#"{"formats":[{"ext":"html"},{"ext":"mp4"}]}"#));
     }
 }

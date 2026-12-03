@@ -175,7 +175,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), None);
             let reply = match async {
                 engine.ensure_tools(&crate::engine::Engine::video_tools(&url, false), None).await?;
-                let file = cookies.as_deref().and_then(crate::media::CookieFile::new);
+                let file = cookies.as_deref().and_then(|t| crate::media::CookieFile::new(t, &url));
                 crate::media::analyze_video_cached(&url, file.as_ref().map(|c| c.path())).await
             }
             .await

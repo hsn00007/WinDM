@@ -42,6 +42,11 @@ function connectToHost() {
     const err = chrome.runtime.lastError;
     console.warn("windm: host disconnected", err && err.message);
     hostPort = null;
+    // Requests still waiting get their answer now, not after their time runs out ("WinDM didn't answer").
+    for (const id of Object.keys(pending)) {
+      pending[id]({ type: "error", message: `WinDM's browser helper stopped${err && err.message ? ` (${err.message})` : ""}. Try again.` });
+      delete pending[id];
+    }
     for (const id of Object.keys(handoff)) {
       handoff[id](false);
       delete handoff[id];
@@ -54,7 +59,25 @@ function connectToHost() {
 /** Replies to one-shot requests (grab), keyed by request id. */
 const pending = {};
 
+/**
+ * Every value as WinDM reads it: text as text, a size as a whole number. A value of another kind (a size with a
+ * decimal point, a number for a quality) made WinDM's helper refuse the request (owner's Edge, 2026-12-02).
+ */
+function clean(msg) {
+  const out = { ...msg };
+  for (const k of ["url", "quality", "label", "title", "thumbnail", "site", "referer", "user_agent", "cookies", "name", "page"]) {
+    if (out[k] !== undefined && out[k] !== null && typeof out[k] !== "string") out[k] = String(out[k]);
+  }
+  if ("size" in out) {
+    const n = Math.round(Number(out.size));
+    out.size = Number.isFinite(n) && n > 0 ? n : null;
+  }
+  if ("streams" in out) out.streams = Array.isArray(out.streams) ? out.streams.filter((s) => typeof s === "string") : [];
+  return out;
+}
+
 function request(msg, timeoutMs = 15000) {
+  msg = clean(msg);
   return new Promise((resolve) => {
     pending[msg.id] = resolve;
     connectToHost().postMessage(msg);
@@ -77,13 +100,23 @@ const ytCookiesFor = {};
 async function videoFormats(url) {
   // A lookup started early for this page (below) is reused instead of running yt-dlp twice.
   const early = prefetch.running && prefetch.running.url === url ? await prefetch.running.done : null;
-  const first = early && early.type === "formats" ? early : await request({ type: "formats", id: nextId(), url }, 130000);
+  // Every site but YouTube: the site's cookies go along (owner's rule 2026-11-23: a download the browser hands over
+  // takes its site's session; WinDM never logs in itself), so a page the browser can play is read the same way.
+  // YouTube keeps its own rule: its cookies only after its bot check (below).
+  const siteCookies = isYouTube(url) ? null : await cookiesFor(url);
+  const first =
+    early && early.type === "formats" ? early : await request({ type: "formats", id: nextId(), url, ...(siteCookies ? { cookies: siteCookies } : {}) }, 130000);
   if (!first || first.type !== "needs_cookies") return first;
   const cookies = await youtubeCookies();
   if (!cookies) return { type: "error", message: "YouTube wants to check this network. Try again later or on another network." };
   const second = await request({ type: "formats", id: nextId(), url, cookies }, 130000);
   if (second && second.type === "formats") ytCookiesFor[url] = cookies;
   return second;
+}
+
+function isYouTube(url) {
+  const h = hostOf(url);
+  return /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(h) || h === "youtu.be";
 }
 
 /** The qualities of a stream the page played (Round F), asked the way the page asked for it. */
@@ -530,7 +563,9 @@ async function addMedia(tabId, entry) {
   return true;
 }
 
-chrome.webRequest.onHeadersReceived.addListener(
+// onResponseStarted, not onHeadersReceived: it also fires for a video the browser plays from its cache (a page seen
+// before; add-on test 2026-12-02: BitChute's file was never caught on the second visit).
+chrome.webRequest.onResponseStarted.addListener(
   (d) => {
     if (d.tabId < 0 || d.statusCode >= 400) return;
     const header = (n) => (d.responseHeaders || []).find((h) => h.name.toLowerCase() === n);
@@ -593,7 +628,9 @@ function igTrack(rawUrl, headers) {
   return { url: u.toString(), kind: audio ? "audio" : "video", size: range ? Number(range[1]) : 0, t: Date.now(), start, asset };
 }
 
-chrome.webRequest.onHeadersReceived.addListener(
+// onResponseStarted, not onHeadersReceived: it also fires for a video the browser plays from its cache (a page seen
+// before; add-on test 2026-12-02: BitChute's file was never caught on the second visit).
+chrome.webRequest.onResponseStarted.addListener(
   (d) => {
     if (d.tabId < 0 || d.statusCode >= 400) return;
     const track = igTrack(d.url, d.responseHeaders);
@@ -750,6 +787,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     chrome.storage.session.get(key).then((r) => sendResponse({ media: (r[key] || []).slice().reverse(), title: _sender.tab.title || "" }));
     return true;
   }
+  if (message && message.type === "tab_page" && _sender.tab) {
+    // A player inside a frame (Dailymotion's on its own page, a news site's embed) asks for the page it sits on.
+    sendResponse({ url: _sender.tab.url || "", title: _sender.tab.title || "" });
+    return false;
+  }
   if (message && message.type === "save_gif") {
     saveGif(message.url, message.page, message.name).then(sendResponse);
     return true;
@@ -775,7 +817,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const stream = message.referer !== undefined;
     const cookies = stream ? null : ytCookiesFor[message.url] || null;
     delete ytCookiesFor[message.url];
-    (stream ? cookiesFor(message.url) : Promise.resolve(cookies))
+    (stream || (!cookies && !isYouTube(message.url)) ? cookiesFor(message.url) : Promise.resolve(cookies))
       .then((c) =>
         request({ type: "video", id: nextId(), url: message.url, quality: message.quality, title: message.title || null, thumbnail: message.thumbnail || null, site: message.site || null, label: message.label || null, size: message.size || null, streams: message.streams || [], cookies: c, ...(stream ? { referer: message.referer || null, user_agent: message.ua || null } : {}) }),
       )

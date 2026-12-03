@@ -308,6 +308,7 @@ pub async fn load_media(client: &Client, url: &str, max_height: Option<u64>) -> 
     match parse(&text, &final_base).map_err(WindmError::Unsupported)? {
         Playlist::Media(mut m) => {
             m.source = without_query(&base);
+            sign_like_list(client, &mut m, &final_base).await;
             Ok(m)
         }
         Playlist::Master(m) => {
@@ -317,10 +318,37 @@ pub async fn load_media(client: &Client, url: &str, max_height: Option<u64>) -> 
             match parse(&vtext, &vfinal).map_err(WindmError::Unsupported)? {
                 Playlist::Media(mut m) => {
                     m.source = without_query(&vbase);
+                    sign_like_list(client, &mut m, &vfinal).await;
                     Ok(m)
                 }
                 Playlist::Master(_) => Err(WindmError::Unsupported("a quality's playlist is another list of qualities".into())),
             }
+        }
+    }
+}
+
+/// Signed video servers (CloudFront-style `?Policy=…&Signature=…`, Loom and others): the list's link carries the
+/// signature, the pieces' links don't, and the server refuses a piece without it (the site's own player adds it).
+/// When the first piece is refused (401 / 403) and the same piece with the list's query is accepted, every piece and
+/// init part on the list's server without a query of its own gets the list's query. Nothing changes otherwise
+/// (add-on test 2026-12-02: Loom's pieces answered 403).
+async fn sign_like_list(client: &Client, m: &mut Media, list: &Url) {
+    let Some(query) = list.query().filter(|q| !q.is_empty()).map(str::to_string) else { return };
+    let unsigned = |uri: &str| Url::parse(uri).is_ok_and(|u| u.query().is_none() && u.host_str() == list.host_str());
+    let Some(first) = m.inits.first().map(|i| i.uri.clone()).or_else(|| m.pieces.first().map(|p| p.uri.clone())) else { return };
+    if !unsigned(&first) {
+        return;
+    }
+    let refused = |uri: String| async move {
+        let r = client.get(&uri).header(reqwest::header::RANGE, "bytes=0-0").send().await;
+        r.map(|r| matches!(r.status().as_u16(), 401 | 403)).unwrap_or(false)
+    };
+    if !refused(first.clone()).await || refused(format!("{first}?{query}")).await {
+        return;
+    }
+    for uri in m.inits.iter_mut().map(|i| &mut i.uri).chain(m.pieces.iter_mut().map(|p| &mut p.uri)) {
+        if unsigned(uri) {
+            *uri = format!("{uri}?{query}");
         }
     }
 }

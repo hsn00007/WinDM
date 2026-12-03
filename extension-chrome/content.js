@@ -53,7 +53,7 @@
       box-shadow: 0 8px 16px rgba(0, 0, 0, 0.28); backdrop-filter: blur(30px);
       font: 400 13px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: #fff;
     }
-    .menu.open { display: block; }
+    .menu.open { display: block; overflow-y: auto; overscroll-behavior: contain; }
     .title { padding: 8px 12px 6px; font-size: 12px; color: rgba(255, 255, 255, 0.53); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .item { all: unset; box-sizing: border-box; display: flex; width: 100%; align-items: center; gap: 12px; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
     .item { transition: background-color 83ms cubic-bezier(0.33, 0, 0.67, 1); } /* Fluent durationFaster, curveEasyEase */
@@ -140,9 +140,27 @@
   const callSite = CALL_SITES.test(location.hostname);
   const liveStream = (v) => typeof MediaStream !== "undefined" && v.srcObject instanceof MediaStream;
 
+  // Videos under the point, also inside open shadow roots: Reddit's player (shreddit-player) keeps its <video> there,
+  // where document.querySelectorAll can't see it (owner's test 2026-12-02: no button on Reddit).
+  function videosUnder(x, y) {
+    const found = [];
+    const seen = new Set();
+    const roots = [document];
+    while (roots.length) {
+      const root = roots.pop();
+      for (const el of root.elementsFromPoint ? root.elementsFromPoint(x, y) : []) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (el.tagName === "VIDEO") found.push(el);
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return found;
+  }
+
   function videoAt(x, y) {
     if (callSite) return null;
-    for (const v of document.querySelectorAll("video")) {
+    for (const v of [...document.querySelectorAll("video"), ...videosUnder(x, y)]) {
       if (ytPreview(v) || liveStream(v)) continue;
       const r = v.getBoundingClientRect();
       // GIF-like videos (X "GIF"s) get the Save GIF button instead
@@ -290,7 +308,7 @@
   }
 
   // The Instagram menu: a title, then one row per choice.
-  function igMenu(url, titleText) {
+  function igMenu(url, titleText, site = "Instagram") {
     const title = document.createElement("div");
     title.className = "title";
     title.textContent = titleText;
@@ -309,7 +327,7 @@
       item.addEventListener("click", (ev) => {
         ev.stopPropagation();
         note("Sending to WinDM…");
-        chrome.runtime.sendMessage({ type: "video_download", url, quality: isAudio ? "audio" : "best", title: titleText, site: "Instagram", label, size: size || null, streams }, (reply) => {
+        chrome.runtime.sendMessage({ type: "video_download", url, quality: isAudio ? "audio" : "best", title: titleText, site, label, size: size || null, streams }, (reply) => {
           if (chrome.runtime.lastError || !reply || reply.type !== "accepted") return note((reply && reply.message) || "WinDM isn't available", true);
           note("Opened in WinDM");
           setTimeout(closeMenu, 1500);
@@ -412,8 +430,24 @@
     const host = location.hostname.replace(/^www\./, "");
     if ((host === "x.com" || host === "twitter.com" || host === "mobile.x.com") && video) {
       const post = video.closest("article");
-      const link = post && [...post.querySelectorAll('a[href*="/status/"]')].map((a) => a.href).find((h) => /\/status\/\d+/.test(h));
+      // The post's own link is the one around its time stamp; the first /status/ link can be a quoted or replied-to
+      // post's (add-on test 2026-12-02: "No video could be found in this tweet"). On the post's own page, its address.
+      const here = /\/status\/(\d+)/.exec(location.pathname);
+      const links = post ? [...post.querySelectorAll('a[href*="/status/"]')].map((a) => a.href).filter((h) => /\/status\/\d+/.test(h)) : [];
+      const stamp = post && post.querySelector('a[href*="/status/"] time');
+      const link = (here && links.find((h) => h.includes(`/status/${here[1]}`))) || (stamp && stamp.closest("a").href) || links[0];
       if (link) return link.replace(/(\/status\/\d+).*/, "$1");
+    }
+    // Reddit feeds: the player keeps its <video> in a shadow root, so climb out of it to the post (<shreddit-post
+    // permalink="/r/…/comments/…/">) and use that post's link (owner's test 2026-12-02: "Unsupported URL" with the feed).
+    if (/(^|\.)reddit\.com$/.test(host) && video) {
+      for (let el = video; el; el = el.getRootNode && el.getRootNode().host) {
+        const post = el.closest && el.closest("shreddit-post, article");
+        if (!post) continue;
+        const permalink = post.getAttribute("permalink");
+        const link = permalink || [...post.querySelectorAll('a[href*="/comments/"]')].map((a) => a.getAttribute("href")).find(Boolean);
+        if (link) return new URL(link, location.origin).href;
+      }
     }
     return location.href;
   }
@@ -461,6 +495,9 @@
   function openMenu() {
     busy = true;
     menu.classList.add("open");
+    // A small player in a frame (Dailymotion's, 189 px high): the list can't leave the frame, so it scrolls inside the
+    // room that's left below the button instead of being cut off (add-on test 2026-12-02). Big players: no change.
+    menu.style.maxHeight = `${Math.max(96, window.innerHeight - button.getBoundingClientRect().bottom - 14)}px`;
     const url = videoPageUrl(current);
     let sending = false;
     const show = (r) => {
@@ -486,7 +523,7 @@
         item.append(svgIcon(isAudio ? HEADPHONES : VIDEO));
         const q = document.createElement("span");
         q.className = "q";
-        q.textContent = f.id === "audio" ? "Best audio · MP3" : isAudio ? f.label : f.id === "best" ? "Best quality · MP4" : `${f.label} · MP4`;
+        q.textContent = f.text || (f.id === "audio" ? "Best audio · MP3" : isAudio ? f.label : f.id === "best" ? "Best quality · MP4" : `${f.label} · MP4`);
         const size = document.createElement("span");
         size.className = "size";
         size.textContent = formatBytes(f.size);
@@ -495,10 +532,12 @@
           ev.stopPropagation();
           sending = true;
           const latest = shown && shown.url === url ? shown.r : r;
-          const pickedSize = (latest.formats.find((x) => x.id === f.id) || f).size;
+          const pickedSize = f.via ? f.size : (latest.formats.find((x) => x.id === f.id) || f).size;
           note("Sending to WinDM…");
           // A caught stream goes as the stream's own link, asked for the way the page asked (Round F).
-          const via = latest.via ? { url: latest.via.url, referer: latest.via.referer, ua: latest.via.ua } : { url };
+          // A row of a video that lists several files carries its own file (`elementFormats`).
+          const from = f.via || latest.via;
+          const via = from ? { url: from.url, referer: from.referer, ua: from.ua } : { url: latest.pageUrl || url };
           chrome.runtime.sendMessage({ type: "video_download", ...via, quality: f.id, title: latest.title, thumbnail: latest.thumbnail, site: latest.site, label: q.textContent, size: pickedSize || null }, (reply) => {
             if (chrome.runtime.lastError || !reply || reply.type !== "accepted") return note((reply && reply.message) || "WinDM isn't available", true);
             note("Opened in WinDM");
@@ -509,58 +548,292 @@
       }
     };
     if (/(^|\.)instagram\.com$/i.test(location.hostname)) return openInstagram(url);
-    const lookupPage = (nothingCaught) => lookupPageFor(url, show, nothingCaught);
-    if (!KNOWN_SITES.test(location.hostname)) return openCaught(show, lookupPage);
-    lookupPage(false);
+    smartOpen(url, show);
   }
 
-  // Round F (owner: "the grabber on every video"). On a site WinDM doesn't know by name, the list
-  // shows the qualities of the stream this tab is playing (the link you'd copy from Inspect), asked for the way the
-  // page asked for it. Nothing caught yet: the page's address, as before. Protected (DRM) videos say so instead.
-  function openCaught(show, lookupPage) {
-    if (current && current.mediaKeys) return note(DRM_TEXT, true);
-    note("Finding qualities…");
-    chrome.runtime.sendMessage({ type: "page_streams" }, (res) => {
-      const list = ((!chrome.runtime.lastError && res && res.media) || []).filter((m) => m.kind !== "Audio");
-      if (list.length && list.every((m) => m.drm)) return note(DRM_TEXT, true);
-      // A list of every quality first (HLS master, DASH), then streams WinDM couldn't read (players load the list of
-      // qualities before the single-quality ones, so the earliest), then single-quality streams, then plain files.
-      const rank = (m) => (!m.kind.includes("stream") ? 1 : m.master === true ? 4 : m.master === false ? 2 : 3);
-      const pick = list.filter((m) => !m.drm).sort((a, b) => rank(b) - rank(a) || (a.at || 0) - (b.at || 0))[0];
-      if (!pick) return lookupPage(true);
-      if (cache.has(pick.url)) return show(cache.get(pick.url));
-      const ask = { url: pick.url, referer: pick.referer || location.href, ua: pick.ua || navigator.userAgent };
-      chrome.runtime.sendMessage({ type: "video_formats", ...ask }, (reply) => {
-        let r = chrome.runtime.lastError ? { type: "error", message: "WinDM isn't available" } : reply;
-        if (r && r.type === "formats") {
-          const title = ((res && res.title) || document.title || "").trim();
-          r = { ...r, title: title || r.title, site: location.hostname.replace(/^www\./, ""), via: ask };
-          cache.set(pick.url, r);
-        }
-        if (menu.classList.contains("open")) show(r);
-      });
-    });
-  }
+  // ---- The smart path (owner, 2026-12-02: "the code could just see what works best for which website"). Every
+  // source that can know this video is asked at once; the first good answer shows, a better one replaces it before the
+  // click, and an error shows only when every source failed. Ranks: on sites yt-dlp knows by name its answer is best
+  // (all qualities, sizes, titles); everywhere else the stream the browser plays is. A site where yt-dlp needed an
+  // account or was blocked is remembered for a week: its streams are asked first, yt-dlp only if they find nothing.
+  const SITE_MEMO = "windm_site_memo";
+  const memoFor = (host) => chrome.storage.local.get(SITE_MEMO).then((r) => ((r && r[SITE_MEMO]) || {})[host] || {}, () => ({}));
+  const remember = (host, patch) =>
+    chrome.storage.local.get(SITE_MEMO).then((r) => {
+      const all = (r && r[SITE_MEMO]) || {};
+      all[host] = { ...(all[host] || {}), ...patch, at: Date.now() };
+      return chrome.storage.local.set({ [SITE_MEMO]: all });
+    }).catch(() => {});
+  const REFUSED = /signed in|sign in|log ?in|account|blocked|not available in your country|doesn't allow|private/i;
+  const WEEK = 7 * 24 * 3600 * 1000;
 
-  function lookupPageFor(url, show, nothingCaught) {
+  async function smartOpen(url, show) {
     if (cache.has(url)) return show(cache.get(url));
     note("Finding qualities…");
+    const host = location.hostname.replace(/^www\./, "");
+    const known = KNOWN_SITES.test(location.hostname);
+    const memo = await memoFor(host);
+    const skipYtdlp = memo.ytdlpRefusedAt && Date.now() - memo.ytdlpRefusedAt < WEEK;
+    const video = current;
+    let best = null;
+    let ytdlpError = null;
+    let drmSeen = false;
+    let streamError = null; // the page's own file or stream was found, but WinDM couldn't read it
+    const offer = (r, rank, source) => {
+      if (r && r.type === "error" && source !== "ytdlp" && source !== "page") streamError = streamError || r;
+      if (!r || r.type !== "formats" || !r.formats || !r.formats.length) return false;
+      if (best && best.rank >= rank) return true;
+      best = { r, rank, source };
+      if (menu.classList.contains("open")) show(r);
+      return true;
+    };
+    const streamRank = known ? 2 : 3;
+    // A post that names its video (Reddit's v.redd.it list, every quality) is exact: nothing else is asked, which
+    // also keeps it quick (owner's test: four lookups at once took 19 s and a one-quality file won).
+    const post = await postSource(video, url);
+    if (offer(post, 9, "post")) {
+      remember(host, { win: "post" });
+      return;
+    }
+    const streamSources = [
+      // the <video> plays a plain file: that very file
+      fileSource(video).then((r) => offer(r, streamRank + 0.2, "file")),
+      // the stream this tab loaded for this video
+      // A player that set up the browser's DRM system isn't always protected (Vimeo, YouTube do it for every video,
+      // add-on test 2026-12-02): DRM is said only when nothing else found the video.
+      caughtSource(video).then((r) => (r && r.drm ? ((drmSeen = true), false) : offer(r, streamRank, "stream"))),
+    ];
+    // Facebook plays like Instagram: a video track and a sound track (background.js `igStreams`)
+    // (its own menu: nothing later replaces it)
+    if (/(^|\.)facebook\.com$/i.test(location.hostname)) streamSources.push(trackSource(url, "Facebook").then((ok) => ok && (best = { rank: 9, source: "tracks" })));
+    const ytdlp = () =>
+      ytdlpSource(url, (page) => offer(page, known ? 2.5 : 1, "page")).then((r) => {
+        if (r && r.type === "formats") return offer(r, known ? 4 : 1.5, "ytdlp");
+        ytdlpError = r;
+        return false;
+      });
+    const runs = skipYtdlp ? streamSources : [...streamSources, ytdlp()];
+    await Promise.all(runs);
+    if (skipYtdlp && !best) await ytdlp();
+    // A player inside a frame whose own address found nothing (Dailymotion's player page, add-on test 2026-12-02):
+    // the page it sits on is asked last, so it never slows the usual answers.
+    if (!best && window !== window.top) {
+      const tab = await tabPage();
+      if (tab && /^https?:/i.test(tab.url) && tab.url !== url) {
+        const r = await ytdlpSource(tab.url, () => {});
+        if (r && r.type === "formats") offer({ ...r, title: r.title || tab.title, pageUrl: tab.url }, 1, "page-of-frame");
+        else if (r && r.message && !/unsupported url/i.test(r.message)) ytdlpError = ytdlpError || r;
+      }
+    }
+    if (best) {
+      // By page address only what belongs to the page (yt-dlp, the page's data): a page with several videos would
+      // otherwise give the next video this one's stream (streams are kept by their own address, `streamFormats`).
+      if (best.r && (best.source === "ytdlp" || best.source === "page")) cache.set(url, best.r);
+      const refused = ytdlpError && REFUSED.test(ytdlpError.message || "");
+      if (refused) remember(host, { ytdlpRefusedAt: Date.now(), win: best.source });
+      else if (best.source === "ytdlp") remember(host, { ytdlpRefusedAt: 0, win: "ytdlp" });
+      return;
+    }
+    if (drmSeen) return menu.classList.contains("open") && show({ type: "error", message: DRM_TEXT });
+    // Nothing anywhere: yt-dlp's words, or ask for a moment of playing (a page's stream is caught once it plays).
+    const msg =
+      ytdlpError && ytdlpError.message && !/unsupported url/i.test(ytdlpError.message)
+        ? ytdlpError.message
+        : streamError && streamError.message
+          ? `WinDM found this video but couldn't read it: ${streamError.message}`
+          : "Play the video for a moment, then press Download video again.";
+    if (menu.classList.contains("open")) show({ type: "error", message: msg });
+  }
+
+  function tabPage() {
+    return new Promise((resolve) => chrome.runtime.sendMessage({ type: "tab_page" }, (r) => resolve(chrome.runtime.lastError ? null : r)));
+  }
+
+  // A stream's qualities from WinDM, asked for the way the page asked; a pick downloads that stream (`via`).
+  function streamFormats(ask, title) {
+    if (cache.has(ask.url)) return Promise.resolve(cache.get(ask.url));
+    return new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "video_formats", ...ask }, (reply) => {
+        let r = chrome.runtime.lastError ? null : reply;
+        if (r && r.type === "formats") {
+          const name = (title || document.title || "").trim();
+          r = { ...r, title: name || r.title, site: location.hostname.replace(/^www\./, ""), via: ask };
+          cache.set(ask.url, r);
+        }
+        resolve(r);
+      }),
+    );
+  }
+
+  // Every file the <video> itself names: what it plays, its src, its <source> children and a data-sources list
+  // (players put one file per quality there). Web links only (a blob: is a stream the page feeds, caughtSource).
+  function elementSources(video) {
+    const out = [];
+    const add = (raw, hint, type) => {
+      let u;
+      try {
+        u = new URL(String(raw || "").trim(), location.href).href;
+      } catch {
+        return;
+      }
+      if (!raw || !/^https?:/i.test(u) || u.split("#")[0] === location.href.split("#")[0] || out.some((x) => x.url === u)) return;
+      out.push({ url: u, hint: String(hint || ""), type: String(type || "") });
+    };
+    if (!video) return out;
+    add(video.currentSrc);
+    add(video.getAttribute("src"));
+    for (const s of video.querySelectorAll("source")) {
+      add(s.getAttribute("src"), s.getAttribute("label") || s.getAttribute("res") || s.getAttribute("size") || s.getAttribute("data-quality") || s.getAttribute("data-res") || s.getAttribute("title"), s.type);
+    }
+    try {
+      const list = JSON.parse(video.getAttribute("data-sources") || "[]");
+      if (Array.isArray(list)) for (const s of list) s && add(s.src || s.file || s.url, s.label || s.res || s.quality, s.type);
+    } catch {
+      /* not a list */
+    }
+    return out;
+  }
+  // A file's height: from what the page labelled it ("720p", "HD 1080"), else from its name ("clip_480p.mp4").
+  function heightOf(src) {
+    let path = src.url.split("?")[0];
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      /* kept as is */
+    }
+    const m = /(\d{3,4})\s*p?\b/i.exec(src.hint) || /(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240|144)p?(?:[^0-9]|$)/i.exec(path);
+    if (m && +m[1] >= 100 && +m[1] <= 4320) return +m[1];
+    return /\b(4k|uhd)\b/i.test(src.hint + " " + path) ? 2160 : /\bhd\b/i.test(src.hint) ? 720 : /\bsd\b/i.test(src.hint) ? 480 : 0;
+  }
+  // A video that names several files (one per quality): every file is a row, best first; WinDM reads each one's size.
+  async function elementFormats(video, list) {
+    // Only a real quality list: at least two different sizes named (one file in two containers, like MP4 + OGG of the
+    // same clip, keeps the usual menu of the file it plays).
+    if (new Set(list.map(heightOf).filter(Boolean)).size < 2) return null;
+    const ask = list.filter((src) => heightOf(src)).slice(0, 6);
+    const answers = await Promise.all(ask.map((src) => streamFormats({ url: src.url, referer: location.href, ua: navigator.userAgent }, document.title).catch(() => null)));
+    const rows = [];
+    ask.forEach((src, i) => {
+      const r = answers[i];
+      if (!r || r.type !== "formats" || !r.formats || !r.formats.length) return;
+      const first = r.formats.find((f) => !f.id.startsWith("audio")) || r.formats[0];
+      const h = heightOf(src);
+      const ext = (/\.(mp4|webm|mkv|mov|m4v|ogv|m3u8|mpd)(\?|$)/i.exec(src.url) || [])[1] || (/webm/i.test(src.type) ? "webm" : "mp4");
+      const kind = /m3u8/i.test(ext) ? "HLS" : /mpd/i.test(ext) ? "DASH" : ext.toUpperCase();
+      rows.push({ id: "best", h, text: `${h ? `${h}p` : src.hint || `Video ${i + 1}`} · ${kind}`, label: h ? `${h}p` : "", size: first.size, via: r.via });
+    });
+    if (rows.length < 2) return null;
+    rows.sort((a, b) => b.h - a.h);
+    return { type: "formats", title: (document.title || "").trim() || "Video", site: location.hostname.replace(/^www\./, ""), via: rows[0].via, formats: rows };
+  }
+
+  function fileSource(video) {
+    const list = elementSources(video);
+    if (list.length > 1) return elementFormats(video, list).then((r) => r || fileOne(video));
+    return fileOne(video);
+  }
+
+  function fileOne(video) {
+    // What it plays (currentSrc), else its src attribute. Never the page itself: an empty src attribute reads as the
+    // page's own address, and the page was sent as the "file" (add-on test 2026-12-02: Bilibili saved its web page, "extension html").
+    const src = video && (video.currentSrc || (video.getAttribute("src") ? video.src : ""));
+    if (!src || !/^https?:/i.test(src) || src.split("#")[0] === location.href.split("#")[0]) return Promise.resolve(null); // blob: = the page feeds it a stream (caughtSource)
+    // Not a placeholder: a site that blocks the post plays a stand-in clip that never shows a picture (TikTok's
+    // playback1.mp4, add-on test 2026-12-02).
+    // A file still loading gets a moment to show its picture (add-on test 2026-12-02: BitChute's player).
+    const ready = () => video.videoWidth > 0 && video.readyState >= 1;
+    const wait = ready()
+      ? Promise.resolve(true)
+      : new Promise((res) => {
+          const done = () => res(ready());
+          video.addEventListener("loadedmetadata", done, { once: true });
+          setTimeout(done, 3000);
+        });
+    // Still no picture: on a site yt-dlp knows by name that's a stand-in (TikTok); anywhere else it's the page's own
+    // file that hasn't loaded yet (Euronews), and WinDM's lookup tells whether it's real.
+    return wait.then((ok) => (ok || !KNOWN_SITES.test(location.hostname) ? streamFormats({ url: src, referer: location.href, ua: navigator.userAgent }, document.title) : null));
+  }
+
+  function postSource(video, url) {
+    const redd = redditStream(video);
+    return redd ? streamFormats({ url: redd.hls, referer: url, ua: navigator.userAgent }, redd.title) : Promise.resolve(null);
+  }
+
+  // The stream this tab loaded for this video: on a feed several play one after another, so the list that was asked
+  // for just before this video started playing (its start = now − how far it has played). Every quality's list
+  // (HLS master, DASH) before single-quality ones.
+  function caughtSource(video) {
+    if (video && video.mediaKeys) return Promise.resolve({ drm: true });
+    return new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "page_streams" }, (res) => {
+        const all = ((!chrome.runtime.lastError && res && res.media) || []).filter((m) => m.kind !== "Audio");
+        if (all.length && all.every((m) => m.drm)) return resolve({ drm: true });
+        const list = all.filter((m) => !m.drm);
+        if (!list.length) return resolve(null);
+        const rank = (m) => (!m.kind.includes("stream") ? 1 : m.master === true ? 4 : m.master === false ? 2 : 3);
+        const started = video && video.currentTime > 0 && !video.paused ? Date.now() - (video.currentTime * 1000) / (video.playbackRate || 1) : null;
+        const before = started ? list.filter((m) => (m.at || 0) <= started + 3000) : [];
+        const pool = before.length ? before : list;
+        const pick = pool.sort((a, b) => (started ? (b.at || 0) - (a.at || 0) : 0) || rank(b) - rank(a) || (a.at || 0) - (b.at || 0))[0];
+        // the newest list asked for before the start; among lists asked for together, the master
+        let sameTime = pool.filter((m) => Math.abs((m.at || 0) - (pick.at || 0)) < 2000).sort((a, b) => rank(b) - rank(a))[0] || pick;
+        // One quality's list (the player switched quality, or loaded it a moment later): the list of every quality the
+        // player read shortly before it holds this one and the sound too (add-on test 2026-12-02: Bitmovin's demo
+        // saved the picture without sound from one quality's list).
+        if (sameTime.master !== true && sameTime.kind.includes("stream")) {
+          const master = list
+            .filter((m) => m.master === true && m.kind === sameTime.kind && (m.at || 0) <= (sameTime.at || 0) + 2000 && (sameTime.at || 0) - (m.at || 0) < 120000)
+            .sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+          if (master) sameTime = master;
+        }
+        streamFormats({ url: sameTime.url, referer: sameTime.referer || location.href, ua: sameTime.ua || navigator.userAgent }, res && res.title).then(resolve);
+      }),
+    );
+  }
+
+  // The page's own data at once (YouTube, X), then yt-dlp's answer with sizes; resolves with the merged answer or
+  // yt-dlp's error.
+  function ytdlpSource(url, early) {
     let page = null;
-    let windm = null;
     pageData(url).then((p) => {
       page = p;
-      if (p && !windm) show(p); // at once; WinDM's sizes follow
+      if (p) early(p);
     });
-    chrome.runtime.sendMessage({ type: "video_formats", url }, (reply) => {
-      windm = chrome.runtime.lastError ? { type: "error", message: "WinDM isn't available" } : reply;
-      // A site WinDM doesn't know, and the page hasn't played anything yet (Round F).
-      if (nothingCaught && windm && windm.type === "error" && /unsupported url/i.test(windm.message || "")) {
-        windm = { type: "error", message: "Play the video for a moment, then press Download video again." };
-      }
-      const all = merge(page, windm);
-      if (all && all.type === "formats" && (!page || windm.type === "formats")) cache.set(url, all);
-      if (menu.classList.contains("open")) show(all);
-    });
+    return new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "video_formats", url }, (reply) => {
+        const windm = chrome.runtime.lastError ? { type: "error", message: "WinDM isn't available" } : reply;
+        resolve(windm && windm.type === "formats" ? merge(page, windm) : windm);
+      }),
+    );
+  }
+
+  // Instagram-style tracks (video + sound) the browser is playing, for sites that play that way (Facebook).
+  function trackSource(url, site) {
+    return new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "ig_streams" }, (r) => {
+        if (chrome.runtime.lastError || !r || !r.video || !r.sure) return resolve(false);
+        const add = igMenu(url, (document.title || `${site} video`).trim(), site);
+        const both = r.audio ? [r.video.url, r.audio.url] : [r.video.url];
+        add("Video with sound · MP4", false, both, (r.video.size || 0) + (r.audio ? r.audio.size || 0 : 0));
+        if (r.audio) {
+          divider();
+          add("Sound only · M4A", true, [r.audio.url], r.audio.size);
+        }
+        resolve(true);
+      }),
+    );
+  }
+
+  // The v.redd.it video of the Reddit post that holds `video` (its player keeps the <video> in a shadow root).
+  function redditStream(video) {
+    if (!video || !/(^|\.)reddit\.com$/.test(location.hostname)) return null;
+    for (let el = video; el; el = el.getRootNode && el.getRootNode().host) {
+      const post = el.closest && el.closest("shreddit-post");
+      if (!post) continue;
+      const m = /^https:\/\/v\.redd\.it\/(\w+)/.exec(post.getAttribute("content-href") || "");
+      return m ? { hls: `https://v.redd.it/${m[1]}/HLSPlaylist.m3u8`, title: post.getAttribute("post-title") || "" } : null;
+    }
+    return null;
   }
 
   // Opens on the press, not the click (FEEDBACK #28: on X and YouTube the first click sometimes did nothing);

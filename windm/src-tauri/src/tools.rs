@@ -78,6 +78,9 @@ pub fn status() -> ToolsStatus {
 pub fn command(path: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(path);
     cmd.env("PYTHONIOENCODING", "utf-8").kill_on_drop(true).stdin(std::process::Stdio::null());
+    // A folder the tool may write in: started by the browser helper, WinDM's own folder is C:\Windows\System32, where
+    // yt-dlp's temporary files failed ("Permission denied: C:\WINDOWS\system32\tmp….tmp", add-on test 2026-12-02).
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
@@ -106,14 +109,13 @@ pub(crate) fn sha256_from_list(text: &str, asset: &str) -> Option<String> {
 /// minutes, and what's downloaded stays in the tools folder's `.windm` work folder, so the next try continues instead
 /// of starting over: Sandbox test 2026-12-01, a slow line to GitHub restarted FFmpeg from zero after each drop). The
 /// finished file is checked against `sha256`; a damaged one is deleted so the next try starts clean.
-async fn fetch(url: &str, dest: &Path, sha256: &str, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<(), String> {
+async fn fetch(url: &str, dest: &Path, sha256: &str, opts: &windm_core::DownloadOptions, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<(), String> {
     // Downloaded under another name and renamed only after the checksum: a half or damaged `yt-dlp.exe` never looks
     // installed (`exe`).
     let got = dest.with_extension("download");
     let client = crate::engine::tools_client();
     let (tx, mut rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-    let opts = windm_core::DownloadOptions::default();
-    let run = windm_core::download(&client, url, &got, &opts, tokio_util::sync::CancellationToken::new(), Some(tx));
+    let run = windm_core::download(&client, url, &got, opts, tokio_util::sync::CancellationToken::new(), Some(tx));
     tokio::pin!(run);
     let outcome = loop {
         tokio::select! {
@@ -191,8 +193,9 @@ async fn check_runs(tool: Tool) -> Result<(), String> {
     Err(format!("The downloaded {} doesn't start. Try again", tool.name()))
 }
 
-/// Download one tool into the tools folder. `on_progress(done, total)`.
-pub async fn install(tool: Tool, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<(), String> {
+/// Download one tool into the tools folder with `opts` (the engine's connections per file / per server, like file
+/// downloads). `on_progress(done, total)`.
+pub async fn install(tool: Tool, opts: &windm_core::DownloadOptions, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<(), String> {
     if !cfg!(windows) {
         return if exe(tool).is_some() { Ok(()) } else { Err(format!("Install {} and put it on PATH", tool.name())) };
     }
@@ -202,14 +205,14 @@ pub async fn install(tool: Tool, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)
         Tool::YtDlp => {
             let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
             let sum = published_sha256(&format!("{base}/SHA2-256SUMS"), "yt-dlp.exe").await?;
-            fetch(&format!("{base}/yt-dlp.exe"), &dir.join("yt-dlp.exe"), &sum, on_progress).await?;
+            fetch(&format!("{base}/yt-dlp.exe"), &dir.join("yt-dlp.exe"), &sum, opts, on_progress).await?;
         }
         Tool::Ffmpeg => {
             let base = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest";
             let asset = "ffmpeg-master-latest-win64-gpl.zip";
             let sum = published_sha256(&format!("{base}/checksums.sha256"), asset).await?;
             let zip_path = dir.join("ffmpeg.zip");
-            fetch(&format!("{base}/{asset}"), &zip_path, &sum, on_progress).await?;
+            fetch(&format!("{base}/{asset}"), &zip_path, &sum, opts, on_progress).await?;
             let result = (|| -> Result<(), String> {
                 let mut zip = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
                 for name in ["ffmpeg.exe", "ffprobe.exe"] {
@@ -229,7 +232,7 @@ pub async fn install(tool: Tool, on_progress: &(dyn Fn(u64, Option<u64>) + Sync)
             let asset = "deno-x86_64-pc-windows-msvc.zip";
             let sum = published_sha256(&format!("{base}/{asset}.sha256sum"), asset).await?;
             let zip_path = dir.join("deno.zip");
-            fetch(&format!("{base}/{asset}"), &zip_path, &sum, on_progress).await?;
+            fetch(&format!("{base}/{asset}"), &zip_path, &sum, opts, on_progress).await?;
             let result = (|| -> Result<(), String> {
                 let mut zip = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
                 let mut src = zip.by_name("deno.exe").map_err(|_| "deno.exe not found in the Deno download".to_string())?;
@@ -280,7 +283,7 @@ pub(crate) fn short_version(tool: Tool, line: &str) -> Option<String> {
 
 /// Deno updates itself once a day like yt-dlp (owner, 2026-11-30): only when GitHub's latest release is newer than
 /// the one here, the old copy kept and put back when the new one doesn't start. `Ok(true)` = a new Deno is in place.
-pub async fn update_deno() -> Result<bool, String> {
+pub async fn update_deno(opts: &windm_core::DownloadOptions) -> Result<bool, String> {
     let Some(path) = exe(Tool::Deno) else { return Ok(false) };
     let have = version(Tool::Deno).await.map_err(|e| format!("Couldn't read this Deno's version: {e}"))?;
     // GitHub answers /releases/latest with a redirect to /releases/tag/v2.x.y.
@@ -294,7 +297,7 @@ pub async fn update_deno() -> Result<bool, String> {
     }
     let backup = path.with_extension("old.exe");
     std::fs::copy(&path, &backup).map_err(|e| format!("Couldn't keep the old Deno: {e}"))?;
-    if let Err(e) = install(Tool::Deno, &|_, _| {}).await {
+    if let Err(e) = install(Tool::Deno, opts, &|_, _| {}).await {
         if version(Tool::Deno).await.is_err() {
             let _ = std::fs::copy(&backup, &path);
         }

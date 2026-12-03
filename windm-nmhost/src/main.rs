@@ -67,18 +67,45 @@ async fn main() {
 
     let mut stdin = tokio::io::stdin();
     loop {
-        let msg: Option<Incoming> = match framing::read_message(&mut stdin).await {
+        let raw: Option<serde_json::Value> = match framing::read_message(&mut stdin).await {
             Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                // Not JSON at all: the frame was read whole, so the next one can still be read.
+                note_bad_request(&format!("not JSON: {e}"), None);
+                continue;
+            }
             Err(e) => {
                 tracing::error!("reading from stdin: {e}");
                 break;
             }
         };
-        let Some(msg) = msg else {
+        let Some(raw) = raw else {
             tracing::info!("stdin closed (extension disconnected); shutting down");
             break;
         };
-        handle_message(msg, active.clone(), out_tx.clone()).await;
+        // A request with a value of the wrong kind (a size with a decimal point, a number where text belongs) used to
+        // end the helper: every request waiting with it then showed "WinDM didn't answer" (owner's Edge, Instagram,
+        // 2026-12-02). Now that one request gets an answer that says why, and the helper keeps going.
+        let msg: Incoming = match serde_json::from_value(raw.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                note_bad_request(&e.to_string(), Some(&raw));
+                if let Some(reply) = bad_request_reply(&raw, &e.to_string()) {
+                    let _ = out_tx.send(reply);
+                }
+                continue;
+            }
+        };
+        // Requests WinDM answers (qualities, video, grab, prefs…) each run on their own task: a quality lookup (yt-dlp,
+        // up to 120 s) must not hold back the next message. Before, the add-on's early lookup on hover kept a quality
+        // click waiting until the add-on gave up ("WinDM didn't answer", owner's test 2026-12-01). Replies carry their
+        // request's id, so their order doesn't matter. Downloads and Cancel stay in order (a Cancel must find its
+        // download registered).
+        if matches!(msg, Incoming::Download { .. } | Incoming::Cancel { .. } | Incoming::Ping) {
+            handle_message(msg, active.clone(), out_tx.clone()).await;
+        } else {
+            tokio::spawn(handle_message(msg, active.clone(), out_tx.clone()));
+        }
     }
 
     shutdown_gracefully(active).await;
@@ -97,9 +124,45 @@ async fn run_writer(mut rx: mpsc::UnboundedReceiver<Outgoing>) {
     let mut stdout = tokio::io::stdout();
     while let Some(msg) = rx.recv().await {
         if let Err(e) = framing::write_message(&mut stdout, &msg).await {
+            // A reply over the browser's size cap is refused before anything is written: skip only that one.
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                note_bad_request(&format!("reply not sent: {e}"), None);
+                continue;
+            }
             tracing::error!("writing to stdout: {e}");
             break;
         }
+    }
+}
+
+/// The answer to a request the helper couldn't read: an error for its id, so the add-on shows why at once.
+fn bad_request_reply(raw: &serde_json::Value, why: &str) -> Option<Outgoing> {
+    let id = raw.get("id")?.as_str()?.to_string();
+    Some(Outgoing::Error { id, message: format!("WinDM couldn't read this request from the add-on ({why}). Update the add-on (Reload) and try again.") })
+}
+
+/// One line in WinDM's logs folder (`helper.log`): the browser drops the helper's own output, so this is the only
+/// place a refused request can be seen. The request's type and field names only, never their values (cookies).
+fn note_bad_request(why: &str, raw: Option<&serde_json::Value>) {
+    tracing::error!("bad request: {why}");
+    let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinDM").join("logs")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("helper.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let what = raw
+        .map(|r| {
+            let kind = r.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+            let fields: Vec<&str> = r.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+            format!("{kind} [{}]", fields.join(", "))
+        })
+        .unwrap_or_default();
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let line = format!("{secs} refused {what}: {why}\n");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -420,5 +483,25 @@ fn run_install(args: &[String]) {
             eprintln!("install failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_it_cant_read_gets_an_error_for_its_id() {
+        // Owner's Edge, 2026-12-02: one value of the wrong kind used to end the helper ("WinDM didn't answer").
+        let raw = serde_json::json!({ "type": "video", "id": "v7", "url": "https://x/", "quality": "best", "size": 1234.5 });
+        let err = serde_json::from_value::<Incoming>(raw.clone()).unwrap_err();
+        match bad_request_reply(&raw, &err.to_string()) {
+            Some(Outgoing::Error { id, message }) => {
+                assert_eq!(id, "v7");
+                assert!(message.contains("floating point"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(bad_request_reply(&serde_json::json!({ "type": "video" }), "x").is_none());
     }
 }

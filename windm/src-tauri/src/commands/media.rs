@@ -36,7 +36,7 @@ pub struct LinkInfo {
 pub async fn analyze_video(engine: State<'_, Shared>, url: String) -> Result<media::VideoInfo, String> {
     engine.ensure_tools(&engine::Engine::video_tools(&url, false), None).await?;
     let text = engine.yt_cookies_for(&url);
-    let cookies = text.as_deref().and_then(media::CookieFile::new);
+    let cookies = text.as_deref().and_then(|t| media::CookieFile::new(t, &url));
     media::analyze_video_cached(&url, cookies.as_ref().map(|c| c.path())).await.map_err(|e| {
         if e.starts_with(media::BOT_CHECK) { engine.bot_check_text(text.is_some(), true) } else { e }
     })

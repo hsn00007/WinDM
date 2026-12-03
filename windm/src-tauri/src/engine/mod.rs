@@ -913,7 +913,7 @@ impl Engine {
                 if crate::tools::exe(crate::tools::Tool::YtDlp).is_some() && s.ytdlp_updated != today && crate::media::update_ytdlp().await.is_ok() {
                     updater.update_settings(|s| s.ytdlp_updated = today.clone());
                 }
-                if crate::tools::exe(crate::tools::Tool::Deno).is_some() && s.deno_updated != today && crate::tools::update_deno().await.is_ok() {
+                if crate::tools::exe(crate::tools::Tool::Deno).is_some() && s.deno_updated != today && crate::tools::update_deno(&updater.tool_options()).await.is_ok() {
                     updater.update_settings(|s| s.deno_updated = today);
                 }
             }
@@ -1544,19 +1544,31 @@ impl Engine {
             let _updating = self.update_lock.lock().await;
             return Ok(());
         }
-        let waiting = task_id.map(|id| {
-            self.tool_waiters.locked().push(id.to_string());
-            self.update(id, |t| t.stage = Some("Getting the video tools (first use only)".into()));
-            id.to_string()
-        });
-        let result = self.fetch_tools(needed).await;
-        if let Some(id) = waiting {
-            let mut w = self.tool_waiters.locked();
-            if let Some(i) = w.iter().position(|x| *x == id) {
-                w.remove(i);
+        // Off the waiting list however this ends, also when the download is paused while it waits (the future is
+        // dropped then, `run_media`).
+        struct Waiting<'a>(&'a Engine, String);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let mut w = self.0.tool_waiters.locked();
+                if let Some(i) = w.iter().position(|x| *x == self.1) {
+                    w.remove(i);
+                }
             }
         }
-        result
+        let _waiting = task_id.map(|id| {
+            self.tool_waiters.locked().push(id.to_string());
+            self.update(id, |t| t.stage = Some("Getting the video tools (first use only)".into()));
+            Waiting(self, id.to_string())
+        });
+        self.fetch_tools(needed).await
+    }
+
+    /// How the video tools download: Connections per file and Connections per server like a file download.
+    fn tool_options(&self) -> windm_core::DownloadOptions {
+        let mut opts = windm_core::DownloadOptions::default();
+        opts.max_connections = self.settings().connections.max(1);
+        opts.servers = Some(self.servers.clone());
+        opts
     }
 
     async fn fetch_tools(&self, needed: &[crate::tools::Tool]) -> Result<(), String> {
@@ -1580,7 +1592,7 @@ impl Engine {
                 }
             };
             show(0, None);
-            if let Err(e) = crate::tools::install(tool, &show).await {
+            if let Err(e) = crate::tools::install(tool, &self.tool_options(), &show).await {
                 // "failed": the download window drops its progress line and offers "Get them now" again.
                 let _ = self.app.emit("tools-progress", ("failed", 0u64, None::<u64>));
                 return Err(e);
