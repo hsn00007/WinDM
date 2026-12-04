@@ -1,49 +1,58 @@
-<p align="center"><img src="docs/images/logo.png" width="96" alt="WinDM logo"></p>
-
-<h1 align="center">WinDM</h1>
-
-<p align="center">A download manager for Windows 11 — files, videos and torrents in one queue.<br>
-No accounts, no sign-ins, no ads, no tracking.</p>
-
 <p align="center">
-  <a href="../../releases/latest"><b>Download the latest release</b></a> ·
-  <a href="docs/BUILDING.md">Build from source</a> ·
-  <a href="LICENSE">MIT licence</a>
+  <img src="docs/images/readme-hero.png" width="100%" alt="WinDM: Download anything, from anywhere. Files, videos, music and torrents in one fast queue. No accounts, no ads, nothing to set up.">
 </p>
 
-<p align="center"><img src="docs/images/settings.png" width="760" alt="WinDM's main window with Settings open"></p>
+<p align="center">
+  <a href="https://github.com/hsn00007/WinDM/releases/latest/download/WinDM-Setup.exe"><img src="docs/images/btn-download-windows.png" height="48" alt="Download for Windows"></a>
+</p>
 
-## What it does
+<p align="center">Free and open source · For Windows 11 · <a href="#download">All versions</a></p>
 
-- **Fast, resumable file downloads** — splits a file into up to 32 pieces, keeps every byte across a pause, a lost
-  connection or a crash, and goes on with fewer connections when a site limits them.
-- **Videos and music** from YouTube, X, Instagram and many other sites, through [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-  and [FFmpeg](https://ffmpeg.org) (WinDM fetches them the first time you need them). Play a video while it downloads.
-  HLS and DASH streams download in WinDM's own engine: several pieces at once, and Pause / Resume go on where they stopped.
-- **Torrents and magnet links**, built in (no extra program).
-- **Site grabber** — every file, image, SVG or GIF on a page, picked from one list.
-- **FTP, FTPS and SFTP**, queues, a scheduler, speed limits, and a "sign in" window for sites that ask for a password
-  (kept only until WinDM closes).
-- **Browser add-on** for Edge and Chrome: downloads go to WinDM, and a **Download video** button appears on videos.
-- **Updates itself**: new versions download in the background and install when you restart or quit WinDM (never
-  during a download). Turn it off in Settings › About to only be told.
-- A native Windows 11 look (Fluent UI, Mica), dark and light themes.
+<br>
 
-| Download video button | Download window |
-|---|---|
-| <img src="docs/images/video-button.png" alt="The Download video button on a web page"> | <img src="docs/images/download-window.png" alt="WinDM's download window over a web page"> |
+<p align="center">
+  <img src="docs/images/readme-sites.png" width="100%" alt="Paste a link. That's it. Videos and music from YouTube, X, Instagram, Reddit, Facebook, TikTok, Twitch, Spotify and many more.">
+</p>
+
+<p align="center">
+  <img src="docs/images/readme-features.png" width="100%" alt="Everything in one app: video or audio, see the speed, torrents, grab a website, edit SVG, songs with covers, custom themes, sounds and moving icons, scheduler.">
+</p>
 
 ## Install
 
-1. Download `WinDM-Setup.exe` from the [latest release](../../releases/latest) and run it.
-   Windows may show "Windows protected your PC": click **More info › Run anyway**. WinDM isn't code-signed yet, so
-   Windows doesn't know the publisher.
-2. The setup installs WinDM, connects the browser helper and starts WinDM. Nothing else to click.
-3. **Browser add-on** (until it's in the Edge store): in WinDM open **Settings › Browser › Open folder** next to
-   "Browser add-on". In Edge go to `edge://extensions` (Chrome: `chrome://extensions`), turn on **Developer mode**,
-   click **Load unpacked** and pick that `browser-extension` folder.
+<p align="center">
+  <img src="docs/images/readme-windows-warning.png" width="100%" alt="Windows will warn you. That's expected. WinDM isn't code-signed yet. Step 1: click More info. Step 2: click Run anyway.">
+</p>
 
-Remove it from **Windows Settings › Apps › Installed apps › WinDM**. Your downloaded files stay where they are.
+1. Download **WinDM-Setup.exe** below and run it.
+2. Windows says "Windows protected your PC": click **More info**, then **Run anyway**. WinDM isn't code-signed yet, so
+   Windows doesn't know who made it.
+3. The setup installs WinDM, connects the browser helper and starts WinDM.
+
+### Add it to your browser
+
+<p align="center">
+  <img src="docs/images/readme-browser-addon.png" width="100%" alt="Add it to your browser: 1. In WinDM, Settings › Browser › Open folder. 2. In Edge, open edge://extensions and turn on Developer mode. 3. Click Load unpacked and pick that folder.">
+</p>
+
+1. In WinDM: **Settings › Browser › Open folder**.
+2. In Edge open `edge://extensions` (Chrome: `chrome://extensions`) and turn on **Developer mode**.
+3. Click **Load unpacked** and pick that folder.
+
+To remove WinDM: **Windows Settings › Apps › Installed apps › WinDM**. Your downloaded files stay where they are.
+
+## Download
+
+The newest version is at the top. WinDM 1.9.30 and newer update themselves.
+
+| Version | What's new | Released | |
+|---|---|---|---|
+| **WinDM 1.9.41** (latest) | Windows open at their final size; new windows no longer open on top of each other | 4&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.41">](https://github.com/hsn00007/WinDM/releases/download/v1.9.41/WinDM-Setup.exe) |
+| **WinDM 1.9.40** | Download video works on many more sites | 3&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.40">](https://github.com/hsn00007/WinDM/releases/download/v1.9.40/WinDM-Setup.exe) |
+| **WinDM 1.9.37** | Clear messages instead of an empty window | 1&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.37">](https://github.com/hsn00007/WinDM/releases/download/v1.9.37/WinDM-Setup.exe) |
+| **WinDM 1.9.36** | Installs on any Windows PC; video tools no longer start over | 1&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.36">](https://github.com/hsn00007/WinDM/releases/download/v1.9.36/WinDM-Setup.exe) |
+
+[All versions →](../../releases)
 
 ## Privacy
 
@@ -80,6 +89,8 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 | `windm-setup/` | The small setup window (`WinDM-Setup.exe`) that runs the installer |
 | `extension-chrome/` | The browser add-on (Manifest V3, Edge and Chrome) |
 
+Build it yourself: [docs/BUILDING.md](docs/BUILDING.md).
+
 ## Contributing
 
 Bug reports and ideas are welcome in [Issues](../../issues). See [CONTRIBUTING.md](CONTRIBUTING.md) and, for security
@@ -90,4 +101,5 @@ problems, [SECURITY.md](SECURITY.md).
 WinDM is released under the [MIT licence](LICENSE). It is built on open-source libraries listed with their licences
 in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Thanks to [Animate UI](https://animate-ui.com) for WinDM's switches, menus, dialogs and pop-ups.
+Thanks to [Animate UI](https://animate-ui.com) for WinDM's switches, menus, dialogs and pop-ups. Site logos on this
+page: [Simple Icons](https://simpleicons.org) (CC0); icons: [Hugeicons](https://hugeicons.com) free set (MIT).
