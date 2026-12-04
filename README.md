@@ -55,6 +55,21 @@ Once a day WinDM asks this repository's latest release whether there's a new ver
 `latest.json` from GitHub; nothing about you is sent). Updates are signed, and WinDM installs only a file whose
 signature matches.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Only WinDM's own programs are signed (`WinDM-Setup.exe` and the installer it contains), built by this repository's
+  [release build](.github/workflows/release.yml) on GitHub from the code you see here. Nothing built on a personal PC is
+  signed, and no other project's files are signed with WinDM's certificate.
+- **Committers and reviewers:** [hsn00007](https://github.com/hsn00007). A change from anyone else is reviewed by a
+  committer before it is merged.
+- **Approvers:** [hsn00007](https://github.com/hsn00007). Every release is approved by hand before it is signed.
+- **Privacy:** this program will not transfer any information to other networked systems unless specifically requested
+  by the user or the person installing or operating it (see [Privacy](#privacy) for the downloads you start and the
+  daily update check).
+
 ## Project layout
 
 | Folder | What it is |
@@ -74,3 +89,5 @@ problems, [SECURITY.md](SECURITY.md).
 
 WinDM is released under the [MIT licence](LICENSE). It is built on open-source libraries listed with their licences
 in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Thanks to [Animate UI](https://animate-ui.com) for WinDM's switches, menus, dialogs and pop-ups.
