@@ -69,13 +69,14 @@ pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, wid
     // before the page draws.
     let builder = builder.background_color(base_color(&settings));
     // Hidden until its page has drawn and sized itself (owner, 2026-11-28: Add download flashed a faint outline, then a
-    // big empty box, then shrank). The page calls `window_ready`; if it can't, the window shows anyway after 1.5 s.
+    // big empty box, then shrank). The page calls `window_ready`; if it can't, the window shows anyway after 2.5 s
+    // (the Download video window waits up to 1.2 s for its qualities after its page has loaded).
     let builder = builder.visible(false);
     if let Ok(w) = builder.build() {
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
             if w.is_visible().is_ok_and(|v| !v) {
-                let _ = w.center();
+                place(&w);
                 let _ = w.show();
                 bring_to_front(w);
             }
@@ -91,14 +92,69 @@ fn open_settings_page(app: AppHandle, page: String) {
 }
 
 /// A small window's page has drawn itself at its size: show it, in front (see `open_small_window`).
+// async: it waits for the size below; a sync command runs on the main thread, which is the one that applies it.
 #[tauri::command]
-fn window_ready(window: tauri::WebviewWindow) {
+async fn window_ready(window: tauri::WebviewWindow, width: Option<f64>, height: Option<f64>) {
     if window.is_visible().is_ok_and(|v| !v) {
+        // Windows applies a size change later (tao posts it: SWP_ASYNCWINDOWPOS), so the page's own setSize could still
+        // be waiting when the window showed: it opened at its first size, then shrank (owner, 2026-12-03: empty space at
+        // the bottom for a moment). Wait until Windows has the page's size (at most ~0.3 s).
+        if let (Some(w), Some(h)) = (width, height) {
+            let want = tauri::LogicalSize::new(w, h).to_physical::<i32>(window.scale_factor().unwrap_or(1.0));
+            let _ = window.set_size(tauri::LogicalSize::new(w, h));
+            for _ in 0..30 {
+                if window.inner_size().is_ok_and(|s| (s.width as i32 - want.width).abs() <= 2 && (s.height as i32 - want.height).abs() <= 2) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         // Centered at its final size here, right before it shows (owner, 2026-11-28 late: the download window showed,
         // then jumped to the middle: the page's own center() ran ~0.6 s after the window was shown).
-        let _ = window.center();
+        place(&window);
         let _ = window.show();
         bring_to_front(window);
+    }
+}
+
+/// The small windows that open in the middle of the screen (not the main window, not the flyouts under a button).
+const PLACED_KINDS: [&str; 9] = ["add", "login", "exists", "limit", "confirm", "video", "dl", "playlist", "spotify"];
+
+/// Centers a small window; when another visible one already sits there, it opens a step lower and to the right, as
+/// Windows cascades its windows (owner, 2026-12-03: windows exactly on top of each other couldn't be told apart).
+fn place(w: &tauri::WebviewWindow) {
+    let _ = w.center();
+    let (Ok(mut pos), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
+    let small = |label: &str| PLACED_KINDS.iter().any(|k| label.strip_prefix(k).is_some_and(|r| r.starts_with('-')));
+    let taken: Vec<tauri::PhysicalPosition<i32>> = w
+        .app_handle()
+        .webview_windows()
+        .values()
+        .filter(|o| o.label() != w.label() && small(o.label()))
+        .filter(|o| o.is_visible().unwrap_or(false) && !o.is_minimized().unwrap_or(false))
+        .filter_map(|o| o.outer_position().ok())
+        .collect();
+    let step = (32.0 * w.scale_factor().unwrap_or(1.0)).round() as i32;
+    // The work area's bottom right: a step that would push the window off the screen isn't taken.
+    let edge = w.current_monitor().ok().flatten().map(|m| {
+        let (p, s) = (m.work_area().position, m.work_area().size);
+        (p.x + s.width as i32, p.y + s.height as i32)
+    });
+    let near = |a: &tauri::PhysicalPosition<i32>| taken.iter().any(|t| (t.x - a.x).abs() < step / 2 && (t.y - a.y).abs() < step / 2);
+    let mut moved = false;
+    for _ in 0..10 {
+        if !near(&pos) {
+            break;
+        }
+        let next = tauri::PhysicalPosition::new(pos.x + step, pos.y + step);
+        if edge.is_some_and(|(r, b)| next.x + size.width as i32 > r || next.y + size.height as i32 > b) {
+            break;
+        }
+        pos = next;
+        moved = true;
+    }
+    if moved {
+        let _ = w.set_position(pos);
     }
 }
 

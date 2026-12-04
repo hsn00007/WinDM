@@ -1,6 +1,6 @@
 [package]
 name = "windm-setup"
-version = "1.9.40"
+version = "1.9.41"
 license = "MIT"
 edition = "2021"
 description = "WinDM's setup window: runs the real WinDM installer silently and shows its progress (v1.5)."

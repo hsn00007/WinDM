@@ -35,6 +35,8 @@ function useFitWindow(ref: React.RefObject<HTMLDivElement | null>, width: number
   // The last size change, and a way to measure now, so a flyout shows itself only after it has its size (M7).
   const sized = useRef<Promise<unknown>>(Promise.resolve());
   const fitNow = useRef<() => void>(() => {});
+  // The last size asked for (logical px), given to `window_ready` so the window shows only at that size.
+  const lastSize = useRef<{ width: number; height: number } | undefined>(undefined);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -61,6 +63,7 @@ function useFitWindow(ref: React.RefObject<HTMLDivElement | null>, width: number
         const win = getCurrentWindow();
         centered = true;
         const size = new LogicalSize(Math.round(lastW * z), Math.min(Math.ceil(h * z), window.screen.availHeight * z - 80));
+        lastSize.current = { width: size.width, height: size.height };
         // Each resize waits for the one before, so "shown" waits for the last size. The window is centered by the
         // backend right before it shows (`window_ready`), at its final size (owner, 2026-11-28 late: it jumped).
         sized.current = sized.current.then(() => win.setSize(size)).catch(() => {});
@@ -77,23 +80,35 @@ function useFitWindow(ref: React.RefObject<HTMLDivElement | null>, width: number
       mo.disconnect();
     };
   }, [ref, width]);
-  return { sized, fitNow };
+  return { sized, fitNow, lastSize };
 }
 
 // The start windows are 580 wide so "Cancel · Speed · Download later · <queue> | ▾ · Start download" fits with a long
 // queue name (owner, 2026-11-28 late; it measured 575 px, it was 540 / 560).
 const WIDTH: Record<SmallKind, number> = { add: 580, login: 480, exists: 500, limit: 480, dl: 480, confirm: 580, video: 580, playlist: 640, spotify: 580, speed: 280, prespeed: 280, when: 270, queues: 240 };
 
+/** How long the Download video window waits for its qualities before it shows anyway ("Finding qualities…"). The
+ *  backend's own fallback (`open_small_window`) waits longer. */
+const VIDEO_WAIT = 1200;
+
 /** The flyout window has been shown (each flyout is its own page, so one flag is enough). */
 let flyShown = false;
 
 export function SmallWindow({ kind, id }: { kind: SmallKind; id: string }) {
   const box = useRef<HTMLDivElement>(null);
-  const { sized, fitNow } = useFitWindow(box, WIDTH[kind], !isFlyout(kind));
+  const { sized, fitNow, lastSize } = useFitWindow(box, WIDTH[kind], !isFlyout(kind));
   const [state, setState] = useState<AppState | null>(null);
   const [payload, setPayload] = useState<unknown>(null);
   const [missing, setMissing] = useState(false);
   const [systemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  // The Download video window waits for its qualities before it shows (at most VIDEO_WAIT ms; usually they were read
+  // when the page's quality list opened), so it opens at its final size (owner, 2026-12-03).
+  const [settled, setSettled] = useState(kind !== "video");
+  useEffect(() => {
+    if (settled) return;
+    const t = setTimeout(() => setSettled(true), VIDEO_WAIT);
+    return () => clearTimeout(t);
+  }, [settled]);
   useEffect(() => startSound(), []);
   // A flyout window (#55, #102) closes when you click anywhere else, or press Esc.
   useEffect(() => {
@@ -219,17 +234,17 @@ export function SmallWindow({ kind, id }: { kind: SmallKind; id: string }) {
   } else if (state && kind === "spotify" && payload) {
     body = <SpotifyWindow pending={payload as PendingSpotify} settings={state.settings} queues={state.queues} onDone={afterStart} />;
   } else if (state && kind === "video" && payload) {
-    body = <VideoConfirmDialog pending={payload as PendingVideo} settings={state.settings} queues={state.queues} tools={state.tools} tasks={state.tasks} onDone={afterStart} />;
+    body = <VideoConfirmDialog pending={payload as PendingVideo} settings={state.settings} queues={state.queues} tools={state.tools} tasks={state.tasks} onDone={afterStart} onSettled={() => setSettled(true)} />;
   }
   // Small windows are built hidden too (owner, 2026-11-28): shown once the page has its content and its size.
-  const pageReady = !isFlyout(kind) && !!state && (kind === "dl" || payload !== null || missing);
+  const pageReady = !isFlyout(kind) && !!state && (kind === "dl" || (payload !== null && settled) || missing);
   useEffect(() => {
     if (!pageReady) return;
     let alive = true;
     (async () => {
       fitNow.current();
       await sized.current;
-      if (alive) api.windowReady().catch(() => {});
+      if (alive) api.windowReady(lastSize.current).catch(() => {});
     })();
     return () => {
       alive = false;

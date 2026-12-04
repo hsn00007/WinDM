@@ -184,7 +184,7 @@ export function FileInfoDialog({ pending, settings, onDone, queues }: { pending:
 const size = (q: { size: number | null; approx?: boolean }) => (q.size ? `${q.approx ? "about " : ""}${formatBytes(q.size)}` : "");
 
 /** Download video: the picked video with its quality picker (Video / Audio only), then the download window opens. */
-export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, tasks }: { pending: PendingVideo; settings: Settings; onDone: (started: Task | null) => void; queues?: Queue[]; tools?: AppState["tools"]; tasks?: Task[] }) {
+export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, tasks, onSettled }: { pending: PendingVideo; settings: Settings; onDone: (started: Task | null) => void; queues?: Queue[]; tools?: AppState["tools"]; tasks?: Task[]; onSettled?: () => void }) {
   const s = useStyles();
   const [directory, setDirectory] = useState(pending.folder ?? "");
   const [busy, setBusy] = useState(false);
@@ -197,6 +197,11 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const [tab, setTab] = useState<"video" | "audio">(pending.quality.startsWith("audio") ? "audio" : "video");
   const [chosen, setChosen] = useState(pending.quality);
 
+  // The qualities are known (or the lookup failed): the window can show at its final size (owner, 2026-12-03: it
+  // opened sized for "Finding qualities…", then shrank, leaving empty space at the bottom for a moment).
+  useEffect(() => {
+    if (streams || info) onSettled?.();
+  }, [streams, info]);
   useEffect(() => {
     if (streams) return;
     let alive = true;

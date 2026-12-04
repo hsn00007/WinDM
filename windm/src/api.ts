@@ -497,7 +497,7 @@ export const api = {
   openFlyout: (kind: "speed" | "prespeed" | "when" | "queues", id: string, x: number, y: number, width: number, height: number, show = true, top?: number) =>
     invoke<boolean>("open_flyout", { kind, id, x, y, width, height, show, top }),
   /** From a small window's page: drawn and sized, show the window. */
-  windowReady: () => invoke("window_ready"),
+  windowReady: (size?: { width: number; height: number }) => invoke("window_ready", { width: size?.width ?? null, height: size?.height ?? null }),
   /** WinDM's main window with Settings open at that page ("speed" for the limit dialog). */
   openSettingsPage: (page: string) => invoke("open_settings_page", { page }),
   /** From a flyout page: it lost the focus or got Esc. */
