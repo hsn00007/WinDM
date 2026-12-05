@@ -427,6 +427,7 @@ export const api = {
   installTools: (force: boolean) => invoke<ToolsStatus>("install_tools", { force }),
   checkTools: () => invoke<ToolCheck[]>("check_tools"),
   appUpdateState: () => invoke<AppUpdateState>("app_update_state"),
+  appUpdatePrompt: () => invoke<UpdatePrompt | null>("app_update_prompt"),
   appUpdateCheck: () => invoke("app_update_check"),
   appUpdateDownload: () => invoke("app_update_download"),
   appUpdateInstall: () => invoke("app_update_install"),
@@ -874,11 +875,16 @@ export type AppUpdateState =
   | { state: "idle" }
   | { state: "checking" }
   | { state: "latest" }
-  | { state: "available"; version: string }
+  | { state: "available"; version: string; versions: VersionNotes[] }
   | { state: "downloading"; version: string; percent: number }
   | { state: "ready"; version: string }
   | { state: "waiting"; version: string }
   | { state: "failed"; message: string };
+
+/** The update window (owner, 2026-12-06): the new version and what's new in it. */
+/** What's new in one version (newest first; every version newer than yours). */
+export type VersionNotes = { version: string; notes: string[] };
+export type UpdatePrompt = { version: string; versions: VersionNotes[] };
 
 /** The update's state in a few words (Settings › General, under the version). */
 export function updateText(u: AppUpdateState | null): string | undefined {
@@ -888,13 +894,13 @@ export function updateText(u: AppUpdateState | null): string | undefined {
     case "latest":
       return "You have the latest version";
     case "available":
-      return `WinDM ${u.version} is available`;
+      return `Update available: WinDM ${u.version}`;
     case "downloading":
       return `Downloading WinDM ${u.version}… ${u.percent} %`;
     case "ready":
-      return `WinDM ${u.version} is ready. It installs when you restart or quit WinDM`;
+      return `Installing WinDM ${u.version}… WinDM restarts by itself`;
     case "waiting":
-      return `WinDM ${u.version} installs when the downloads finish`;
+      return `WinDM ${u.version} installs when your downloads finish`;
     case "failed":
       return u.message;
     default:

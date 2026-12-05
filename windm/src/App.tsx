@@ -21,9 +21,10 @@ import {
 } from "@fluentui/react-components";
 import { ask, notify, Toaster } from "./ui/Toast";
 import { ThemeButton } from "./ui/ThemeButton";
-import { api, AppState, formatBytes, hostOf, listenMainTasks, isPlaylist, isSpotify, isUrl, isWrappedLink, LinkRoute, normalizeUrl, routeLink, sureRoute, Queue, SavedGif, SavedSite, Settings, Task, type AppUpdateState } from "./api";
+import { api, AppState, formatBytes, hostOf, listenMainTasks, isPlaylist, isSpotify, isUrl, isWrappedLink, LinkRoute, normalizeUrl, routeLink, sureRoute, Queue, SavedGif, SavedSite, Settings, Task } from "./api";
 import { accentVars, applyRootTheme, applyText, buildTheme, captionCloseHover, Mode as ThemeMode, resolveTheme, themeVars, winui } from "./theme";
 import { SettingsPopup as SettingsPopupInner } from "./settings";
+import { UpdateWindow } from "./appupdate";
 // Settings shows no download progress: it renders again only when its own props change (launch review M6).
 const SettingsPopup = memo(SettingsPopupInner);
 import { I } from "./icons";
@@ -359,15 +360,6 @@ export function App() {
       // The browser add-on changed a setting it shares with WinDM (Settings › Browser): take it, so the next save
       // from this window doesn't put the old value back.
       listen<Settings>("settings-changed", (e) => setState((old) => (old ? { ...old, settings: e.payload } : old))),
-      // Automatic app updates (owner, 2026-11-30): "Update ready · Restart now" (closing it = Later: it installs when
-      // WinDM quits); with Update automatically off, only "a new version is available".
-      listen<AppUpdateState>("app-update", (e) => {
-        const u = e.payload;
-        if (u.state === "ready")
-          ask({ id: "app-update", title: `Update ready · WinDM ${u.version}`, description: "It installs when you quit WinDM, or now:", action: { label: "Restart now", onClick: () => void api.appUpdateInstall() }, timeout: 30000, onClose: () => {} });
-        else if (u.state === "available") notify.info(`WinDM ${u.version} is available`, "A new version is out.", { label: "Download", onClick: () => void api.appUpdateDownload() });
-        else if (u.state === "waiting") notify.info(`WinDM ${u.version} installs when the downloads finish`, "WinDM restarts by itself then.");
-      }),
       listen<string>("open-settings", (e) => {
         setSettingsPage(e.payload);
         setPopup("settings");
@@ -719,6 +711,7 @@ export function App() {
     <FluentProvider theme={theme} customStyleHooks_unstable={winuiStyleHooks} style={{ ...vars, background, height: "100vh" }}>
       <MotionConfig reducedMotion="user">
       <Toaster />
+      <UpdateWindow />
       <QueueConfirm />
       <div className={s.shell} style={{ gridTemplateColumns: showSidebar && !narrow ? "240px 1fr" : "1fr" }}>
         {showSidebar && (

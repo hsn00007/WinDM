@@ -185,6 +185,8 @@ export const I = {
   // frame
   Back: anim(AArrowLeft01, 18),
   Forward: anim(AArrowRight01, 18),
+  // The update window and Settings › General: your version → the new one (owner, 2026-12-06).
+  ArrowRight: make(H.ArrowRight02Icon, 16),
   Sidebar: anim(APanelLeft),
   Search: anim(ASearch01, 14),
   Settings: anim(ASettings02),

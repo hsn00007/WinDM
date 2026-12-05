@@ -547,7 +547,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             errors::error_log,
-            appupdate::app_update_state, appupdate::app_update_check, appupdate::app_update_download, appupdate::app_update_install,
+            appupdate::app_update_state, appupdate::app_update_prompt, appupdate::app_update_check, appupdate::app_update_download, appupdate::app_update_install,
             commands::tasks::missing_files,
             errors::log_error,
             errors::clear_errors, errors::delete_log_entries, errors::activity_log, errors::clear_activity, errors::export_log,

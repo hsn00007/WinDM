@@ -1,6 +1,6 @@
 [package]
 name = "windm"
-version = "1.9.42"
+version = "1.9.43"
 license = "MIT"
 edition = "2021"
 

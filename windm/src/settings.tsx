@@ -10,7 +10,8 @@ import { Slider } from "@fluentui/react-components";
 import { getVersion } from "@tauri-apps/api/app";
 import { Spinner } from "./ui/Spinner";
 import { Switch } from "./ui/Toggles";
-import { api, AppState, Settings, updateText, type AppUpdateState, type ToolCheck } from "./api";
+import { api, AppState, Settings, type AppUpdateState, type ToolCheck } from "./api";
+import { UpdateCard } from "./appupdate";
 import { listen } from "@tauri-apps/api/event";
 import { pickFolder } from "./pages";
 import { ColorField, Field, NumberField, Option, Select, TimeField } from "./ui/Field";
@@ -60,7 +61,6 @@ type RowText = { page: PageId; sub?: SubId; title: string; desc?: string; words?
 const ROWS = {
   // General
   version: { page: "general", title: "WinDM", desc: "Checks for a new version once a day", words: "update upgrade new version" },
-  help: { page: "general", title: "Help", desc: "Learn how to use WinDM · the help page comes later" },
   folder: { page: "general", title: "Download folder", desc: "Where your downloads are saved" },
   exists: { page: "general", title: "If a file already exists", desc: "A file with the same name is already there" },
   clipboard: { page: "general", title: "Offer to download copied links", desc: "Copy a download link anywhere. WinDM asks if you want it" },
@@ -159,7 +159,7 @@ const ROWS = {
   resetSettings: { page: "advanced", title: "Reset all settings", desc: "Your downloads stay", words: "default" },
   // About & privacy
   about: { page: "about", title: "WinDM", desc: "A download manager for Windows 11" },
-  appUpdates: { page: "about", title: "Update automatically", desc: "New versions download in the background and install when you restart WinDM. Off: WinDM only tells you", words: "update upgrade new version" },
+  appUpdates: { page: "about", title: "Tell me about updates", desc: "A window shows what's new when a new version is out. Off: it only shows in General", words: "update upgrade new version automatically" },
   tour: { page: "about", title: "Welcome tour", desc: "See what WinDM can do · comes in a later version" },
   accounts: { page: "about", title: "No accounts", desc: "WinDM never asks you to sign in" },
   cookies: { page: "about", title: "Browser cookies", desc: "Used only to finish that one download" },
@@ -267,7 +267,6 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
     const off = listen<AppUpdateState>("app-update", (e) => setUpd(e.payload));
     return () => void off.then((f) => f());
   }, []);
-  const updBusy = upd?.state === "checking" || upd?.state === "downloading" || upd?.state === "waiting";
   const [checks, setChecks] = useState<ToolCheck[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [animIcons, setAnimIcons] = useState(iconsAnimate);
@@ -384,21 +383,8 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
       <>
         <PageTitle>General</PageTitle>
         <Group>
-          {/* Owner, 2026-11-29: the help row is built now, its feature comes later. Updates: 2026-11-30. */}
-          <R id="version" title={versionTitle} desc={updateText(upd)}>
-            {upd?.state === "available" ? (
-              <Button onClick={() => api.appUpdateDownload()}>Download</Button>
-            ) : upd?.state === "ready" ? (
-              <Button onClick={() => api.appUpdateInstall()}>Restart now</Button>
-            ) : (
-              <Button disabled={updBusy} onClick={() => api.appUpdateCheck()}>
-                Check for updates
-              </Button>
-            )}
-          </R>
-          <R id="help">
-            <Button disabled>Open</Button>
-          </R>
+          {/* Owner, 2026-12-06: the WinDM card (version, Check for updates, the update strip); the Help row is gone. */}
+          <UpdateCard upd={upd} version={version} />
         </Group>
         <Sub card>Downloads</Sub>
         <Group>

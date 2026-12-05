@@ -1,12 +1,13 @@
 //! Automatic app updates (owner, 2026-11-30; plan `docs/plans/app-updates.md`).
 //!
-//! Once a day (and when "Check for updates" is pressed) WinDM asks the public release page for `latest.json`
-//! (Tauri's updater plugin, https://v2.tauri.app/plugin/updater/). A newer version's file is `WinDM-Setup.exe`, signed
-//! with WinDM's update key: the plugin's `download` returns it only after checking that signature.
-//! - "Update automatically" on (default): it downloads in the background; "Update ready · Restart now" appears.
-//!   Restart now installs at once, or as soon as no download is running ("never during a download").
-//!   Otherwise ("Later") it installs when WinDM quits.
-//! - Off: WinDM only says a new version is out; Download (Settings › General) fetches it, then the same as above.
+//! At start (a few seconds in), once a day, and when "Check for updates" is pressed, WinDM asks the public release page
+//! for `latest.json` (Tauri's updater plugin, https://v2.tauri.app/plugin/updater/). A newer version's file is
+//! `WinDM-Setup.exe`, signed with WinDM's update key: the plugin's `download` returns it only after checking that
+//! signature. Owner, 2026-12-06: nothing downloads until "Update now"; then it downloads, installs and restarts WinDM
+//! (once no download is running: "never during a download").
+//! - "Tell me about updates" on (default, the setting `app_auto_update`): the update window (what's new + Update now /
+//!   Later) shows at every start until WinDM is updated, and once while WinDM runs when the daily check finds one.
+//! - Off: no window; the new version only shows in Settings › General.
 //!
 //! Installing runs WinDM's own setup window (owner: "like our current installation view") with `--update`, and with
 //! `--no-start` when WinDM is quitting anyway.
@@ -29,12 +30,13 @@ pub enum UpdateState {
     Checking,
     /// Checked: this is the newest version.
     Latest,
-    /// A newer version is out (Update automatically is off, or its download failed).
-    Available { version: String },
+    /// A newer version is out. `versions`: what's new in each version newer than this one, newest first (one when
+    /// only the newest is out or latest.json has no `versions` list).
+    Available { version: String, versions: Vec<VersionNotes> },
     Downloading { version: String, percent: u8 },
-    /// Downloaded and signature-checked; installs on Restart now or when WinDM quits.
+    /// Downloaded and signature-checked; installing now.
     Ready { version: String },
-    /// Restart now was pressed while downloads were running: installs when they finish.
+    /// Update now was pressed while downloads were running: installs when they finish.
     Waiting { version: String },
     Failed { message: String },
 }
@@ -46,6 +48,84 @@ pub struct AppUpdate {
     ready: Mutex<Option<PathBuf>>,
     launched: AtomicBool,
     busy: AtomicBool,
+    /// The update window waiting for the main page (found before the page listened); taken by `app_update_prompt`.
+    prompt: Mutex<Option<UpdatePrompt>>,
+    /// The version the update window was shown for in this run (shown once per run, plus at every start).
+    prompted: Mutex<Option<String>>,
+}
+
+/// What the update window shows.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct UpdatePrompt {
+    pub version: String,
+    pub versions: Vec<VersionNotes>,
+}
+
+/// One version's what's new (latest.json's `versions` list, owner 2026-12-06: "what happen when there are multiple
+/// updates for like 42, 43, 44" → every version you missed is listed, newest first).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct VersionNotes {
+    pub version: String,
+    pub notes: Vec<String>,
+}
+
+/// "1.9.44" → [1, 9, 44] (a "-beta" part is left out), to put versions in order.
+fn version_key(v: &str) -> Vec<u64> {
+    v.trim().trim_start_matches('v').split(['-', '+']).next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+/// The versions newer than `current` (up to `newest`), newest first, from latest.json's `versions` list
+/// (`[{ "version": "1.9.44", "notes": ["…", "…"] }, …]`). Without that list (latest.json of v1.9.42 and older), only
+/// the newest version with latest.json's `notes`.
+pub fn missed_versions(raw: &serde_json::Value, body: Option<&str>, newest: &str, current: &str) -> Vec<VersionNotes> {
+    let (cur, top) = (version_key(current), version_key(newest));
+    let mut list: Vec<VersionNotes> = raw
+        .get("versions")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    let version = e.get("version")?.as_str()?.trim().trim_start_matches('v').to_string();
+                    let text = match e.get("notes")? {
+                        serde_json::Value::Array(l) => l.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("
+"),
+                        serde_json::Value::String(t) => t.clone(),
+                        _ => return None,
+                    };
+                    let k = version_key(&version);
+                    (k > cur && k <= top).then(|| VersionNotes { notes: note_lines(Some(&text)), version })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    list.sort_by(|a, b| version_key(&b.version).cmp(&version_key(&a.version)));
+    list.dedup_by(|a, b| a.version == b.version);
+    if !list.iter().any(|v| version_key(&v.version) == top) {
+        list.insert(0, VersionNotes { version: newest.to_string(), notes: note_lines(body) });
+    }
+    list
+}
+
+/// latest.json's notes as short points: one per line, without "-", "*" or "•" in front; at most 8. Notes written as
+/// one line (v1.9.42 and older) are split into their sentences and "; " parts (owner, 2026-12-06: "make the text into
+/// multiple bullet points").
+pub fn note_lines(body: Option<&str>) -> Vec<String> {
+    let lines: Vec<&str> = body.unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let parts: Vec<String> = if lines.len() == 1 {
+        lines[0].split("; ").flat_map(|p| p.split(". ")).map(str::to_string).collect()
+    } else {
+        lines.iter().map(|l| l.to_string()).collect()
+    };
+    parts
+        .iter()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim().trim_end_matches('.').trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let mut c = l.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .take(8)
+        .collect()
 }
 
 fn set(app: &AppHandle, s: UpdateState) {
@@ -64,7 +144,8 @@ fn update_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("WinDM").join("update")
 }
 
-/// Checks for a newer version. `user` = the Check for updates button (shows "You have the latest version").
+/// Checks for a newer version. `user` = the Check for updates button (shows "You have the latest version"; no window,
+/// Settings shows the version and what's new).
 pub async fn check(app: AppHandle, user: bool) {
     let u = app.state::<AppUpdate>();
     if u.busy.swap(true, Ordering::SeqCst) {
@@ -83,13 +164,17 @@ pub async fn check(app: AppHandle, user: bool) {
     match found {
         Ok(Some(update)) => {
             let version = update.version.clone();
+            let versions = missed_versions(&update.raw_json, update.body.as_deref(), &update.version, &update.current_version);
             *u.found.lock().unwrap() = Some(update);
-            let auto = app.state::<Shared>().settings().app_auto_update;
             u.busy.store(false, Ordering::SeqCst);
-            if auto {
-                download(app).await;
-            } else {
-                set(&app, UpdateState::Available { version });
+            set(&app, UpdateState::Available { version: version.clone(), versions: versions.clone() });
+            let tell = app.state::<Shared>().settings().app_auto_update;
+            let first = u.prompted.lock().unwrap().as_deref() != Some(version.as_str());
+            if !user && tell && first {
+                *u.prompted.lock().unwrap() = Some(version.clone());
+                let prompt = UpdatePrompt { version, versions };
+                *u.prompt.lock().unwrap() = Some(prompt.clone());
+                let _ = app.emit("app-update-prompt", prompt);
             }
             return;
         }
@@ -102,7 +187,7 @@ pub async fn check(app: AppHandle, user: bool) {
     u.busy.store(false, Ordering::SeqCst);
 }
 
-/// Downloads the version `check` found and checks its signature.
+/// Update now: downloads the version `check` found, checks its signature and installs it.
 pub async fn download(app: AppHandle) {
     let u = app.state::<AppUpdate>();
     let Some(update) = u.found.lock().unwrap().clone() else { return };
@@ -110,6 +195,7 @@ pub async fn download(app: AppHandle) {
         return;
     }
     let version = update.version.clone();
+    let versions = missed_versions(&update.raw_json, update.body.as_deref(), &update.version, &update.current_version);
     set(&app, UpdateState::Downloading { version: version.clone(), percent: 0 });
     let mut got = 0u64;
     let mut last = 0u8;
@@ -139,17 +225,18 @@ pub async fn download(app: AppHandle) {
     match saved {
         Ok(path) => {
             *u.ready.lock().unwrap() = Some(path);
-            crate::errors::note(&app, "Updates", "WinDM", &format!("WinDM {version} downloaded; it installs on Restart now or when WinDM quits"));
+            crate::errors::note(&app, "Updates", "WinDM", &format!("WinDM {version} downloaded; installing"));
             set(&app, UpdateState::Ready { version });
+            install_now(app);
         }
         Err(e) => {
             crate::errors::report(&app, "Updates", "WinDM", &format!("Couldn't download WinDM {version}: {e}"), false);
-            set(&app, UpdateState::Available { version });
+            set(&app, UpdateState::Available { version, versions });
         }
     }
 }
 
-/// Restart now: installs at once, or once no download is running.
+/// Installs the downloaded update at once, or once no download is running.
 pub fn install_now(app: AppHandle) {
     let (UpdateState::Ready { version } | UpdateState::Waiting { version }) = state(&app) else { return };
     if !app.state::<Shared>().downloads_running() {
@@ -200,16 +287,17 @@ fn launch(app: &AppHandle, quitting: bool) {
     }
 }
 
-/// WinDM is quitting: a downloaded update installs now (owner: "Later" = install when I quit).
+/// WinDM is quitting while an update waits for downloads to finish: it installs now.
 pub fn on_exit(app: &AppHandle) {
     launch(app, true);
 }
 
-/// At start: empty the update folder, then check a minute after start and once a day while WinDM runs.
+/// At start: empty the update folder, then check a few seconds after start (the update window shows at every start
+/// until WinDM is updated) and once a day while WinDM runs.
 pub fn start(app: AppHandle) {
     let _ = std::fs::remove_dir_all(update_dir());
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
         loop {
             check(app.clone(), false).await;
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
@@ -220,6 +308,12 @@ pub fn start(app: AppHandle) {
 #[tauri::command]
 pub fn app_update_state(app: AppHandle) -> UpdateState {
     state(&app)
+}
+
+/// The update window found before the main page was listening (shown once).
+#[tauri::command]
+pub fn app_update_prompt(app: AppHandle) -> Option<UpdatePrompt> {
+    app.state::<AppUpdate>().prompt.lock().unwrap().take()
 }
 
 #[tauri::command]
@@ -235,4 +329,45 @@ pub async fn app_update_download(app: AppHandle) {
 #[tauri::command]
 pub fn app_update_install(app: AppHandle) {
     install_now(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{missed_versions, note_lines};
+
+    #[test]
+    fn notes_become_lines() {
+        assert_eq!(note_lines(Some("- Window fits the screen\n\n* Speed keeps its period\n• Fixed a crash")), ["Window fits the screen", "Speed keeps its period", "Fixed a crash"]);
+        assert_eq!(note_lines(Some("One line only")), ["One line only"]);
+        assert_eq!(
+            note_lines(Some("Window opens at a size that fits your screen and remembers it; Speed graph keeps its period. Add-on 1.9.42: press Reload in the extensions page.")),
+            ["Window opens at a size that fits your screen and remembers it", "Speed graph keeps its period", "Add-on 1.9.42: press Reload in the extensions page"]
+        );
+        assert!(note_lines(None).is_empty());
+    }
+
+    #[test]
+    fn every_missed_version_newest_first() {
+        let raw = serde_json::json!({ "versions": [
+            { "version": "1.9.42", "notes": ["Window fits", "Speed keeps its period"] },
+            { "version": "1.9.44", "notes": ["Torrents start faster"] },
+            { "version": "1.9.43", "notes": "Help row gone" },
+            { "version": "1.9.41", "notes": ["Old"] }
+        ]});
+        let v = missed_versions(&raw, Some("x"), "1.9.44", "1.9.41");
+        let names: Vec<&str> = v.iter().map(|x| x.version.as_str()).collect();
+        assert_eq!(names, ["1.9.44", "1.9.43", "1.9.42"]);
+        assert_eq!(v[2].notes, ["Window fits", "Speed keeps its period"]);
+        assert_eq!(v[1].notes, ["Help row gone"]);
+        // Only newer than yours: on 1.9.43, only 1.9.44.
+        assert_eq!(missed_versions(&raw, None, "1.9.44", "1.9.43").len(), 1);
+        // An old latest.json (no list): the newest with its notes.
+        let old = missed_versions(&serde_json::json!({}), Some("- A
+- B"), "1.9.42", "1.9.41");
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].notes, ["A", "B"]);
+        // 1.9.10 is newer than 1.9.9.
+        let raw2 = serde_json::json!({ "versions": [{ "version": "1.9.10", "notes": ["Ten"] }, { "version": "1.9.9", "notes": ["Nine"] }] });
+        assert_eq!(missed_versions(&raw2, None, "1.9.10", "1.9.8").len(), 2);
+    }
 }
