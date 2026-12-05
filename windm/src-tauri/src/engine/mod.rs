@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 mod limits;
 mod login;
 mod net;
-pub mod play;
 mod queues;
 pub(crate) mod runners;
 mod sessions;
@@ -124,9 +123,6 @@ pub struct Task {
     /// Video saved from the streams the browser played (see media::run_streams).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams: Option<Vec<String>>,
-    /// A torrent with a video or audio file in it: Play is offered (set while it downloads, Round E).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub playable: bool,
     /// Started in the background while its Download file / video window is still open (FEEDBACK #2):
     /// not shown in WinDM's lists until Start download or Download later is clicked (owner, 2026-11-25).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -161,6 +157,8 @@ pub struct Segments {
     pub supports_range: bool,
     pub total: Option<u64>,
     pub segments: Vec<SegmentView>,
+    /// Connections working now (pieces outnumber them once connections take over halves of other pieces).
+    pub active: usize,
 }
 
 /// What the download window can change on a download.
@@ -513,14 +511,6 @@ pub struct Engine {
     stats: Mutex<crate::stats::Stats>,
     /// The last SVGs the extension sent (SVG grabber page).
     pub last_svgs: Mutex<Option<serde_json::Value>>,
-    /// Play while downloading: each file download's start-first switch (see `play`).
-    in_order: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Downloads whose Play waits for their start (shown as `play::GETTING_READY`).
-    play_waiting: Mutex<std::collections::HashSet<String>>,
-    /// The one torrent being read in order for Play, and its stop token.
-    torrent_play: Mutex<Option<(String, CancellationToken)>>,
-    /// Torrents known to have no video or audio file (Play isn't offered).
-    no_media: Mutex<std::collections::HashSet<String>>,
     /// Logins from the Sign in window, by download (memory only, until WinDM closes; owner, Round G).
     logins: Mutex<HashMap<String, (String, String)>>,
 }
@@ -856,10 +846,6 @@ impl Engine {
             fired: Mutex::new(HashMap::new()),
             action_cancelled: AtomicBool::new(false),
             task_limiters: Mutex::new(HashMap::new()),
-            in_order: Mutex::new(HashMap::new()),
-            play_waiting: Mutex::new(Default::default()),
-            torrent_play: Mutex::new(None),
-            no_media: Mutex::new(Default::default()),
             logins: Mutex::new(HashMap::new()),
             video_shares: Mutex::new(HashMap::new()),
             yt_cookies: Mutex::new(HashMap::new()),
@@ -1348,7 +1334,6 @@ impl Engine {
             seed_secs: 0,
             streams: None,
             hidden: false,
-            playable: false,
             number: None,
             song: None,
             video_name: None,
@@ -1459,7 +1444,6 @@ impl Engine {
             seed_secs: 0,
             streams: extras.streams.filter(|s| !s.is_empty()),
             hidden: false,
-            playable: false,
             number: extras.number,
             song: extras.song,
             video_name,
@@ -1819,6 +1803,7 @@ impl Engine {
             supports_range: state.supports_range,
             total: state.total_size,
             segments: state.segments.iter().map(|g| SegmentView { start: g.start, end: g.end, downloaded: g.downloaded }).collect(),
+            active: state.active,
         })
     }
 
@@ -1890,6 +1875,7 @@ mod reopen_tests {
             etag: None,
             last_modified: None,
             segments: vec![seg(0, 0, 999, 300), seg(1, 1000, 1999, 450)],
+            active: 0,
         }
         .save()
         .unwrap();

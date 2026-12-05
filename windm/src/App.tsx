@@ -407,6 +407,8 @@ export function App() {
     mq.addEventListener("change", onMq);
     const win = getCurrentWindow();
     const unResize = win.onResized(() => win.isMaximized().then(setMaximized));
+    // WinDM can open maximized (it was left that way, winplace.rs): the button shows Restore from the start.
+    win.isMaximized().then(setMaximized);
     const unTasks = listenMainTasks(setState, refresh);
     return () => {
       unTasks();

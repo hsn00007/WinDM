@@ -1,7 +1,7 @@
 ; WinDM installer hooks (Tauri NSIS installerHooks).
 ; Before install: stop the browser helper and WinDM (see NSIS_HOOK_PREINSTALL).
 ; After install:
-;  - register the browser extension's helper (windm-nmhost) for Chrome and Edge;
+;  - register the browser extension's helper (windm-nmhost) for Chrome, Edge and Firefox;
 ;  - offer WinDM for magnet: links and .torrent files (listed in Windows
 ;    "Default apps" and "Open with"). WinDM takes magnet: links only when no
 ;    other app handles them yet, so it never takes them from another app.
@@ -24,6 +24,8 @@
   Delete "$INSTDIR\oxidm-nmhost.exe"
   nsExec::Exec '"$INSTDIR\windm-nmhost.exe" install --browser chrome --extension-id gnpbidgogelnpdkjggbjmeghpfmmkadf --binary-path "$INSTDIR\windm-nmhost.exe"'
   nsExec::Exec '"$INSTDIR\windm-nmhost.exe" install --browser edge --extension-id gnpbidgogelnpdkjggbjmeghpfmmkadf --binary-path "$INSTDIR\windm-nmhost.exe"'
+  ; Firefox: its own manifest (com.windm.host.firefox.json, allowed_extensions) under Mozilla's key (docs/plans/firefox-addon.md).
+  nsExec::Exec '"$INSTDIR\windm-nmhost.exe" install --browser firefox --extension-id hussain@windm --binary-path "$INSTDIR\windm-nmhost.exe"'
 
   WriteRegStr HKCU "Software\Classes\WinDM.Magnet" "" "Magnet link"
   WriteRegStr HKCU "Software\Classes\WinDM.Magnet" "URL Protocol" ""
@@ -53,6 +55,8 @@
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.windm.host"
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.windm.host"
   Delete "$INSTDIR\com.windm.host.json"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.windm.host"
+  Delete "$INSTDIR\com.windm.host.firefox.json"
 
   ReadRegStr $0 HKCU "Software\WinDM" "OwnsMagnet"
   StrCmp $0 "1" 0 +2

@@ -260,12 +260,6 @@ pub fn sign_in(engine: State<Shared>, id: String, user: String, password: String
     engine.sign_in(&id, user, password)
 }
 
-/// Play while downloading (row menu, info panel, download window): see `engine::play`.
-#[tauri::command]
-pub fn play_task(engine: State<Shared>, id: String) -> Result<(), String> {
-    engine.play(&id)
-}
-
 /// Opens the file with its default app, or selects it in File Explorer.
 #[tauri::command]
 pub fn open_task(engine: State<Shared>, id: String, reveal: bool) -> Result<(), String> {

@@ -57,18 +57,7 @@ impl Engine {
                 let Some(live) = self.torrents.live(hash) else { continue };
                 let mut finished_now = None;
                 let mut failed_now = None;
-                // Asked once per torrent: one with no video / audio isn't asked again every second.
-                let playable = t.playable
-                    || (!live.finished && !self.no_media.locked().contains(&t.id) && {
-                        let media = self.torrents.media_file(hash).is_some();
-                        if !media && self.torrents.files(hash).is_ok_and(|f| !f.is_empty()) {
-                            self.no_media.locked().insert(t.id.clone());
-                        }
-                        media
-                    });
-                let getting_ready = self.play_waiting.locked().contains(&t.id);
                 self.update(&t.id, |task| {
-                    task.playable = playable;
                     task.downloaded = live.done;
                     task.total = Some(live.total);
                     task.uploaded = live.uploaded;
@@ -93,11 +82,7 @@ impl Engine {
                             // After Resume the torrent looks for peers again before it moves; say so (owner, v1.8
                             // test #69).
                             let searching = !live.finished && task.status == Status::Downloading && live.peers + live.seeds == 0;
-                            task.stage = if searching {
-                                Some(FINDING_PEERS.to_string())
-                            } else {
-                                getting_ready.then(|| super::play::GETTING_READY.to_string())
-                            };
+                            task.stage = searching.then(|| FINDING_PEERS.to_string());
                             if live.finished && task.status == Status::Downloading {
                                 task.status = Status::Seeding;
                                 task.completed_at = Some(now_ms());
@@ -279,7 +264,6 @@ impl Engine {
             seed_secs: 0,
             streams: None,
             hidden: false,
-            playable: false,
             number: None,
             song: None,
             video_name: None,

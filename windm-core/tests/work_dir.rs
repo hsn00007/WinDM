@@ -86,6 +86,7 @@ fn half_done(out: &std::path::Path, url: &str) {
             Segment { index: 0, start: 0, end: half as u64 - 1, downloaded: half as u64, finished: false },
             Segment { index: 1, start: half as u64, end: SIZE as u64 - 1, downloaded: 0, finished: false },
         ],
+        active: 0,
     }
     .save()
     .unwrap();

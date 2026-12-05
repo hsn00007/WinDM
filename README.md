@@ -47,7 +47,8 @@ The newest version is at the top. WinDM 1.9.30 and newer update themselves.
 
 | Version | What's new | Released | |
 |---|---|---|---|
-| **WinDM 1.9.41** (latest) | Windows open at their final size; new windows no longer open on top of each other | 4&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.41">](https://github.com/hsn00007/WinDM/releases/download/v1.9.41/WinDM-Setup.exe) |
+| **WinDM 1.9.42** (latest) | Window opens at a size that fits your screen and remembers it; Speed graph keeps its period | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.42">](https://github.com/hsn00007/WinDM/releases/download/v1.9.42/WinDM-Setup.exe) |
+| **WinDM 1.9.41** | Windows open at their final size; new windows no longer open on top of each other | 4&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.41">](https://github.com/hsn00007/WinDM/releases/download/v1.9.41/WinDM-Setup.exe) |
 | **WinDM 1.9.40** | Download video works on many more sites | 3&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.40">](https://github.com/hsn00007/WinDM/releases/download/v1.9.40/WinDM-Setup.exe) |
 | **WinDM 1.9.37** | Clear messages instead of an empty window | 1&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.37">](https://github.com/hsn00007/WinDM/releases/download/v1.9.37/WinDM-Setup.exe) |
 | **WinDM 1.9.36** | Installs on any Windows PC; video tools no longer start over | 1&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.36">](https://github.com/hsn00007/WinDM/releases/download/v1.9.36/WinDM-Setup.exe) |

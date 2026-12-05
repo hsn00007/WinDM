@@ -97,13 +97,13 @@ function request(msg, timeoutMs = 15000) {
  * in or not; never other sites, never kept). Owner's one exception to "no cookies".
  */
 const ytCookiesFor = {};
-async function videoFormats(url) {
+async function videoFormats(url, storeId) {
   // A lookup started early for this page (below) is reused instead of running yt-dlp twice.
   const early = prefetch.running && prefetch.running.url === url ? await prefetch.running.done : null;
   // Every site but YouTube: the site's cookies go along (owner's rule 2026-11-23: a download the browser hands over
   // takes its site's session; WinDM never logs in itself), so a page the browser can play is read the same way.
   // YouTube keeps its own rule: its cookies only after its bot check (below).
-  const siteCookies = isYouTube(url) ? null : await cookiesFor(url);
+  const siteCookies = isYouTube(url) ? null : await cookiesFor(url, storeId);
   const first =
     early && early.type === "formats" ? early : await request({ type: "formats", id: nextId(), url, ...(siteCookies ? { cookies: siteCookies } : {}) }, 130000);
   if (!first || first.type !== "needs_cookies") return first;
@@ -120,8 +120,8 @@ function isYouTube(url) {
 }
 
 /** The qualities of a stream the page played (Round F), asked the way the page asked for it. */
-async function streamFormats(m) {
-  const cookies = await cookiesFor(m.url);
+async function streamFormats(m, storeId) {
+  const cookies = await cookiesFor(m.url, storeId);
   return request({ type: "formats", id: nextId(), url: m.url, cookies, referer: m.referer || null, user_agent: m.ua || null }, 130000);
 }
 
@@ -146,18 +146,30 @@ function prefetchFormats(url) {
   });
 }
 
+/**
+ * Firefox (same code, own manifest: docs/plans/firefox-addon.md). Firefox keeps a site's cookies inside another site's
+ * page (an embedded player) in a box of their own (Total Cookie Protection), and returns only the normal box unless
+ * asked with `partitionKey`; with first-party isolation on it needs `firstPartyDomain` (null = any). A container tab
+ * has its own cookie store. https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/cookies/getAll
+ */
+const IS_FIREFOX = chrome.runtime.getURL("").startsWith("moz-extension:");
+function cookieQuery(query, storeId) {
+  if (!IS_FIREFOX) return query;
+  return { ...query, partitionKey: {}, firstPartyDomain: null, ...(storeId ? { storeId } : {}) };
+}
+
 /** youtube.com cookies only, as a Netscape cookies.txt text. */
 async function youtubeCookies() {
   if (!chrome.cookies) return null;
-  const all = await chrome.cookies.getAll({ domain: "youtube.com" });
+  const all = await chrome.cookies.getAll(cookieQuery({ domain: "youtube.com" }));
   return netscape(all.filter((c) => c.domain === "youtube.com" || c.domain.endsWith(".youtube.com")));
 }
 
 /** The cookies the browser would send with this one link (a stream the page plays, Round F; owner's rule 2026-11-23:
  *  a download handed to WinDM may take its site's cookies along). */
-async function cookiesFor(url) {
+async function cookiesFor(url, storeId) {
   if (!chrome.cookies) return null;
-  return netscape(await chrome.cookies.getAll({ url }).catch(() => []));
+  return netscape(await chrome.cookies.getAll(cookieQuery({ url }, storeId)).catch(() => []));
 }
 
 function netscape(cookies) {
@@ -263,7 +275,7 @@ async function browserSession(item, url) {
   }
   let cookie = null;
   try {
-    const all = await chrome.cookies.getAll({ url });
+    const all = await chrome.cookies.getAll(cookieQuery({ url }, item.cookieStoreId));
     if (all.length) cookie = all.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     /* no cookies */
@@ -388,7 +400,7 @@ syncBrowserUi();
 // ---- Settings kept in WinDM (Settings › Browser, owner 2026-11-29): Send browser downloads to WinDM, Video button on
 // web pages, Sites to skip. WinDM is the source; the add-on keeps the last copy in storage (used when WinDM isn't
 // running). Asked at most every 30 s: at start, when a page loads (content.js) and when the pop-up opens.
-const browserLabel = (navigator.userAgentData && navigator.userAgentData.brands.some((b) => /Edge/i.test(b.brand))) || /Edg\//.test(navigator.userAgent) ? "Edge" : "Chrome";
+const browserLabel = IS_FIREFOX ? "Firefox" : (navigator.userAgentData && navigator.userAgentData.brands.some((b) => /Edge/i.test(b.brand))) || /Edg\//.test(navigator.userAgent) ? "Edge" : "Chrome";
 let prefsAt = 0;
 function storePrefs(reply) {
   if (!reply || reply.type !== "prefs") return false;
@@ -448,7 +460,9 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // Only a download that has just started. When the browser starts again it reports its old
   // download history too; those must never be sent to WinDM (owner: 20-30 windows at once).
   const started = Date.parse(item.startTime || "");
-  if (item.state !== "in_progress" || item.exists === false || !(started > 0) || Date.now() - started > 30000) return;
+  // Firefox reports every new download with exists: false (its file isn't written yet; Firefox test 2026-12-05), so
+  // there only the start time tells a new download from history.
+  if (item.state !== "in_progress" || (item.exists === false && !IS_FIREFOX) || !(started > 0) || Date.now() - started > 30000) return;
   if (!/^https?:/i.test(url)) return keepVisible(item.id); // blob:, data: and file: stay in the browser
   if (recentlySent(url)) return;
   const keep = keepInBrowser(item, url, { ...DEFAULT_RULES, ...rules });
@@ -526,7 +540,8 @@ chrome.webRequest.onSendHeaders.addListener(
     if (sentHeaders.size > 300) sentHeaders.delete(sentHeaders.keys().next().value);
   },
   { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
-  ["requestHeaders", "extraHeaders"],
+  // Chrome / Edge show Referer and Cookie only with "extraHeaders"; Firefox shows them anyway and refuses the word.
+  IS_FIREFOX ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"],
 );
 
 // Never DRM (owner): a stream list that names a DRM system (Widevine, PlayReady, FairPlay) or SAMPLE-AES, and a DASH
@@ -777,7 +792,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
   if (message && message.type === "video_formats") {
-    (message.referer !== undefined ? streamFormats(message) : videoFormats(message.url)).then(sendResponse);
+    // Firefox: a container tab's own cookies (cookieStoreId); Chrome / Edge have none and pass undefined.
+    const store = _sender.tab && _sender.tab.cookieStoreId;
+    (message.referer !== undefined ? streamFormats(message, store) : videoFormats(message.url, store)).then(sendResponse);
     return true;
   }
   if (message && message.type === "page_streams" && _sender.tab) {
@@ -817,7 +834,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const stream = message.referer !== undefined;
     const cookies = stream ? null : ytCookiesFor[message.url] || null;
     delete ytCookiesFor[message.url];
-    (stream || (!cookies && !isYouTube(message.url)) ? cookiesFor(message.url) : Promise.resolve(cookies))
+    (stream || (!cookies && !isYouTube(message.url)) ? cookiesFor(message.url, _sender.tab && _sender.tab.cookieStoreId) : Promise.resolve(cookies))
       .then((c) =>
         request({ type: "video", id: nextId(), url: message.url, quality: message.quality, title: message.title || null, thumbnail: message.thumbnail || null, site: message.site || null, label: message.label || null, size: message.size || null, streams: message.streams || [], cookies: c, ...(stream ? { referer: message.referer || null, user_agent: message.ua || null } : {}) }),
       )

@@ -44,48 +44,11 @@ pub struct DownloadOptions {
     /// Told when a connection dropped and the next try is in the given time (FEEDBACK #45: "Waiting for the
     /// network… trying again in N s" instead of "Connecting…").
     pub on_wait: Option<OnWait>,
-    /// Start-first order ("Play while downloading", Round E): while set, connections fetch the file's last
-    /// `PLAY_TAIL` bytes first (players read an MP4's index there), then take `IN_ORDER_CHUNK`-sized pieces from the
-    /// front, so the start of the file fills up first. Can be switched on while the download runs.
-    pub in_order: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Connections per server (Round J): every download from one site shares these, and a site that refuses more
     /// gets a lower limit it keeps for a while. None = only `max_connections` counts.
     pub servers: Option<Arc<crate::servers::ServerLimits>>,
     /// Told when this download has no connection and waits for one of its site's to free up.
     pub on_server_busy: Option<OnBusy>,
-}
-
-/// Size of one piece in start-first order: small, so the front fills up at the whole download's speed.
-pub const IN_ORDER_CHUNK: u64 = 1024 * 1024;
-/// How much of the start must be there before a player is opened.
-pub const PLAY_HEAD: u64 = 4 * 1024 * 1024;
-/// How much of the end is fetched first in start-first order (an MP4's index can sit at the end).
-pub const PLAY_TAIL: u64 = 4 * 1024 * 1024;
-
-/// The file's start (`PLAY_HEAD`) and end (`PLAY_TAIL`) are on disk, so a player can start. A size-unknown
-/// download is never ready early (nothing says where its end is); one without byte ranges comes in order on one
-/// connection and can't fetch its end first, so its start is enough.
-pub fn ready_to_play(state: &DownloadState) -> bool {
-    let Some(total) = state.total_size else { return false };
-    if state.is_complete() {
-        return true;
-    }
-    let mut done: Vec<(u64, u64)> =
-        state.segments.iter().filter(|g| g.downloaded > 0).map(|g| (g.start, g.start + g.downloaded.min(g.len()))).collect();
-    done.sort_unstable();
-    let covered = |from: u64, to: u64| {
-        let mut at = from;
-        for &(a, b) in &done {
-            if a > at {
-                break;
-            }
-            at = at.max(b);
-        }
-        at >= to
-    };
-    let head = PLAY_HEAD.min(total);
-    let tail = total.saturating_sub(PLAY_TAIL).max(head);
-    covered(0, head) && (!state.supports_range || covered(tail, total))
 }
 
 /// See `DownloadOptions::on_wait`.
@@ -120,7 +83,6 @@ impl Default for DownloadOptions {
             dynamic_split: true,
             retry_for: Duration::from_secs(5 * 60),
             on_wait: None,
-            in_order: None,
             servers: None,
             on_server_busy: None,
         }
@@ -250,6 +212,7 @@ pub async fn download(
             etag: info.etag,
             last_modified: info.last_modified,
             segments,
+            active: 0,
         };
         state.save()?;
         state
@@ -318,13 +281,8 @@ type LiveSegments = Arc<std::sync::Mutex<Vec<Arc<LiveSegment>>>>;
 /// The next piece for a free connection: an unclaimed one, or (when
 /// dynamic splitting is on) the second half of the piece with the most
 /// bytes left, if that's worth a new connection.
-fn next_segment(segs: &LiveSegments, min_split: u64, split: bool, in_order: Option<u64>) -> Option<Arc<LiveSegment>> {
+fn next_segment(segs: &LiveSegments, min_split: u64, split: bool) -> Option<Arc<LiveSegment>> {
     let mut list = segs.lock().unwrap();
-    if let Some(total) = in_order {
-        if let Some(seg) = next_in_order(&mut list, total) {
-            return Some(seg);
-        }
-    }
     if let Some(seg) = list.iter().find(|s| !s.claimed.load(Ordering::Relaxed) && s.remaining() > 0) {
         seg.claimed.store(true, Ordering::Relaxed);
         return Some(seg.clone());
@@ -376,36 +334,6 @@ fn cut(list: &mut Vec<Arc<LiveSegment>>, seg: &LiveSegment, at: u64, claimed: bo
     new
 }
 
-/// Start-first order: the end of the file first, then the lowest unclaimed bytes, at most `IN_ORDER_CHUNK` per
-/// claim (the rest goes back as an unclaimed piece). None when nothing is unclaimed.
-fn next_in_order(list: &mut Vec<Arc<LiveSegment>>, total: u64) -> Option<Arc<LiveSegment>> {
-    let tail = total.saturating_sub(PLAY_TAIL);
-    // An unclaimed piece that runs into the end part is split there, so the end can be taken on its own.
-    let spanning: Vec<_> = list
-        .iter()
-        .filter(|s| !s.claimed.load(Ordering::Relaxed) && s.remaining() > 0 && s.pos() < tail && s.end.load(Ordering::Relaxed) >= tail)
-        .cloned()
-        .collect();
-    for s in spanning {
-        cut(list, &s, tail, false);
-    }
-    let seg = list
-        .iter()
-        .filter(|s| !s.claimed.load(Ordering::Relaxed) && s.remaining() > 0)
-        .min_by_key(|s| (s.pos() < tail, s.pos()))?
-        .clone();
-    seg.claimed.store(true, Ordering::Relaxed);
-    trim(list, &seg);
-    Some(seg)
-}
-
-/// Gives back what's past the next `IN_ORDER_CHUNK` bytes of `seg` as an unclaimed piece (start-first order).
-fn trim(list: &mut Vec<Arc<LiveSegment>>, seg: &LiveSegment) {
-    if seg.end.load(Ordering::Relaxed) != u64::MAX && seg.remaining() > IN_ORDER_CHUNK * 2 {
-        cut(list, seg, seg.pos() + IN_ORDER_CHUNK, false);
-    }
-}
-
 async fn run_segments(
     client: &Client,
     state: &DownloadState,
@@ -441,7 +369,6 @@ async fn run_segments(
     let workers = if state.supports_range { opts.max_connections.max(1) } else { 1 };
     let min_split = (opts.min_segment_size / 2).max(256 * 1024);
     // Start-first order needs byte ranges and a known size.
-    let order_total = state.total_size.filter(|_| state.supports_range);
 
     // Connections working right now. One that gets "429 Too Many Requests" steps aside (gives its piece back and
     // waits) only while another is still working, so the download goes on with as many as the site allows.
@@ -520,15 +447,13 @@ async fn run_segments(
                         }
                     }
                 }
-                let in_order = order_total.filter(|_| opts.in_order.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)));
-                let Some(seg) = next_segment(&segs, min_split, split, in_order) else {
+                let Some(seg) = next_segment(&segs, min_split, split) else {
                     no_work.cancel();
                     break;
                 };
                 let _holding = permit.is_some().then(|| Held::new(&held));
                 let step_aside = run_segment(SegmentJob {
                     segs: segs.clone(),
-                    in_order: opts.in_order.clone().filter(|_| order_total.is_some()),
                     client: client.clone(),
                     url: url.clone(),
                     output_path: output_path.clone(),
@@ -615,6 +540,8 @@ fn snapshot(state: &DownloadState, segs: &LiveSegments) -> DownloadState {
             Segment { index: 0, start: g.start, end, downloaded: g.counter.load(Ordering::Relaxed).min(len), finished: g.finished.load(Ordering::Relaxed) }
         })
         .collect();
+    // A piece is claimed only by a connection that holds its server slot; a finished piece stays claimed.
+    s.active = list.iter().filter(|g| g.claimed.load(Ordering::Relaxed) && g.remaining() > 0).count();
     drop(list);
     // Start-first order makes a piece per MB: finished neighbours are saved as one, so the resume file stays small.
     // (Normal downloads have few pieces and keep them as they are; the download window shows them.)
@@ -706,7 +633,6 @@ impl Drop for Streaming<'_> {
 
 struct SegmentJob {
     segs: LiveSegments,
-    in_order: Option<Arc<std::sync::atomic::AtomicBool>>,
     client: Client,
     url: String,
     output_path: PathBuf,
@@ -934,11 +860,6 @@ async fn download_range_once(job: &SegmentJob) -> Result<()> {
                                 }
                                 _ = wait => {}
                             }
-                            // Start-first order switched on while this connection works far ahead: it gives back
-                            // what's past its next MB (Play pressed on a running download).
-                            if job.in_order.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
-                                trim(&mut job.segs.lock().unwrap(), seg);
-                            }
                             // Another connection may have taken over the rest of
                             // this piece: write only up to the current end.
                             let end = seg.end.load(Ordering::SeqCst);
@@ -1050,57 +971,6 @@ mod tests {
             claimed: std::sync::atomic::AtomicBool::new(claimed),
             finished: std::sync::atomic::AtomicBool::new(false),
         })
-    }
-
-    #[test]
-    fn in_order_takes_the_end_first_then_one_mb_from_the_front() {
-        const MB: u64 = 1024 * 1024;
-        let total = 100 * MB;
-        let segs: LiveSegments = Arc::new(std::sync::Mutex::new(vec![live(0, total - 1, 0, false)]));
-        let first = next_segment(&segs, MB, true, Some(total)).unwrap();
-        assert_eq!(first.start, total - PLAY_TAIL);
-        assert_eq!(first.end.load(Ordering::Relaxed), total - PLAY_TAIL + IN_ORDER_CHUNK - 1);
-        // the rest of the end part, then the front
-        let mut starts = vec![];
-        for _ in 0..5 {
-            starts.push(next_segment(&segs, MB, true, Some(total)).unwrap().start);
-        }
-        assert_eq!(starts, vec![total - 3 * MB, total - 2 * MB, 0, MB, 2 * MB]);
-        // every byte still belongs to exactly one piece
-        let mut cover: Vec<(u64, u64)> = segs.lock().unwrap().iter().map(|s| (s.start, s.end.load(Ordering::Relaxed))).collect();
-        cover.sort_unstable();
-        assert_eq!(cover[0].0, 0);
-        assert_eq!(cover.last().unwrap().1, total - 1);
-        for w in cover.windows(2) {
-            assert_eq!(w[0].1 + 1, w[1].0);
-        }
-    }
-
-    #[test]
-    fn a_running_piece_gives_back_its_rest_in_order() {
-        const MB: u64 = 1024 * 1024;
-        let seg = live(50 * MB, 99 * MB, 3 * MB, true);
-        let mut list = vec![seg.clone()];
-        trim(&mut list, &seg);
-        assert_eq!(seg.end.load(Ordering::Relaxed), 54 * MB - 1);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[1].start, 54 * MB);
-        assert!(!list[1].claimed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn ready_to_play_needs_the_start_and_the_end() {
-        const MB: u64 = 1024 * 1024;
-        let total = 100 * MB;
-        let seg = |start: u64, end: u64, downloaded: u64| Segment { index: 0, start, end, downloaded, finished: false };
-        let state = |segments| DownloadState { url: String::new(), output_path: PathBuf::new(), total_size: Some(total), supports_range: true, etag: None, last_modified: None, segments };
-        assert!(!ready_to_play(&state(vec![seg(0, total - 1, 10 * MB)])));
-        assert!(ready_to_play(&state(vec![seg(0, 2 * MB - 1, 2 * MB), seg(2 * MB, 96 * MB - 1, 2 * MB), seg(96 * MB, total - 1, 4 * MB)])));
-        assert!(!ready_to_play(&state(vec![seg(0, 2 * MB - 1, 2 * MB), seg(2 * MB, 96 * MB - 1, MB), seg(96 * MB, total - 1, 4 * MB)])));
-        // no byte ranges: one connection from the start, the start is enough
-        let mut one = state(vec![seg(0, total - 1, 5 * MB)]);
-        one.supports_range = false;
-        assert!(ready_to_play(&one));
     }
 
     #[test]

@@ -79,16 +79,6 @@ export interface Task {
   checksum: string | null;
   /** What happened after it finished (checksum, extraction). */
   post: string | null;
-  /** A torrent with a video or audio file in it (Play while downloading). */
-  playable?: boolean;
-}
-
-/** Play while downloading (Round E): a video or audio file, or a torrent with one, that isn't finished yet.
- *  Video-site downloads can't (picture and sound become one file at the end), so it's hidden for them (owner). */
-export function canPlay(t: Task) {
-  if (t.status === "completed" || t.status === "seeding") return false;
-  if (t.kind === "file") return t.category === "video" || t.category === "music";
-  return t.kind === "torrent" && !!t.playable;
 }
 
 /** Extra choices from the Download video window. */
@@ -173,6 +163,8 @@ export interface Segments {
   supportsRange: boolean;
   total: number | null;
   segments: { start: number; end: number; downloaded: number }[];
+  /** Connections working now; `segments` also counts finished pieces. */
+  active: number;
 }
 
 export interface TaskOptions {
@@ -462,8 +454,6 @@ export const api = {
   /** Font families installed on this PC (Settings › Font; read when the page opens). */
   listFonts: () => invoke<string[]>("list_fonts"),
   open: (id: string, reveal: boolean) => invoke("open_task", { id, reveal }),
-  /** Play while downloading: start-first order, then the default player opens the file once its start is there. */
-  play: (id: string) => invoke("play_task", { id }),
   /** The Sign in window's answer (Round G): kept for that download in memory, then it tries again. */
   signIn: (id: string, user: string, password: string) => invoke("sign_in", { id, user, password }),
   /** Settings › Proxy login, kept in Windows' password store: [user name, a password is saved] (never the password). */

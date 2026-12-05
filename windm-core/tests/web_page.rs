@@ -81,6 +81,7 @@ async fn a_download_under_way_keeps_its_bytes_when_a_page_comes() {
             Segment { index: 0, start: 0, end: half as u64 - 1, downloaded: half as u64, finished: true },
             Segment { index: 1, start: half as u64, end: SIZE as u64 - 1, downloaded: 0, finished: false },
         ],
+        active: 0,
     }
     .save()
     .unwrap();

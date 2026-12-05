@@ -318,6 +318,29 @@ async fn connect_app(launch: bool) -> Option<TcpStream> {
     Some(s)
 }
 
+/// Starts WinDM so it outlives this helper. Firefox runs its helper inside a Windows job and closes everything in it
+/// when the helper stops; a child leaves the job only with CREATE_BREAKAWAY_FROM_JOB (MDN, "Chrome incompatibilities",
+/// native messaging). If the job doesn't allow leaving, start it the plain way as before. WinDM gets no copy of this
+/// helper's stdin/stdout: those are the browser's message pipe, which must close when the helper stops.
+fn start_app(app: &std::path::Path) -> Option<()> {
+    use std::process::{Command, Stdio};
+    let plain = || {
+        let mut c = Command::new(app);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        if plain().creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP).spawn().is_ok() {
+            return Some(());
+        }
+    }
+    plain().spawn().ok().map(|_| ())
+}
+
 async fn connect_raw(launch: bool) -> Option<TcpStream> {
     let try_once = || async { tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(("127.0.0.1", LOCAL_CONTROL_PORT))).await.ok()?.ok() };
     if let Some(s) = try_once().await {
@@ -328,7 +351,7 @@ async fn connect_raw(launch: bool) -> Option<TcpStream> {
     }
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let app = ["WinDM.exe", "windm.exe", "windm"].iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
-    std::process::Command::new(&app).spawn().ok()?;
+    start_app(&app)?;
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if let Some(s) = try_once().await {
@@ -459,7 +482,7 @@ fn run_install(args: &[String]) {
     }
 
     let Some(browser) = browser else {
-        eprintln!("usage: windm-nmhost install --browser <chrome|chromium|edge> --extension-id <id> [--binary-path <path>]");
+        eprintln!("usage: windm-nmhost install --browser <chrome|chromium|edge|firefox> --extension-id <id> [--binary-path <path>]");
         std::process::exit(2);
     };
     let Some(extension_id) = extension_id else {

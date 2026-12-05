@@ -201,7 +201,6 @@ export const I = {
   // actions
   Add: anim(AAdd01),
   Play: anim(APlay),
-  PlayNow: make(H.PlayCircleIcon), // Play while downloading (Round E); Play itself is Resume
   Pause: anim(APause),
   Stop: fig("stop"),
   Delete: anim(ADelete02),

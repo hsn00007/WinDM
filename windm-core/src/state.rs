@@ -50,6 +50,10 @@ pub struct DownloadState {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub segments: Vec<Segment>,
+    /// Connections working at the last save (only shown while downloading). Pieces outnumber connections: a
+    /// connection that finishes early takes half of another piece, so the piece count only grows.
+    #[serde(default)]
+    pub active: usize,
 }
 
 /// The hidden folder unfinished downloads of `output_path`'s folder live in.
@@ -269,6 +273,7 @@ mod tests {
             etag: None,
             last_modified: None,
             segments: vec![Segment { index: 0, start: 0, end: 9, downloaded: 3, finished: false }],
+            active: 0,
         };
         let handles: Vec<_> = (0..8)
             .map(|_| {

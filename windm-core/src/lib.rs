@@ -9,7 +9,7 @@ pub mod servers;
 pub mod sparse;
 pub mod state;
 
-pub use download::{download, ready_to_play, DownloadOptions, DownloadOutcome, OnBusy, OnWait, ProgressTx};
+pub use download::{download, DownloadOptions, DownloadOutcome, OnBusy, OnWait, ProgressTx};
 pub use servers::ServerLimits;
 pub use limit::RateLimiter;
 pub use error::{WindmError, Result};

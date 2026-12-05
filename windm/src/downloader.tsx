@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { makeStyles, tokens, Tooltip } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { writeText } from "./clipboard";
-import { api, formatBytes, hostOf, MAIN_QUEUE, Queue, Task, timeLeft, canPlay } from "./api";
+import { api, formatBytes, hostOf, MAIN_QUEUE, Queue, Task, timeLeft } from "./api";
 import { useLiveTask, useLiveTasks } from "./taskstore";
 import { FileIcon } from "./fileicon";
 import { RemoveDialog } from "./pages";
@@ -33,10 +33,6 @@ import { pressed } from "./shortcuts";
 let notice: (text: string) => void = () => {};
 function openFile(id: string, reveal: boolean) {
   api.open(id, reveal).catch((e) => notice(String(e)));
-}
-
-function playFile(id: string) {
-  api.play(id).catch((e) => notice(String(e)));
 }
 
 const types = [
@@ -155,11 +151,6 @@ function Details({ task, queues, openWindow }: { task: Task; queues: Queue[]; op
       status={<StatusLabel tone={tone}>{label}</StatusLabel>}
       actions={
         <>
-          {canPlay(t) && (
-            <Button icon={<I.PlayNow size={14} />} onClick={() => playFile(t.id)}>
-              Play
-            </Button>
-          )}
           <Button icon={<I.Folder size={14} />} onClick={() => openFile(t.id, true)}>
             Show in folder
           </Button>
@@ -636,11 +627,6 @@ function RowMenu({
       {!many && done && (
         <MenuItem icon={<I.Open />} secondaryContent="Enter" onClick={run(() => openFile(task.id, false))}>
           Open
-        </MenuItem>
-      )}
-      {!many && canPlay(task) && (
-        <MenuItem icon={<I.PlayNow />} onClick={run(() => playFile(task.id))}>
-          Play
         </MenuItem>
       )}
       {!many && (

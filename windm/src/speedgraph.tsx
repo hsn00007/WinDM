@@ -23,10 +23,20 @@ const useStyles = makeStyles({
   row: { display: "flex", gap: "8px", alignItems: "center" },
 });
 
+const PERIOD_KEY = "windm-speed-period";
+
 export function SpeedGraph() {
   const history = useSpeedHistory();
   const s = useStyles();
-  const [period, setPeriod] = useState(300);
+  // Remembered between tabs and starts (owner, 2026-12-05: picked 1 minute, it was 5 minutes again after another tab).
+  const [period, setPeriodState] = useState(() => {
+    const saved = Number(localStorage.getItem(PERIOD_KEY));
+    return [60, 300, 1800].includes(saved) ? saved : 300;
+  });
+  const setPeriod = (p: number) => {
+    setPeriodState(p);
+    localStorage.setItem(PERIOD_KEY, String(p));
+  };
   const [hover, setHover] = useState<number | null>(null);
   const W = 1000;
   const H = 170;

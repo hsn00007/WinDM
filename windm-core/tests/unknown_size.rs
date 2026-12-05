@@ -83,6 +83,7 @@ async fn a_paused_size_unknown_download_is_not_called_complete_on_resume() {
         etag: None,
         last_modified: None,
         segments: vec![Segment { index: 0, start: 0, end: u64::MAX, downloaded: (SIZE / 2) as u64, finished: false }],
+        active: 0,
     }
     .save()
     .unwrap();

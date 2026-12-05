@@ -366,28 +366,6 @@ impl Torrents {
             .collect())
     }
 
-    /// Play while downloading: the torrent's biggest video or audio file that is being downloaded, as
-    /// (index, path on disk, size, bytes done).
-    pub fn media_file(&self, hash: &str) -> Option<(usize, PathBuf, u64, u64)> {
-        let api = self.ready()?;
-        let i = id(hash).ok()?;
-        let details = api.api_torrent_details(i).ok()?;
-        let progress = api.api_stats_v1(i).map(|s| s.file_progress).unwrap_or_default();
-        let folder = PathBuf::from(&details.output_folder);
-        details
-            .files?
-            .into_iter()
-            .enumerate()
-            .filter(|(_, f)| f.included && crate::engine::play::playable_name(&f.name))
-            .max_by_key(|(_, f)| f.length)
-            .map(|(index, f)| (index, f.components.iter().fold(folder.clone(), |p, c| p.join(c)), f.length, progress.get(index).copied().unwrap_or(0)))
-    }
-
-    /// A reader of one of the torrent's files; librqbit fetches the pieces just ahead of where it reads.
-    pub async fn stream(&self, hash: &str, file: usize) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send, String> {
-        self.need()?.api_stream(id(hash)?, file).await.map_err(|e| format!("{e:#}"))
-    }
-
     pub fn live(&self, hash: &str) -> Option<Live> {
         let api = self.ready()?;
         let i = id(hash).ok()?;

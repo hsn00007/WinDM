@@ -71,6 +71,13 @@
       <button class="icon-btn" id="openApp" title="Open WinDM"><span class="ico"><img src="images/ui/open.svg" alt="" /></span></button>
     </header>
     <main id="mainView">
+      <!-- Firefox only, when the person switched off the add-on's access to sites (host permissions are optional there). -->
+      <div class="box" id="access" hidden>
+        <div class="tool">
+          <div class="grow lines"><span class="t">Allow on all sites</span><span class="sub">Needed to catch downloads and videos</span></div>
+          <button class="btn" id="allow">Allow</button>
+        </div>
+      </div>
       <h2 id="videosTitle">Videos on this page</h2>
       <div class="box" id="videos"></div>
       <h2>This page</h2>

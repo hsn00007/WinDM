@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { Checkbox, Switch } from "./ui/Toggles";
-import { api, canPlay, closeFlyoutsOnPress, formatBytes, hostOf, normalizeUrl, onFlyoutHidden, Segments, Settings, Task, TaskOptions, timeLeft, TorrentFile } from "./api";
+import { api, closeFlyoutsOnPress, formatBytes, hostOf, normalizeUrl, onFlyoutHidden, Segments, Settings, Task, TaskOptions, timeLeft, TorrentFile } from "./api";
 import { I } from "./icons";
 import { Button } from "./ui/Button";
 import { Field, NumberField } from "./ui/Field";
@@ -409,11 +409,6 @@ function TorrentWindow({ task, onClose }: { task: Task; onClose: () => void }) {
           Cancel
         </Button>
         {when.button}
-        {canPlay(task) && (
-          <Button icon={<I.PlayNow size={14} />} onClick={() => api.play(task.id).catch(() => {})}>
-            Play
-          </Button>
-        )}
         <MainButton task={task} running={running} />
       </WindowFooter>
     </WindowBody>
@@ -578,7 +573,7 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
       </div>
       {!collapsed && (
         <DetailsCard>
-          <DetailRow label="Status" value={stateText(task, segs.length)} color={failed ? c.critical : undefined} />
+          <DetailRow label="Status" value={stateText(task, segments?.active ?? 0)} color={failed ? c.critical : undefined} />
           {editing ? (
             <DetailRow label="Address" value={<Field style={{ width: "100%" }} value={newUrl} onChange={(_, d) => setNewUrl(d.value)} autoFocus />}>
               <Button
@@ -644,11 +639,6 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
         <Button ref={whenBtn} className={mergeClasses(flyout === "when" && s.open)} icon={<I.Alarm size={14} />} data-flyout-button="" onClick={() => openFlyout("when")}>
           When done{chevron(flyout === "when")}
         </Button>
-        {canPlay(task) && (
-          <Button icon={<I.PlayNow size={14} />} onClick={() => api.play(task.id).catch(() => {})}>
-            Play
-          </Button>
-        )}
         <MainButton task={task} running={running} />
       </WindowFooter>
     </WindowBody>

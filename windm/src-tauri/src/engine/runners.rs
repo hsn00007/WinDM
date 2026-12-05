@@ -19,7 +19,6 @@ impl Engine {
         opts.rate_limiter = Some(self.limiter.clone());
         opts.task_limiter = Some(self.task_limiter(&task));
         opts.on_wait = Some(self.wait_hook(&id));
-        opts.in_order = Some(self.order_flag(&id)); // Play while downloading
         opts.servers = Some(self.servers.clone());
         opts.on_server_busy = Some(self.busy_hook(&id));
 
@@ -117,10 +116,6 @@ impl Engine {
             }
         };
 
-        // The start-first switch stays for a download Play was pressed on (it may be resumed); others drop theirs.
-        if !opts.in_order.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-            self.in_order.locked().remove(&id);
-        }
         self.finish(&id, result.map(|o| o == DownloadOutcome::Completed));
     }
 

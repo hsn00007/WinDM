@@ -130,7 +130,7 @@ const ROWS = {
   coverTags: { page: "video", title: "Cover and tags", desc: "Adds the cover, title and artist", words: "metadata" },
   // Browser
   addon: { page: "browser", title: "Browser add-on", desc: "For Edge and Chrome: Load unpacked → this folder", words: "extension edge chrome" },
-  takeover: { page: "browser", title: "Send browser downloads to WinDM", desc: "Files you download in Edge or Chrome open here", words: "take over catch" },
+  takeover: { page: "browser", title: "Send browser downloads to WinDM", desc: "Files you download in Edge, Chrome or Firefox open here", words: "take over catch" },
   askFirst: { page: "browser", title: "Ask before downloading", desc: "Show the download window first" },
   videoButton: { page: "browser", title: "Video button on web pages", desc: "Download videos right from the page" },
   browserTypes: { page: "browser", title: "Only these file types", desc: "Other files stay in the browser. Empty = every type", words: "extension filter zip exe" },

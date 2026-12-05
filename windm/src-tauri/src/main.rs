@@ -28,6 +28,7 @@ mod spotify;
 mod tools;
 mod remote;
 mod torrent;
+mod winplace;
 
 use engine::Shared;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -388,6 +389,7 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
     if let Some(w) = app.get_webview_window("main") {
         w.unminimize()?;
         w.show()?;
+        winplace::shown(&w);
         w.set_focus()?;
     }
     Ok(())
@@ -441,6 +443,9 @@ fn main() {
             }
         }))
         .setup(|app| {
+            // The main window at its saved size and place, or the first-start size (winplace.rs). Started by Windows at
+            // sign-in (Settings › Start with Windows): stay in the tray.
+            winplace::create_main(app.handle(), !std::env::args().any(|a| a == pcside::TRAY_ARG))?;
             errors::init();
             let engine = engine::Engine::new(app.handle().clone());
             // Activity (owner, #144): WinDM and Windows versions and the tools, once at start.
@@ -455,12 +460,6 @@ fn main() {
                     use tauri::Emitter;
                     let _ = handle.emit("open-torrent", t);
                 });
-            }
-            // Started by Windows at sign-in (Settings › Start with Windows): stay in the tray.
-            if std::env::args().any(|a| a == pcside::TRAY_ARG) {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                }
             }
             // Keep the Run value pointing at this WinDM (it may have been installed somewhere else since).
             if engine.settings().start_with_windows {
@@ -532,6 +531,9 @@ fn main() {
             }
             // A window that moves takes no open flyout along, so its flyout closes, like Windows' menus (owner,
             // 2026-11-29: the When done flyout stayed behind where it had opened).
+            if window.label() == "main" && matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+                winplace::changed(window);
+            }
             if let WindowEvent::Moved(_) = event {
                 if !window.label().starts_with("fly-") {
                     let app = window.app_handle();
@@ -594,7 +596,7 @@ fn main() {
             open_extension_folder,
             commands::tasks::put_queue, commands::tasks::delete_queue, commands::tasks::start_queue, commands::tasks::stop_queue, commands::tasks::set_task_queue, commands::tasks::move_task, commands::tasks::cancel_queue_action,
             commands::tasks::file_icon,
-            commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::play_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details
+            commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details
         ])
         .build(tauri::generate_context!())
         .expect("error while running WinDM")

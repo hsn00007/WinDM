@@ -1,6 +1,7 @@
 // WinDM pop-up (Figma 175060-11913). Builds DOM with textContent only (URLs and names are untrusted).
 const $ = (id) => document.getElementById(id);
-const browserName = (navigator.userAgentData && navigator.userAgentData.brands.some((b) => /Edge/i.test(b.brand))) || /Edg\//.test(navigator.userAgent) ? "Edge" : "the browser";
+const IS_FIREFOX = chrome.runtime.getURL("").startsWith("moz-extension:");
+const browserName = IS_FIREFOX ? "Firefox" : (navigator.userAgentData && navigator.userAgentData.brands.some((b) => /Edge/i.test(b.brand))) || /Edg\//.test(navigator.userAgent) ? "Edge" : "the browser";
 
 function formatBytes(n) {
   if (!n) return "";
@@ -69,6 +70,13 @@ function videoRow(name, sub, thumb, onDownload) {
 
 async function init() {
   footer();
+  // Firefox lets people switch off an add-on's access to sites (MDN, manifest.json host_permissions): without it no
+  // download or video is seen. Ask again from here; the request must come straight from the click.
+  if (IS_FIREFOX && chrome.permissions) {
+    const all = { origins: ["<all_urls>"] };
+    chrome.permissions.contains(all).then((has) => ($("access").hidden = has), () => {});
+    $("allow").onclick = () => chrome.permissions.request(all).then((ok) => ($("access").hidden = ok), () => {});
+  }
   chrome.runtime.sendMessage({ type: "ping" }, (r) => {
     const ok = !chrome.runtime.lastError && r && r.ok;
     $("dot").className = `dot ${ok ? "on" : "off"}`;
