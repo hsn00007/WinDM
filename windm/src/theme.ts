@@ -16,14 +16,11 @@ export const contrast = (a: string, b: string) => contrastWCAG21(a, b);
 // v1.5 sizes (owner): corners 8 px on controls and 12 px on panels and pop-ups, from Fluent's own tokens.
 export const RADIUS = tokens.borderRadiusXLarge;
 export const PANEL_RADIUS = tokens.borderRadius2XLarge;
-/** A frosted pop-up surface (WinUI Acrylic values, see winui.acrylic). */
+/** A pop-up surface: solid, the WinUI Acrylic brush's FallbackColor (owner, 2026-12-20: no frosted pop-ups). */
 export const frosted = {
-  backgroundColor: "var(--windm-acrylic)",
-  backdropFilter: "blur(30px) saturate(125%)",
+  backgroundColor: "var(--windm-acrylic-fallback)",
   border: "1px solid var(--windm-flyout-stroke)",
   boxShadow: tokens.shadow28,
-  // WinUI uses the brush's FallbackColor when the blur can't be drawn.
-  "@supports not (backdrop-filter: blur(1px))": { backgroundColor: "var(--windm-acrylic-fallback)" },
 };
 
 export type Mode = "dark" | "light";
@@ -66,10 +63,8 @@ export const winui = {
     controlStroke: xaml("#12FFFFFF"), // ControlStrokeColorDefault
     controlStroke2: xaml("#18FFFFFF"), // ControlStrokeColorSecondary
     controlStrong: xaml("#8BFFFFFF"), // ControlStrongStrokeColorDefault (text box bottom line, scrollbar thumb)
-    // v1.5: pop-ups, menus and the frosted Settings / Scheduler / speed pop-ups.
-    // AcrylicBackgroundFillColorDefaultBrush (AcrylicBrush_themeresources.xaml): TintColor #2C2C2C, luminosity 0.96.
-    acrylic: "rgba(44, 44, 44, 0.96)",
-    acrylicFallback: xaml("#2C2C2C"), // its FallbackColor (when the blur isn't available)
+    // Pop-ups and menus: AcrylicBackgroundFillColorDefaultBrush's FallbackColor (AcrylicBrush_themeresources.xaml), solid.
+    acrylicFallback: xaml("#2C2C2C"),
     flyoutStroke: xaml("#33000000"), // SurfaceStrokeColorFlyout
     smoke: xaml("#4D000000"), // SmokeFillColorDefault (behind a pop-up)
     layerAlt: xaml("#0DFFFFFF"), // LayerFillColorAlt (the floating sidebar)
@@ -106,8 +101,6 @@ export const winui = {
     controlStroke: xaml("#0F000000"),
     controlStroke2: xaml("#29000000"),
     controlStrong: xaml("#72000000"),
-    // AcrylicBackgroundFillColorDefaultBrush (light): TintColor #FCFCFC, luminosity 0.85.
-    acrylic: "rgba(252, 252, 252, 0.85)",
     acrylicFallback: xaml("#F9F9F9"),
     flyoutStroke: xaml("#0F000000"),
     smoke: xaml("#4D000000"),
@@ -131,7 +124,7 @@ export const v2 = {
     tableArea: xaml("#333A3A3A"), // owner: #3A3A3A at 20 %
     card: xaml("#0DFFFFFF"), // CardBackgroundFillColorDefault
     infoPanel: xaml("#08FFFFFF"), // owner: white 3 % (CardBackgroundFillColorSecondary)
-    frost: xaml("#FA2C2C2C"), // owner: Acrylic tint #2C2C2C at 98 %
+    frost: xaml("#2C2C2C"), // owner: Acrylic tint #2C2C2C, solid (no frosted pop-ups, 2026-12-20)
     smoke: xaml("#4D000000"), // SmokeFillColorDefault
     field: xaml("#0AFFFFFF"), // owner: white 4 %
     fieldLine: "transparent", // only light mode draws a line around fields
@@ -186,10 +179,9 @@ export const v2 = {
 export const c = Object.fromEntries(Object.keys(v2.dark).map((k) => [k, `var(--v2-${k})`])) as Record<keyof typeof v2.dark, string>;
 /** v2 sizes (Figma components page): 28 px controls, 8 px corners, 32 px table rows. */
 export const size = { control: "28px", row: "32px", radius: tokens.borderRadiusXLarge, panelRadius: tokens.borderRadius2XLarge };
-/** v2 pop-up surface: frost + background blur 60 (Figma `surface/frost`). */
+/** v2 pop-up surface (Figma `surface/frost`), solid with no blur (owner, 2026-12-20). */
 export const frost = {
   backgroundColor: c.frost,
-  backdropFilter: "blur(60px)",
   border: `1px solid ${c.strokeFlyout}`,
   boxShadow: tokens.shadow28,
 };
@@ -350,7 +342,6 @@ export function winuiVars(mode: Mode) {
     "--windm-control-strong": w.controlStrong,
     "--windm-scroll-thumb": w.controlStrong,
     "--windm-text-tertiary": w.textTertiary,
-    "--windm-acrylic": w.acrylic,
     "--windm-acrylic-fallback": w.acrylicFallback,
     "--windm-flyout-stroke": w.flyoutStroke,
     "--windm-smoke": w.smoke,
@@ -416,7 +407,6 @@ export function customTheme(accent: string, background: string, contrastPct: num
       textSecondary: text2,
       textTertiary: text3,
       divider: over(0.08),
-      acrylic: alpha(surface, 0.9),
       acrylicFallback: surface,
     },
     v2: {
@@ -424,7 +414,7 @@ export function customTheme(accent: string, background: string, contrastPct: num
       tableArea: lift(0.04),
       card: over(0.05),
       infoPanel: over(0.03),
-      frost: alpha(surface, 0.98),
+      frost: surface,
       field: over(0.04),
       button: over(0.06),
       hover: over(0.05),
@@ -466,7 +456,6 @@ export function themeVars(mode: Mode, custom: CustomTheme | null) {
     "--windm-text-secondary": w.textSecondary,
     "--windm-text-tertiary": w.textTertiary,
     "--windm-divider": w.divider,
-    "--windm-acrylic": w.acrylic,
     "--windm-acrylic-fallback": w.acrylicFallback,
     ...Object.fromEntries(Object.entries(custom.v2).map(([k, v]) => [`--v2-${k}`, v])),
   } as Record<string, string>;

@@ -12,7 +12,7 @@ impl Engine {
     /// Keep a download's browser session (encrypted with DPAPI on Windows) so it can
     /// resume after a restart. Removed when the download finishes or is deleted.
     pub fn attach_session(&self, task_id: &str, session: &windm_core::ipc::BrowserSession) {
-        if session.cookie.is_none() && session.referrer.is_none() && session.user_agent.is_none() {
+        if session.cookie.is_none() && session.referrer.is_none() && session.user_agent.is_none() && session.headers.is_empty() && session.cookie_file.is_none() && !session.chrome {
             return;
         }
         if let Ok(json) = serde_json::to_vec(session) {
@@ -51,6 +51,27 @@ impl Engine {
             self.limit_check(&task.id); // Download limit reached, like any other download added with start
         }
         self.task(&task.id).unwrap_or(task)
+    }
+
+    /// A video caught in the browser (#25): the Referer, User-Agent and player headers it was asked with, and its
+    /// site's cookies, are kept with the download (encrypted, like a file download's session), so Retry and resume
+    /// after a restart ask for it the same way. Never YouTube's cookies (its bot-check cookies are never stored).
+    pub(super) fn keep_page_session(&self, task: &Task) {
+        let Some(page) = crate::media::page_info(&task.url) else { return };
+        let cookie_file = if crate::media::is_youtube(&task.url) { None } else { self.yt_cookies_for(&task.url) };
+        let chrome = crate::media::needs_chrome(&task.url);
+        let session = windm_core::ipc::BrowserSession { referrer: page.referer, user_agent: page.user_agent, headers: page.headers, cookie_file, chrome, ..Default::default() };
+        self.attach_session(&task.id, &session);
+    }
+
+    /// A video download's kept session (see `keep_page_session`) back in memory for yt-dlp; its cookies file text.
+    pub(super) fn restore_page_session(&self, task: &Task) -> Option<String> {
+        let s = self.session_of(&task.id)?;
+        crate::media::remember_page(&task.url, s.referrer.as_deref(), s.user_agent.as_deref(), None, &s.headers);
+        if s.chrome {
+            crate::media::mark_chrome(&task.url);
+        }
+        s.cookie_file
     }
 
     /// Keep youtube.com cookies for one video (see `yt_cookies`).

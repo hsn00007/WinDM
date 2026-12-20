@@ -50,7 +50,7 @@ body {
   font-family: var(--windm-font, "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif);
 }
 
-/* shadcn's color names → WinDM. The --windm-* / --v2-* variables follow the theme (dark, see-through, light) and are
+/* shadcn's color names → WinDM. The --windm-* / --v2-* variables follow the theme (dark, light, custom) and are
    set on the page root by App.tsx (winuiVars, accentVars in theme.ts). Where WinDM has no matching color (the
    switch's off track, the focus ring) shadcn's own neutral values are used. */
 :root {
@@ -124,11 +124,8 @@ body {
   --color-sidebar-ring: var(--sidebar-ring);
 }
 
-/* Dark see-through (owner, v1.9.5 test #1): the page is transparent so Mica shows, and a blur behind a dialog smeared
-   every edge into a white glow (it blurs the page's text over nothing; Mica isn't part of what it sees). There the
-   dialog only dims the page, with WinUI's SmokeFillColorDefault (#4D000000), like a WinUI ContentDialog. */
-/* Every theme now (owner, 2026-11-29: "keep it like Settings"): dialogs dim the page like Settings and the Scheduler,
-   no blur. */
+/* Dialogs dim the page like Settings and the Scheduler, no blur (owner, 2026-11-29: "keep it like Settings"), with
+   WinUI's SmokeFillColorDefault (#4D000000), like a WinUI ContentDialog. */
 [data-slot="dialog-overlay"],
 [data-slot="alert-dialog-overlay"] {
   backdrop-filter: none;
@@ -138,4 +135,27 @@ body {
 /* Toasts stand above a page's footer band (Site grabber's "Download N"), not on it (owner, 2026-11-29). */
 body:has([data-page-footer]) [data-slot="toast-viewport"] {
   bottom: 72px;
+}
+
+/* Toasts (owner, 2026-12-20, "like Claude's"): solid, not see-through, with a deep shadow so they stand out over the
+   page like a window on top. A long file name with no spaces ran under the buttons and past the edge: the text now
+   breaks anywhere and stops with "…" (title 2 lines, text 3). */
+[data-windm-toast] {
+  background-color: var(--windm-acrylic-fallback);
+  border-color: var(--windm-flyout-stroke);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1), 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+.dark [data-windm-toast] {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+[data-windm-toast] [data-slot="toast-title"],
+[data-windm-toast] [data-slot="toast-description"] {
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+[data-windm-toast] [data-slot="toast-description"] {
+  -webkit-line-clamp: 3;
 }

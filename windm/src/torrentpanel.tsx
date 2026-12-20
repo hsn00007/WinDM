@@ -11,7 +11,7 @@ import { I } from "./icons";
 import { Button } from "./ui/Button";
 import { InfoPanel } from "./ui/InfoPanel";
 import { Switcher } from "./ui/Switcher";
-import { sideways, StatusLabel, Tone } from "./ui/Table";
+import { nextSort, sideways, Sort, SortTitle, StatusLabel, Tone } from "./ui/Table";
 import { c } from "./theme";
 import { SpeedGraph } from "./speedgraph";
 
@@ -24,6 +24,7 @@ const useStyles = makeStyles({
   tRow: { display: "flex", alignItems: "center", height: "32px", fontSize: "13px", lineHeight: "18px", color: c.text2, flexShrink: 0 },
   cell: { padding: "0 8px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 },
   first: { flex: 1, minWidth: 0, color: c.text },
+  sortable: { cursor: "pointer", userSelect: "none", display: "flex", alignItems: "center", height: "26px" },
   empty: { color: c.text2 },
   // file checklist (Content tab, Add torrent dialog)
   files: { display: "flex", flexDirection: "column", padding: "4px", borderRadius: "10px", backgroundColor: c.field },
@@ -98,25 +99,43 @@ export function FileList({ files, selected, setSelected, showProgress }: { files
   );
 }
 
-/** A small table inside the panel (Figma Peers tab: header 26 px, rows 32 px). */
-function MiniTable({ cols, rows }: { cols: [string, number?][]; rows: React.ReactNode[][] }) {
+/** A row of a small table: what it shows, and the value each column sorts by (numbers for sizes and speeds). */
+type MiniRow = { id: string; cells: React.ReactNode[]; sort: (string | number)[] };
+
+/** A small table inside the panel (Figma Peers tab: header 26 px, rows 32 px). A click on a column title sorts by it,
+ *  like the Torrents list (§19 E, owner 2026-12-19): big to small, small to big, then the torrent's own order. */
+function MiniTable({ cols, rows }: { cols: [string, number?][]; rows: MiniRow[] }) {
   const s = useStyles();
+  const [sort, setSort] = useState<Sort<number>>(null);
   const cell = (i: number) => mergeClasses(s.cell, i === 0 && s.first);
   const width = (i: number) => (cols[i][1] ? { width: cols[i][1] } : undefined);
   // Narrow window: the columns keep their widths (the first at least 120 px) and the table scrolls sideways (#105).
   const minWidth = cols.reduce((a, [, w]) => a + (w ?? 120) + 16, 0);
+  const shown = !sort
+    ? rows
+    : [...rows].sort((a, b) => {
+        const [x, y] = [a.sort[sort.key], b.sort[sort.key]];
+        const by = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: "base" });
+        return (sort.desc ? -1 : 1) * by;
+      });
   return (
     <div className={s.table}>
       <div className={s.tHead} style={{ minWidth }}>
         {cols.map(([name], i) => (
-          <span key={name} className={mergeClasses(s.cell, i === 0 && s.first)} style={{ ...width(i), color: c.text3 }}>
-            {name}
+          <span
+            key={name}
+            className={mergeClasses(s.cell, s.sortable, i === 0 && s.first)}
+            style={{ ...width(i), color: c.text3 }}
+            aria-sort={sort?.key === i ? (sort.desc ? "descending" : "ascending") : undefined}
+            onClick={() => setSort((o) => nextSort(o, i))}
+          >
+            <SortTitle title={name} on={sort?.key === i} desc={sort?.desc} />
           </span>
         ))}
       </div>
-      {rows.map((r, n) => (
-        <div key={n} className={s.tRow} style={{ minWidth }}>
-          {r.map((v, i) => (
+      {shown.map((r) => (
+        <div key={r.id} className={s.tRow} style={{ minWidth }}>
+          {r.cells.map((v, i) => (
             <span key={i} className={cell(i)} style={width(i)} title={typeof v === "string" ? v : undefined}>
               {v}
             </span>
@@ -266,23 +285,31 @@ export function TorrentPanel({ task: given }: { task: Task | undefined }) {
     ];
   } else if (tab === "trackers") {
     body = d.trackers.length ? (
-      <MiniTable cols={[["URL"], ["From", 160]]} rows={d.trackers.map((t) => [t.url, t.public ? "Public tracker list" : "Torrent"])} />
+      <MiniTable
+        key="trackers"
+        cols={[["URL"], ["From", 160]]}
+        rows={d.trackers.map((t) => {
+          const from = t.public ? "Public tracker list" : "Torrent";
+          return { id: t.url, cells: [t.url, from], sort: [t.url, from] };
+        })}
+      />
     ) : (
       <span className={s.empty}>No trackers</span>
     );
   } else if (tab === "peers") {
     body = d.peerList.length ? (
       <MiniTable
+        key="peers"
         cols={[["Address"], ["Client", 150], ["Connection", 90], ["Down speed", 96], ["Up speed", 96], ["Downloaded", 96], ["Uploaded", 96]]}
-        rows={d.peerList.map((p) => [
-          p.addr,
-          p.client ?? "",
-          p.kind === "utp" ? "uTP" : p.kind === "tcp" ? "TCP" : p.kind ?? "",
-          `${formatBytes(peerSpeed.get(p.addr)?.down ?? 0)}/s`,
-          `${formatBytes(peerSpeed.get(p.addr)?.up ?? 0)}/s`,
-          formatBytes(p.downloaded),
-          formatBytes(p.uploaded),
-        ])}
+        rows={d.peerList.map((p) => {
+          const kind = p.kind === "utp" ? "uTP" : p.kind === "tcp" ? "TCP" : p.kind ?? "";
+          const [down, up] = [peerSpeed.get(p.addr)?.down ?? 0, peerSpeed.get(p.addr)?.up ?? 0];
+          return {
+            id: p.addr,
+            cells: [p.addr, p.client ?? "", kind, `${formatBytes(down)}/s`, `${formatBytes(up)}/s`, formatBytes(p.downloaded), formatBytes(p.uploaded)],
+            sort: [p.addr, p.client ?? "", kind, down, up, p.downloaded, p.uploaded],
+          };
+        })}
       />
     ) : (
       <span className={s.empty}>Not connected to any peers</span>

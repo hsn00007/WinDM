@@ -21,7 +21,7 @@ import { CardToolbar, Grow, ToolbarSep } from "./ui/Card";
 import { Dialog, DialogRow } from "./ui/Dialog";
 import { DownloadLater } from "./startfooter";
 import { Field } from "./ui/Field";
-import { Column, Table, usePageKeys } from "./ui/Table";
+import { Column, nextSort, Sort, SortTitle, Table, usePageKeys } from "./ui/Table";
 import { pressed } from "./shortcuts";
 import { FileList, TorrentPanel } from "./torrentpanel";
 import type { Prefill } from "./App";
@@ -34,7 +34,6 @@ const useStyles = makeStyles({
   tableArea: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, margin: "0 -4px" },
   name: { display: "flex", alignItems: "center", gap: "6px", minWidth: 0 },
   ell: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  sort: { display: "inline-flex", alignItems: "center", gap: "4px" },
   row: { display: "flex", gap: "8px", alignItems: "center", minWidth: 0 },
   note: { color: c.text3, fontSize: "12px" },
   error: { color: c.critical, fontSize: "12px" },
@@ -107,7 +106,7 @@ export function TorrentsPage({
   const [adding, setAdding] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Task[] | null>(null);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
-  const [sort, setSort] = useState<{ key: SortKey; desc: boolean } | null>(null);
+  const [sort, setSort] = useState<Sort<SortKey>>(null);
   const [hidden, setHidden] = useHiddenColumns("torrents");
 
   // A link from the title bar or the copied-link offer opens the Add dialog once, then is used up.
@@ -146,13 +145,8 @@ export function TorrentsPage({
     if (typeof f === "string") setAdding(f);
   };
 
-  const head = (key: SortKey, title: string) => (
-    <span className={s.sort}>
-      {title}
-      {sort?.key === key && (sort.desc ? <I.ChevronDown size={10} /> : <span style={{ display: "flex", transform: "rotate(180deg)" }}><I.ChevronDown size={10} /></span>)}
-    </span>
-  );
-  const sortBy = (key: SortKey) => () => setSort((o) => (o?.key === key ? (o.desc ? { key, desc: false } : null) : { key, desc: true }));
+  const head = (key: SortKey, title: string) => <SortTitle title={title} on={sort?.key === key} desc={sort?.desc} />;
+  const sortBy = (key: SortKey) => () => setSort((o) => nextSort(o, key));
   const col = (id: SortKey, label: string, width: number, cell: (t: Task) => React.ReactNode, dim = false): Column<Task> & { label: string } => ({
     id,
     label,

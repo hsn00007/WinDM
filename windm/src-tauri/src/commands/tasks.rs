@@ -210,7 +210,7 @@ pub fn resume_all(engine: State<Shared>) {
 }
 
 #[tauri::command]
-pub fn set_settings(engine: State<Shared>, mut settings: Settings) {
+pub fn set_settings(engine: State<Shared>, window: tauri::Window, mut settings: Settings) {
     // Browser › Only these file types: plain extensions, the same rule as the add-on's (control.rs).
     settings.browser_types = crate::control::clean_types(settings.browser_types);
     settings.clipboard_ignore = crate::control::clean_sites(settings.clipboard_ignore);
@@ -218,7 +218,16 @@ pub fn set_settings(engine: State<Shared>, mut settings: Settings) {
     if settings.rpc_enabled && settings.rpc_secret.trim().is_empty() {
         settings.rpc_secret = uuid::Uuid::new_v4().simple().to_string();
     }
-    engine.set_settings(settings)
+    engine.set_settings(settings);
+    let settings = engine.settings();
+    // Every other open window follows at once (owner, 2026-12-20: a download window stayed dark after the theme went
+    // Light). Not the window that saved it: it already has them, and an echo could undo a field being typed in.
+    use tauri::Emitter;
+    let from = window.label().to_string();
+    let _ = window.app_handle().emit_filter("settings-changed", &settings, |t| match t {
+        tauri::EventTarget::Window { label } | tauri::EventTarget::WebviewWindow { label } | tauri::EventTarget::Webview { label } => *label != from,
+        _ => true,
+    });
 }
 
 /// Settings › Advanced › Let other apps send downloads (aria2): "Ready on port 6800" or why it isn't.

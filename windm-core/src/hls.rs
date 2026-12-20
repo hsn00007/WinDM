@@ -29,6 +29,10 @@ pub struct Variant {
     pub uri: String,
     pub bandwidth: u64,
     pub height: Option<u64>,
+    /// Picture width (`RESOLUTION`), its codecs (`CODECS`) and frame rate, when the list names them.
+    pub width: Option<u64>,
+    pub codecs: Option<String>,
+    pub fps: Option<f64>,
     /// The `AUDIO` group whose sound goes with this picture, if the sound is a separate playlist.
     pub audio: Option<String>,
 }
@@ -226,6 +230,9 @@ pub fn parse(text: &str, base: &Url) -> std::result::Result<Playlist, String> {
                 uri: resolve(base, line),
                 bandwidth: a.get("BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0),
                 height: a.get("RESOLUTION").and_then(|r| r.split_once(['x', 'X'])).and_then(|(_, h)| h.parse().ok()),
+                width: a.get("RESOLUTION").and_then(|r| r.split_once(['x', 'X'])).and_then(|(w, _)| w.parse().ok()),
+                codecs: a.get("CODECS").filter(|c| !c.trim().is_empty()).cloned(),
+                fps: a.get("FRAME-RATE").and_then(|f| f.parse().ok()),
                 audio: a.get("AUDIO").cloned(),
             });
             continue;
@@ -295,10 +302,25 @@ pub(crate) async fn get_text(client: &Client, url: &str) -> Result<(Url, String)
     Ok((final_url, resp.text().await?))
 }
 
+/// A playlist as it is (master or piece list) and the link it finally came from: WinDM's quick quality list for a
+/// stream the add-on caught (the app's `media::fast`).
+pub async fn read_playlist(client: &Client, url: &str) -> Result<(Url, Playlist)> {
+    let (base, text) = get_text(client, url).await?;
+    let list = parse(&text, &base).map_err(WindmError::Unsupported)?;
+    Ok((base, list))
+}
+
 /// The piece list for `url`: a master playlist is followed to its best quality (`max_height` caps it).
 pub async fn load_media(client: &Client, url: &str, max_height: Option<u64>) -> Result<Media> {
+    load_media_from(client, url, None, max_height).await
+}
+
+/// `load_media` for a quality's piece list read from the master list `from` (yt-dlp's `manifest_url`): see
+/// `get_text_like`.
+pub async fn load_media_from(client: &Client, url: &str, from: Option<&str>, max_height: Option<u64>) -> Result<Media> {
     let base = Url::parse(url).map_err(|e| WindmError::Unsupported(format!("bad link: {e}")))?;
-    let (final_base, text) = get_text(client, url).await?;
+    let from = from.and_then(|f| Url::parse(f).ok());
+    let (final_base, text) = get_text_like(client, url, from.as_ref()).await?;
     let without_query = |u: &Url| {
         let mut u = u.clone();
         u.set_query(None);
@@ -314,7 +336,7 @@ pub async fn load_media(client: &Client, url: &str, max_height: Option<u64>) -> 
         Playlist::Master(m) => {
             let v = pick_variant(&m, max_height).ok_or_else(|| WindmError::Unsupported("no quality".into()))?;
             let vbase = Url::parse(&v.uri).map_err(|e| WindmError::Unsupported(e.to_string()))?;
-            let (vfinal, vtext) = get_text(client, &v.uri).await?;
+            let (vfinal, vtext) = get_text_like(client, &v.uri, Some(&final_base)).await?;
             match parse(&vtext, &vfinal).map_err(WindmError::Unsupported)? {
                 Playlist::Media(mut m) => {
                     m.source = without_query(&vbase);
@@ -324,6 +346,22 @@ pub async fn load_media(client: &Client, url: &str, max_height: Option<u64>) -> 
                 Playlist::Master(_) => Err(WindmError::Unsupported("a quality's playlist is another list of qualities".into())),
             }
         }
+    }
+}
+
+/// A quality's list whose link has no query, from a master list whose link has one (a token the site's player adds
+/// to every request, owner's test 2026-12-20): when the server refuses it (401 / 403), the same list with the master's
+/// query is asked for. Its pieces then get that query too when they're refused (`sign_like_list`).
+async fn get_text_like(client: &Client, url: &str, from: Option<&Url>) -> Result<(Url, String)> {
+    match get_text(client, url).await {
+        Err(WindmError::BadStatus(code, _)) if matches!(code.as_u16(), 401 | 403) => {
+            let query = from.filter(|f| f.host_str() == Url::parse(url).ok().as_ref().and_then(|u| u.host_str())).and_then(|f| f.query()).filter(|q| !q.is_empty());
+            match query {
+                Some(q) if Url::parse(url).is_ok_and(|u| u.query().is_none()) => get_text(client, &format!("{url}?{q}")).await,
+                _ => Err(WindmError::BadStatus(code, url.to_string())),
+            }
+        }
+        r => r,
     }
 }
 
@@ -386,9 +424,22 @@ pub async fn download_hls(
     cancel: CancellationToken,
     progress_tx: Option<ProgressTx>,
 ) -> Result<DownloadOutcome> {
+    download_hls_from(client, url, None, out, opts, cancel, progress_tx).await
+}
+
+/// `download_hls` for a quality's piece list read from the master list `from` (`load_media_from`).
+pub async fn download_hls_from(
+    client: &Client,
+    url: &str,
+    from: Option<&str>,
+    out: &Path,
+    opts: &DownloadOptions,
+    cancel: CancellationToken,
+    progress_tx: Option<ProgressTx>,
+) -> Result<DownloadOutcome> {
     let media = tokio::select! {
         _ = cancel.cancelled() => return Ok(DownloadOutcome::Paused),
-        m = load_media(client, url, None) => m?,
+        m = load_media_from(client, url, from, None) => m?,
     };
     download_media(client, &media, out, opts, cancel, progress_tx).await
 }
@@ -798,6 +849,9 @@ mod tests {
         assert_eq!(m.variants.len(), 2);
         assert_eq!(m.variants[0].uri, "https://cdn.example.test/v/low/index.m3u8");
         assert_eq!(m.variants[0].height, Some(360));
+        assert_eq!(m.variants[0].width, Some(640));
+        assert_eq!(m.variants[0].codecs.as_deref(), Some("avc1.4d401e,mp4a.40.2"));
+        assert_eq!(m.variants[1].codecs, None);
         let best = pick_variant(&m, None).unwrap();
         assert_eq!(best.uri, "https://other.test/hd.m3u8");
         assert_eq!(pick_variant(&m, Some(720)).unwrap().height, Some(360));

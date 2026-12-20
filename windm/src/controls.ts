@@ -82,7 +82,7 @@ const useStyles = makeStyles({
     ":active": { backgroundColor: "transparent" },
   },
   switchOff: { backgroundColor: "var(--windm-control-alt)" },
-  // v1.5 (owner): pop-ups and menus are frosted (WinUI Acrylic), 12 px corners on panels, 8 px on menus.
+  // v1.5 (owner): pop-ups and menus (solid since 2026-12-20), 12 px corners on panels, 8 px on menus.
   dialog: { padding: "20px", borderRadius: PANEL_RADIUS, ...frosted },
   menu: { borderRadius: RADIUS, padding: "4px", ...frosted },
   // Menu items: a little more room (owner: subtler dividers and more spacing)

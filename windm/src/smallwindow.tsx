@@ -12,7 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Button, FluentProvider, Text } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
-import { api, AppState, Existing, listenTasks, Task } from "./api";
+import { api, AppState, Existing, listenTasks, Settings, Task } from "./api";
 import { accentVars, applyRootTheme, applyText, buildTheme, c, Mode, resolveTheme, themeVars, uiZoom, winui } from "./theme";
 import { winuiStyleHooks } from "./controls";
 import { ExistsWindow } from "./exists";
@@ -75,9 +75,22 @@ function useFitWindow(ref: React.RefObject<HTMLDivElement | null>, width: number
     const mo = new MutationObserver(() => requestAnimationFrame(fit)); // a flyout opened or closed
     mo.observe(document.body, { childList: true });
     fit();
+    // A size asked for while the window was minimized is lost: Windows gives back the old size on restore (owner,
+    // 2026-12-19 §19 D: Download complete kept the download window's height, empty space under its buttons). Whenever
+    // the window ends up at another size than the page asked for, ask again. 0 × 0 = minimized.
+    const win = getCurrentWindow();
+    const unResized = win.onResized(async ({ payload }) => {
+      const want = lastSize.current;
+      if (!want || !payload.width || !payload.height) return;
+      const scale = await win.scaleFactor();
+      if (Math.abs(payload.width / scale - want.width) > 2 || Math.abs(payload.height / scale - want.height) > 2) {
+        sized.current = sized.current.then(() => win.setSize(new LogicalSize(want.width, want.height))).catch(() => {});
+      }
+    });
     return () => {
       ro.disconnect();
       mo.disconnect();
+      unResized.then((f) => f());
     };
   }, [ref, width]);
   return { sized, fitNow, lastSize };
@@ -134,7 +147,10 @@ export function SmallWindow({ kind, id }: { kind: SmallKind; id: string }) {
     // "Download limit reached" already open when another download waits: read the newest one (engine limit_check).
     const unPayload = kind === "limit" ? getCurrentWindow().listen("payload-changed", () => api.windowPayload(id).then((p) => p && setPayload(p)).catch(() => {})) : null;
     const unTasks = listenTasks(setState, () => api.getState().then(setState).catch(() => {}));
+    // Theme, font, size… changed in another window: follow at once (owner, 2026-12-20).
+    const unSettings = listen<Settings>("settings-changed", (e) => setState((old) => (old ? { ...old, settings: e.payload } : old)));
     return () => {
+      unSettings.then((f) => f());
       unPayload?.then((f) => f());
       unTasks?.();
     };
@@ -178,13 +194,17 @@ export function SmallWindow({ kind, id }: { kind: SmallKind; id: string }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const theme = useMemo(() => buildTheme(mode, resolved.palette), [mode, state?.accent, customKey]);
   const vars = themeVars(mode, resolved.custom);
-  useEffect(() => {
-    document.documentElement.toggleAttribute("data-solid-surfaces", settings?.frostedSurfaces === false);
-  }, [settings?.frostedSurfaces]);
   const rootVars = { ...vars, ...accentVars(theme) };
   useEffect(() => {
     applyRootTheme(rootVars, mode === "dark");
   }, [JSON.stringify(rootVars), mode]);
+  // The window's own frame (shadow, Windows' parts) follows the theme too, like the main window (App.tsx).
+  useEffect(() => {
+    if (!settings) return;
+    getCurrentWindow()
+      .setTheme(settings.theme === "system" ? null : settings.theme === "light" ? "light" : "dark")
+      .catch(() => {});
+  }, [settings?.theme]);
   // Font and Size (Settings › Appearance); the window fits itself again at the new size.
   useEffect(() => {
     applyText(settings?.fontFamily, settings?.uiSize).then(() => fitNow.current());
@@ -271,9 +291,12 @@ export function SmallWindow({ kind, id }: { kind: SmallKind; id: string }) {
       alive = false;
     };
   }, [flyReady]);
-  // Small windows are solid in every theme, Frosted too (owner, 2026-11-28: Mica only on the main window; small
-  // windows turned gray whenever a flyout took the focus). The Speed flyout: Figma's flyout fill (#55).
+  // Small windows are solid in every theme (owner, 2026-11-28). The Speed flyout: Figma's flyout fill (#55).
   const background = isFlyout(kind) ? c.frost : (resolved.custom?.winui.base ?? winui[mode].base);
+  // Windows' title bar in the same color as the window (owner, 2026-12-20), after every theme change.
+  useEffect(() => {
+    if (state && !isFlyout(kind) && background.startsWith("#")) api.titleBarColor(background).catch(() => {});
+  }, [state === null, kind, background]);
   return (
     <FluentProvider theme={theme} customStyleHooks_unstable={winuiStyleHooks} style={{ ...vars, background, minHeight: "100vh" }}>
       <div ref={box}>{body}</div>

@@ -208,14 +208,15 @@ export interface Settings {
   scheduleStart: string;
   scheduleStopEnabled: boolean;
   scheduleStop: string;
-  /** "dark" = Solid dark (default, owner 2026-11-25), "glass" = dark see-through (Mica), "light", "system". */
-  theme: "dark" | "glass" | "light" | "system" | "custom";
+  /** "dark" (default, owner 2026-11-25), "light", "system" or "custom". Frosted ("glass") removed 2026-12-20. */
+  theme: "dark" | "light" | "system" | "custom";
   /** Custom theme inputs (Appearance page): #RRGGBB colors and contrast 0–100. */
   customAccent: string;
   customBackground: string;
   customContrast: number;
-  /** Dialogs, small windows and pop-ups frosted (tint + blur) or solid, for every theme. */
-  frostedSurfaces: boolean;
+  /** The dark look the title-bar theme button goes back to: the last of Dark / Custom picked in Settings
+   * (owner, 2026-12-20). "" = none picked yet. */
+  darkTheme: "" | "dark" | "custom";
   clipboardWatch: boolean;
   uploadLimitKbps: number;
   altEnabled: boolean;
@@ -246,6 +247,8 @@ export interface Settings {
   seedAction: "stop" | "remove";
   seedAfter: "stop" | "seed";
   youtubeCookiesOnBlock: boolean;
+  /** Video & music › Fast quality list (on by default). */
+  fastQualityList?: boolean;
   /** Appearance › Font ("" = Segoe UI) and Size (100 / 112 / 125 %). */
   fontFamily: string;
   uiSize: number;
@@ -465,6 +468,8 @@ export const api = {
   missingFiles: () => invoke<string[]>("missing_files"),
   fileIcon: (path: string) => invoke<string | null>("file_icon", { path }),
   openExtensionFolder: () => invoke<string>("open_extension_folder"),
+  /** Opens the signed Firefox add-on in Firefox, which asks to add it. */
+  installFirefoxAddon: () => invoke<void>("install_firefox_addon"),
   /** Settings › Browser: [browser, seconds since the add-on last asked for its settings], or null. */
   addonStatus: () => invoke<[string, number] | null>("addon_status"),
   openLogFolder: () => invoke("open_log_folder"),
@@ -488,6 +493,7 @@ export const api = {
   openFlyout: (kind: "speed" | "prespeed" | "when" | "queues", id: string, x: number, y: number, width: number, height: number, show = true, top?: number) =>
     invoke<boolean>("open_flyout", { kind, id, x, y, width, height, show, top }),
   /** From a small window's page: drawn and sized, show the window. */
+  titleBarColor: (color: string) => invoke("title_bar_color", { color }),
   windowReady: (size?: { width: number; height: number }) => invoke("window_ready", { width: size?.width ?? null, height: size?.height ?? null }),
   /** WinDM's main window with Settings open at that page ("speed" for the limit dialog). */
   openSettingsPage: (page: string) => invoke("open_settings_page", { page }),

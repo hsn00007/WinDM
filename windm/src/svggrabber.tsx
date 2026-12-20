@@ -6,10 +6,11 @@
 // Built only from Fluent UI React v9 components.
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { Body1, Body1Strong, Caption1, Divider, Field, makeStyles, mergeClasses, MessageBar, MessageBarBody, SpinButton, ToggleButton, tokens } from "@fluentui/react-components";
+import { Body1, Body1Strong, Caption1, Divider, Field, makeStyles, mergeClasses, SpinButton, ToggleButton, tokens } from "@fluentui/react-components";
 import { DialogRoot, DialogShell } from "./ui/Dialog";
 import { Checkbox } from "./ui/Toggles";
 import { writeText } from "./clipboard";
+import { notify } from "./ui/Toast";
 import { api, formatBytes, hostOf } from "./api";
 import { useExistsMany } from "./exists";
 import { c, frost } from "./theme";
@@ -138,7 +139,6 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
   const [keep, setKeep] = useState(true);
   const [bg, setBg] = useState<Bg>("checker");
   const [scale, setScale] = useState(2);
-  const [msg, setMsg] = useState<string | null>(null);
   const width = edit.width ?? original.width;
   const height = edit.height ?? original.height;
   const out = useMemo(() => applyEdit(item.svg, edit), [item.svg, edit]);
@@ -153,15 +153,12 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
       const choice = await exists.decide(found, files.length);
       if (choice === null) return;
       const folder = await api.saveFiles("SVG Grabber", site, files, choice);
-      onSaved(`Saved ${files.map((f) => f.name).join(", ")}`, folder);
+      onSaved(files.length === 1 ? `${files[0].name} saved` : `${files.length} files saved`, folder);
     } catch (e) {
-      setMsg(String(e));
+      notify.error("Couldn't save", String(e));
     }
   };
-  const copy = async (text: string, what: string) => {
-    await writeText(text);
-    setMsg(`${what} copied.`);
-  };
+  const copy = (text: string) => writeText(text).catch((e) => notify.error("Couldn't copy", String(e))); // says "Copied" itself
 
   const e = useEditorStyles();
   // Figma 175024-7929: SVG editor dialog (values in docs/plans/phase-6.md).
@@ -249,11 +246,6 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
               </div>
               <Checkbox label="Optimize (smaller file, same look)" checked={!!edit.optimize} onChange={(_, d) => set({ optimize: !!d.checked })} />
             </div>
-            {msg && (
-              <MessageBar>
-                <MessageBarBody>{msg}</MessageBarBody>
-              </MessageBar>
-            )}
           </div>
         </div>
         {/* Owner (round 4, Figma 92:20760 + menus 100:21690): Reset · … · Copy as ▾ · Save as picture ▾ · Save SVG. */}
@@ -270,9 +262,9 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
               </V2Button>
             </MenuTrigger>
             <MenuSurface>
-              <MenuItem onClick={() => copy(out, "SVG code")}>SVG code</MenuItem>
-              <MenuItem onClick={() => copy(dataUri(out), "Data URI")}>Data URI</MenuItem>
-              <MenuItem onClick={() => copy(reactComponent(out, base), "React component")}>React component</MenuItem>
+              <MenuItem onClick={() => copy(out)}>SVG code</MenuItem>
+              <MenuItem onClick={() => copy(dataUri(out))}>Data URI</MenuItem>
+              <MenuItem onClick={() => copy(reactComponent(out, base))}>React component</MenuItem>
             </MenuSurface>
           </Menu>
           <Menu checkedValues={{ scale: [String(scale)] }} onCheckedValueChange={(_, d) => d.checkedItems[0] && setScale(Number(d.checkedItems[0]))}>
@@ -298,7 +290,7 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
                       const data = await rasterize(out, width * scale, height * scale, type);
                       await save([{ name: `${base}@${scale}x.${type === "image/png" ? "png" : "webp"}`, data, base64: true }]);
                     } catch (err) {
-                      setMsg(String(err));
+                      notify.error("Couldn't make the picture", String(err));
                     }
                   }}
                 >
@@ -348,7 +340,6 @@ const useGalleryStyles = makeStyles({
   text: { flex: 1, display: "flex", flexDirection: "column", gap: "1px", minWidth: 0, fontSize: "12px", lineHeight: "16px" },
   name: { color: c.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   info: { color: c.text3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  note: { flexShrink: 0, margin: "0 16px 6px" },
   empty: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px", padding: "48px 24px", textAlign: "center" },
   emptyTitle: { fontSize: "14px", lineHeight: "20px", fontWeight: tokens.fontWeightSemibold, color: c.text },
   emptyText: { fontSize: "13px", lineHeight: "18px", color: c.text2, maxWidth: "420px" },
@@ -368,11 +359,12 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
   const [bg, setBg] = useState<Bg>("dark");
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [open, setOpen] = useState<number | null>(null);
-  const [saved, setSaved] = useState<{ msg: string; folder: string } | null>(null);
+  // Saved: a toast with Open folder (owner, 2026-12-20: no bar at the top).
+  const setSaved = (v: { msg: string; folder: string } | null) =>
+    v && notify.success(v.msg, v.folder, { label: "Open folder", onClick: () => void api.openFolder(v.folder).catch(() => {}) });
   const exists = useExistsMany();
   useEffect(() => {
     setPicked(new Set());
-    setSaved(null);
   }, [grab?.at]);
 
   const site = (grab && hostOf(grab.page)?.replace(/^www\./, "")) || "page";
@@ -415,7 +407,7 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
     if (choice === null) return;
     const folder = await api.saveFiles("SVG Grabber", site, files, choice);
     const n = choice === "skip" ? files.length - found.length : files.length;
-    setSaved({ msg: `${n} ${n === 1 ? "SVG" : "SVGs"} saved.`, folder });
+    if (n > 0) setSaved({ msg: `${n} ${n === 1 ? "SVG" : "SVGs"} saved`, folder });
   };
   const all = picked.size === grab.items.length;
   const toggle = (i: number) => {
@@ -439,16 +431,6 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
           Save {picked.size || ""}
         </V2Button>
       </div>
-      {saved && (
-        <MessageBar intent="success" className={g.note}>
-          <MessageBarBody>
-            {saved.msg} <Caption1 className={s.secondary}>{saved.folder}</Caption1>
-          </MessageBarBody>
-          <V2Button icon={<I.Folder size={14} />} onClick={() => api.openFolder(saved.folder)}>
-            Open folder
-          </V2Button>
-        </MessageBar>
-      )}
       <div className={g.scroll}>
         <div className={g.grid}>
           {shown.map(({ it, i }) => (

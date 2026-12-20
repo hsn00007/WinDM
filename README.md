@@ -39,6 +39,8 @@
 2. In Edge open `edge://extensions` (Chrome: `chrome://extensions`) and turn on **Developer mode**.
 3. Click **Load unpacked** and pick that folder.
 
+**Firefox:** in WinDM, **Settings › Browser › Add to Firefox**, then click **Add** in Firefox (signed by Mozilla).
+
 To remove WinDM: **Windows Settings › Apps › Installed apps › WinDM**. Your downloaded files stay where they are.
 
 ## Download
@@ -47,7 +49,8 @@ The newest version is at the top. WinDM 1.9.30 and newer update themselves.
 
 | Version | What's new | Released | |
 |---|---|---|---|
-| **WinDM 1.9.43** (latest) | A new update window shows what's new in every version you missed; Update now installs it | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.43">](https://github.com/hsn00007/WinDM/releases/download/v1.9.43/WinDM-Setup.exe) |
+| **WinDM 1.9.44** (latest) | Firefox add-on; faster video grabbing on more sites; toasts; simpler theme button | 20&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.44">](https://github.com/hsn00007/WinDM/releases/download/v1.9.44/WinDM-Setup.exe) |
+| **WinDM 1.9.43** | A new update window shows what's new in every version you missed; Update now installs it | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.43">](https://github.com/hsn00007/WinDM/releases/download/v1.9.43/WinDM-Setup.exe) |
 | **WinDM 1.9.42** | Window opens at a size that fits your screen and remembers it; Speed graph keeps its period | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.42">](https://github.com/hsn00007/WinDM/releases/download/v1.9.42/WinDM-Setup.exe) |
 | **WinDM 1.9.41** | Windows open at their final size; new windows no longer open on top of each other | 4&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.41">](https://github.com/hsn00007/WinDM/releases/download/v1.9.41/WinDM-Setup.exe) |
 | **WinDM 1.9.40** | Download video works on many more sites | 3&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.40">](https://github.com/hsn00007/WinDM/releases/download/v1.9.40/WinDM-Setup.exe) |
@@ -89,7 +92,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 | `windm-core/` | The download engine: segmented, resumable HTTP, speed limiter, local control port |
 | `windm-nmhost/` | Native-messaging helper between the browser add-on and the running app |
 | `windm-setup/` | The small setup window (`WinDM-Setup.exe`) that runs the installer |
-| `extension-chrome/` | The browser add-on (Manifest V3, Edge and Chrome) |
+| `extension-chrome/` | The browser add-on (Manifest V3, Edge and Chrome; the Firefox copy is made from it) |
 
 Build it yourself: [docs/BUILDING.md](docs/BUILDING.md).
 

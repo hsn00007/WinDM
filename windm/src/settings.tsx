@@ -67,14 +67,13 @@ const ROWS = {
   autostart: { page: "general", title: "Start with Windows", desc: "Opens in the tray when you turn on your PC", words: "startup boot login" },
   closeAction: { page: "general", title: "When you close the window", desc: "WinDM can keep downloading in the tray", words: "exit quit tray" },
   // Appearance
-  theme: { page: "appearance", title: "Theme", desc: "Dark, Light, Frosted, or your own colors", words: "colour mode custom" },
+  theme: { page: "appearance", title: "Theme", desc: "Dark, Light, or your own colors", words: "colour mode custom" },
   accent: { page: "appearance", title: "Accent color", desc: "Buttons, switches and highlights" },
   background: { page: "appearance", title: "Background color" },
   contrast: { page: "appearance", title: "Contrast", desc: "How much cards stand out" },
-  frosted: { page: "appearance", title: "Frosted pop-ups", desc: "Pop-ups look like frosted glass", words: "blur glass transparent" },
   animIcons: { page: "appearance", title: "Animated icons", desc: "Icons move when you point at them" },
   soundButton: { page: "appearance", title: "Sound button", desc: "A button at the top to turn sounds on or off" },
-  themeButton: { page: "appearance", title: "Theme button", desc: "A button at the top that switches Dark, Light and System" },
+  themeButton: { page: "appearance", title: "Theme button", desc: "A button at the top that switches Light and your dark theme" },
   font: { page: "appearance", title: "Font", desc: "Used in every window", words: "typeface letters" },
   size: { page: "appearance", title: "Size", desc: "Makes text and buttons bigger", words: "zoom scale large" },
   // Notifications & sounds
@@ -124,12 +123,14 @@ const ROWS = {
   magnet: { page: "torrents", title: "Open magnet links with WinDM", desc: "Pick WinDM in Windows settings" },
   // Video & music
   botCheck: { page: "video", title: "Pass YouTube's bot check", desc: "Only when YouTube blocks a video. Uses your browser's YouTube cookies once" },
+  fastList: { page: "video", title: "Fast quality list", desc: "Reads a caught stream's qualities directly. Turn off if a site's downloads fail" },
   howSaved: { page: "video", title: "How videos are saved", desc: "Video and sound download apart, then join into one MP4" },
   musicFormat: { page: "video", title: "Music format", words: "mp3 m4a opus audio" },
   playlistFolder: { page: "video", title: "Playlist folder", desc: "Each playlist or album gets its own folder" },
   coverTags: { page: "video", title: "Cover and tags", desc: "Adds the cover, title and artist", words: "metadata" },
   // Browser
   addon: { page: "browser", title: "Browser add-on", desc: "For Edge and Chrome: Load unpacked → this folder", words: "extension edge chrome" },
+  firefoxAddon: { page: "browser", title: "Firefox add-on", desc: "Opens Firefox, which asks to add it", words: "extension firefox mozilla" },
   takeover: { page: "browser", title: "Send browser downloads to WinDM", desc: "Files you download in Edge, Chrome or Firefox open here", words: "take over catch" },
   askFirst: { page: "browser", title: "Ask before downloading", desc: "Show the download window first" },
   videoButton: { page: "browser", title: "Video button on web pages", desc: "Download videos right from the page" },
@@ -189,8 +190,8 @@ function R({ id, desc, title, children, onClick, icon, dim }: { id: string; desc
   );
 }
 
-// Owner (v1.9.9 test): these five names in this order; the stored values stay system / dark / light / glass / custom.
-const themes: Record<Settings["theme"], string> = { system: "System Preference", dark: "Dark", light: "Light", glass: "Frosted", custom: "Custom" };
+// Owner (v1.9.9 test): these names in this order; Frosted removed (owner, 2026-12-20).
+const themes: Record<Settings["theme"], string> = { system: "System Preference", dark: "Dark", light: "Light", custom: "Custom" };
 const existsLabels: Record<Settings["onFileExists"], string> = { ask: "Ask me", rename: "Rename the new file", overwrite: "Replace the old file", skip: "Skip the download" };
 const proxyLabels: Record<Settings["proxyMode"], string> = { system: "Use Windows setting", none: "No proxy", custom: "My own proxy" };
 /** aria2's secret code: made here so the page shows it at once (32 random hex characters). */
@@ -275,6 +276,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
   const [titleShown, setTitleShown] = useState(() => ({ sound: titleButtonShown("sound"), theme: titleButtonShown("theme") }));
   const content = useRef<HTMLDivElement>(null);
   const [addon, setAddon] = useState<[string, number] | null>(null);
+  const [firefoxNote, setFirefoxNote] = useState("");
   useEffect(() => {
     if (page === "browser") api.addonStatus().then(setAddon, () => setAddon(null));
   }, [page]);
@@ -423,7 +425,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
       <>
         <PageTitle>Appearance</PageTitle>
         <Group>
-          <R id="theme">{select(themes, st.theme, (v) => ({ theme: v }), 180)}</R>
+          <R id="theme">{select(themes, st.theme, (v) => (v === "light" || v === "system" ? { theme: v } : { theme: v, darkTheme: v }), 180)}</R>
           {/* Custom (owner, 2026-11-27): accent + background + contrast make every color (theme.ts customTheme). */}
           {custom && (
             <R id="accent">
@@ -441,7 +443,6 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
               <span style={{ width: 24, textAlign: "right" }}>{contrastValue}</span>
             </R>
           )}
-          <R id="frosted">{sw(st.frostedSurfaces !== false, (v) => ({ frostedSurfaces: v }))}</R>
         </Group>
         <Sub card>Text</Sub>
         <Group>
@@ -593,6 +594,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <Sub card>Video</Sub>
         <Group>
           <R id="botCheck">{sw(st.youtubeCookiesOnBlock, (v) => ({ youtubeCookiesOnBlock: v }))}</R>
+          <R id="fastList">{sw(st.fastQualityList ?? true, (v) => ({ fastQualityList: v }))}</R>
           <R id="howSaved" />
         </Group>
         <Sub card>Music</Sub>
@@ -608,8 +610,11 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <PageTitle>Browser</PageTitle>
         <Group>
           {/* "Connected in Edge" once the add-on asked for its settings in the last 10 minutes (it asks when pages load). */}
-          <R id="addon" desc={toolNote || (addon && addon[1] < 600 ? `Connected in ${addon[0]}` : undefined)}>
+          <R id="addon" desc={toolNote || (addon && addon[1] < 600 && addon[0] !== "Firefox" ? `Connected in ${addon[0]}` : undefined)}>
             <Button onClick={() => api.openExtensionFolder().catch((e) => setToolNote(String(e)))}>Open folder</Button>
+          </R>
+          <R id="firefoxAddon" desc={firefoxNote || (addon && addon[1] < 600 && addon[0] === "Firefox" ? "Connected in Firefox" : undefined)}>
+            <Button onClick={() => api.installFirefoxAddon().catch((e) => setFirefoxNote(String(e)))}>Add to Firefox</Button>
           </R>
           <R id="takeover">{sw(st.browserTakeover ?? true, (v) => ({ browserTakeover: v }))}</R>
           <R id="askFirst">{sw(st.confirmBrowserDownloads, (v) => ({ confirmBrowserDownloads: v }))}</R>

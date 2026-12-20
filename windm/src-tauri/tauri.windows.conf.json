@@ -21,7 +21,8 @@
       "../../extension-chrome/images/icon16.png": "browser-extension/images/icon16.png",
       "../../extension-chrome/images/icon32.png": "browser-extension/images/icon32.png",
       "../../extension-chrome/images/icon48.png": "browser-extension/images/icon48.png",
-      "../../extension-chrome/images/icon128.png": "browser-extension/images/icon128.png"
+      "../../extension-chrome/images/icon128.png": "browser-extension/images/icon128.png",
+      "../../extension-firefox/windm-firefox.xpi": "browser-extension-firefox/windm-firefox.xpi"
     },
     "windows": {
       "nsis": {

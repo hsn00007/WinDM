@@ -30,6 +30,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { makeStyles, mergeClasses, Table as FluentTable, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow, tokens } from "@fluentui/react-components";
 import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from "react";
 import { c } from "../theme";
+import { I } from "../icons";
 
 export interface Column<T> {
   id: string;
@@ -428,7 +429,7 @@ export function Table<T>({
   };
 
   const header = (
-    <TableHeader className={s.stickyHead} data-sticky-head="">
+    <TableHeader className={s.stickyHead}>
       <TableRow className={mergeClasses(s.row, s.head)} style={grid}>
         {columns.map((col) => (
           <TableHeaderCell key={col.id} className={s.headCell} onClick={col.onHeaderClick} style={col.onHeaderClick ? { cursor: "pointer" } : undefined}>
@@ -623,6 +624,7 @@ const Cells = memo(
 // ---------------------------------------------------------------- cells
 
 const useCellStyles = makeStyles({
+  sort: { display: "inline-flex", alignItems: "center", gap: "4px" },
   // Figma "Progress cell": 116 × 16, 5 px corners, white 6 % with a white 7 % line; label 11 px semibold.
   bar: {
     position: "relative",
@@ -681,6 +683,23 @@ export function ProgressCell({ p, label, fill, on, width }: { p: number; label: 
         </div>
       )}
     </div>
+  );
+}
+
+/** How a list is sorted: by a column, newest / biggest first (`desc`) or the other way; null = the list's own order. */
+export type Sort<K> = { key: K; desc: boolean } | null;
+/** A click on a column title: first big-to-small, then small-to-big, then back to the list's own order (the lists'
+ *  rule since v1.5). */
+export const nextSort = <K,>(o: Sort<K>, key: K): Sort<K> => (o?.key === key ? (o.desc ? { key, desc: false } : null) : { key, desc: true });
+
+/** A sortable column title: its name, with ⌄ (big to small) or ⌃ when the list is sorted by it (Torrents list's
+ *  "Down ⌄", also the Torrents panel's Trackers and Peers tables, §19 E). */
+export function SortTitle({ title, on, desc }: { title: ReactNode; on: boolean; desc?: boolean }) {
+  return (
+    <span className={useCellStyles().sort}>
+      {title}
+      {on && (desc ? <I.ChevronDown size={10} /> : <span style={{ display: "flex", transform: "rotate(180deg)" }}><I.ChevronDown size={10} /></span>)}
+    </span>
   );
 }
 

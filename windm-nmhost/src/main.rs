@@ -4,42 +4,32 @@ mod protocol;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use windm_core::ipc::LOCAL_CONTROL_PORT;
-use windm_core::{download, guess_filename, DownloadOptions, DownloadOutcome};
 use protocol::{Incoming, Outgoing};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
-/// How a download is actually being carried out: downloaded by this process
-/// itself, or handed off to an already-running WinDM over the local
-/// control port (see `docs/local-control-protocol.md`). Either way `Cancel`
-/// and graceful shutdown need to reach the right place.
-enum ActiveDownload {
-    Local { cancel: CancellationToken, task: JoinHandle<()> },
-    Relayed { cancel_tx: mpsc::UnboundedSender<()>, task: JoinHandle<()> },
+/// A download handed off to the running WinDM over the local control port (see `docs/local-control-protocol.md`), so
+/// `Cancel` and graceful shutdown reach it. (Until #22 the helper downloaded a file itself, with no window and no entry
+/// in WinDM's list, when WinDM couldn't be reached; now the browser keeps such a file.)
+struct ActiveDownload {
+    cancel_tx: mpsc::UnboundedSender<()>,
+    task: JoinHandle<()>,
 }
 
 impl ActiveDownload {
     fn cancel(&self) {
-        match self {
-            ActiveDownload::Local { cancel, .. } => cancel.cancel(),
-            ActiveDownload::Relayed { cancel_tx, .. } => {
-                let _ = cancel_tx.send(());
-            }
-        }
+        let _ = self.cancel_tx.send(());
     }
 
     fn into_task(self) -> JoinHandle<()> {
-        match self {
-            ActiveDownload::Local { task, .. } => task,
-            ActiveDownload::Relayed { task, .. } => task,
-        }
+        self.task
     }
 }
 
@@ -101,7 +91,7 @@ async fn main() {
         // click waiting until the add-on gave up ("WinDM didn't answer", owner's test 2026-12-01). Replies carry their
         // request's id, so their order doesn't matter. Downloads and Cancel stay in order (a Cancel must find its
         // download registered).
-        if matches!(msg, Incoming::Download { .. } | Incoming::Cancel { .. } | Incoming::Ping) {
+        if matches!(msg, Incoming::Download { .. } | Incoming::Cancel { .. }) {
             handle_message(msg, active.clone(), out_tx.clone()).await;
         } else {
             tokio::spawn(handle_message(msg, active.clone(), out_tx.clone()));
@@ -170,7 +160,7 @@ async fn handle_message(msg: Incoming, active: ActiveMap, out_tx: mpsc::Unbounde
     match msg {
         Incoming::Hello { .. } | Incoming::HelloChallenge { .. } | Incoming::HelloProof { .. } => {} // only WinDM's own control port uses these
         Incoming::Ping => {
-            let _ = out_tx.send(Outgoing::Pong);
+            let _ = out_tx.send(Outgoing::Pong { app: Some(app_state().await.into()) });
         }
         Incoming::Cancel { id } => {
             let guard = active.lock().await;
@@ -182,15 +172,17 @@ async fn handle_message(msg: Incoming, active: ActiveMap, out_tx: mpsc::Unbounde
             let (id, wait) = match &request {
                 // Reading a video's qualities runs yt-dlp (and may fetch it the first time).
                 Incoming::Formats { id, .. } => (id.clone(), 120),
-                Incoming::Grab { id, .. } | Incoming::Links { id, .. } | Incoming::Video { id, .. } | Incoming::Svgs { id, .. } | Incoming::Gif { id, .. } => (id.clone(), 10),
+                // WinDM busy (many downloads, a slow disk) may take more than a few seconds; the add-on keeps waiting
+                // while WinDM runs (#22), so this is only the last word.
+                Incoming::Grab { id, .. } | Incoming::Links { id, .. } | Incoming::Video { id, .. } | Incoming::Svgs { id, .. } | Incoming::Gif { id, .. } => (id.clone(), 60),
                 // Settings sync: quick, and the add-on keeps its last copy when WinDM isn't running.
                 Incoming::Prefs { id, .. } | Incoming::SetPrefs { id, .. } => (id.clone(), 3),
                 _ => unreachable!(),
             };
-            let reply = forward_once(&request, wait).await.unwrap_or(Outgoing::Error {
-                id,
-                message: "WinDM isn't running. Open WinDM and try again.".into(),
-            });
+            let reply = match forward_once(&request, wait).await {
+                Ok(reply) => reply,
+                Err(why) => Outgoing::Error { id, message: why.message().into() },
+            };
             let _ = out_tx.send(reply);
         }
         Incoming::Download { id, url, filename, directory, connections, session } => {
@@ -205,117 +197,86 @@ async fn handle_message(msg: Incoming, active: ActiveMap, out_tx: mpsc::Unbounde
                 }
             }
 
-            if let Some((cancel_tx, task)) =
-                try_relay_to_gui(id.clone(), url.clone(), filename.clone(), directory.clone(), connections, session.clone(), active.clone(), out_tx.clone()).await
-            {
-                active.lock().await.insert(id, ActiveDownload::Relayed { cancel_tx, task });
-                return;
+            match try_relay_to_gui(id.clone(), url, filename, directory, connections, session, active.clone(), out_tx.clone()).await {
+                Ok((cancel_tx, task)) => {
+                    active.lock().await.insert(id, ActiveDownload { cancel_tx, task });
+                }
+                // The add-on resumes the browser's own copy on an error, so nothing is lost.
+                Err(why) => {
+                    let _ = out_tx.send(Outgoing::Error { id, message: why.message().into() });
+                }
             }
-
-            let output_path = resolve_output_path(&url, filename, directory);
-            let cancel = CancellationToken::new();
-            let _ = out_tx.send(Outgoing::Started { id: id.clone(), total_size: None });
-
-            let task_id = id.clone();
-            let task_cancel = cancel.clone();
-            let task_active = active.clone();
-            let task_out = out_tx.clone();
-            let task = tokio::spawn(async move {
-                run_one_download(task_id.clone(), url, output_path, connections, task_cancel, task_out).await;
-                task_active.lock().await.remove(&task_id);
-            });
-
-            active.lock().await.insert(id, ActiveDownload::Local { cancel, task });
         }
     }
 }
 
-/// The OS downloads folder, falling back to `~/Downloads` (creating it if
-/// needed) when `dirs::download_dir()` can't tell — which happens on any
-/// Linux system with no `~/.config/user-dirs.dirs`, not just unusual ones.
-/// Only falls all the way back to a temp dir if there's no home directory
-/// to put a Downloads folder in at all.
-fn default_download_dir() -> PathBuf {
-    if let Some(d) = dirs::download_dir() {
-        return d;
-    }
-    if let Some(home) = dirs::home_dir() {
-        let d = home.join("Downloads");
-        if std::fs::create_dir_all(&d).is_ok() {
-            return d;
-        }
-    }
-    std::env::temp_dir()
+/// Why a request couldn't get WinDM's answer. The add-on shows the message.
+#[derive(Debug, PartialEq)]
+enum NoReply {
+    /// WinDM isn't running, and this request may not start it (settings sync, an early quality lookup).
+    NotRunning,
+    /// WinDM was started but didn't open its control port within 15 s.
+    DidntStart,
+    /// WinDM is running but didn't answer within the request's time.
+    Busy,
 }
 
-fn resolve_output_path(url: &str, filename: Option<String>, directory: Option<String>) -> PathBuf {
-    let dir = directory.map(PathBuf::from).unwrap_or_else(default_download_dir);
-    let name = filename.unwrap_or_else(|| guess_filename(url));
-    dir.join(name)
-}
-
-async fn run_one_download(
-    id: String,
-    url: String,
-    output_path: PathBuf,
-    connections: Option<usize>,
-    cancel: CancellationToken,
-    out_tx: mpsc::UnboundedSender<Outgoing>,
-) {
-    let mut opts = DownloadOptions::default();
-    if let Some(n) = connections {
-        opts.max_connections = n.clamp(1, 32);
-    }
-
-    let (progress_tx, mut progress_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-    let progress_id = id.clone();
-    let progress_out = out_tx.clone();
-    let progress_task = tokio::spawn(async move {
-        loop {
-            if progress_rx.changed().await.is_err() {
-                break;
-            }
-            let (downloaded, total_size) = *progress_rx.borrow();
-            let _ = progress_out.send(Outgoing::Progress { id: progress_id.clone(), downloaded, total_size });
-        }
-    });
-
-    let client = match reqwest::Client::builder().user_agent("windm/0.1").build() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = out_tx.send(Outgoing::Error { id, message: format!("building http client: {e}") });
-            progress_task.abort();
-            return;
-        }
-    };
-
-    let result = download(&client, &url, &output_path, &opts, cancel, Some(progress_tx)).await;
-    progress_task.abort();
-
-    match result {
-        Ok(DownloadOutcome::Completed) => {
-            let _ = out_tx.send(Outgoing::Completed { id, path: output_path.display().to_string() });
-        }
-        Ok(DownloadOutcome::Paused) => {
-            let _ = out_tx.send(Outgoing::Paused { id });
-        }
-        Err(e) => {
-            let _ = out_tx.send(Outgoing::Error { id, message: e.to_string() });
+impl NoReply {
+    fn message(&self) -> &'static str {
+        match self {
+            NoReply::NotRunning => "WinDM isn't running. Open WinDM and try again.",
+            NoReply::DidntStart => "WinDM didn't start. Open WinDM and try again.",
+            NoReply::Busy => "WinDM is busy and didn't answer in time. Try again.",
         }
     }
 }
 
-/// Sends one request to the running app and returns its first reply.
-/// Connect to the running WinDM. If it isn't running, start it (it's
-/// installed next to this host) and wait up to 15 seconds for it, so it opens
-/// when the browser hands it a download.
-async fn connect_app(launch: bool) -> Option<TcpStream> {
+/// Only something the person did in the browser starts WinDM (#22, owner 2026-12-19): a download handed over, Download
+/// video and its quality lookup, grab, links, SVGs, GIF, and a change made in the add-on's pop-up (it must reach WinDM,
+/// or WinDM's older copy would undo it at the next sync). What the add-on asks by itself (its settings at every browser
+/// start, the early quality lookup while browsing) never starts it: it keeps its stored copy instead.
+fn may_start(request: &Incoming) -> bool {
+    match request {
+        Incoming::Prefs { .. } | Incoming::Formats { early: true, .. } | Incoming::Ping | Incoming::Cancel { .. } => false,
+        Incoming::Hello { .. } | Incoming::HelloChallenge { .. } | Incoming::HelloProof { .. } => false,
+        _ => true,
+    }
+}
+
+/// Connect to the running WinDM. If it isn't running and `launch` allows it, start it hidden in the tray (it's installed
+/// next to this helper) and wait up to 15 seconds for it.
+async fn connect_app(launch: bool) -> Result<TcpStream, NoReply> {
     let mut s = connect_raw(launch).await?;
     // The secret WinDM keeps in a file only this user can read. It never crosses the port (launch review M2): the app
     // proves it knows it first, so a program that took the port before WinDM gets no links and no cookies.
-    let token = windm_core::ipc::read_token()?;
-    windm_core::ipc::client_handshake(&mut s, &token).await?;
-    Some(s)
+    let token = windm_core::ipc::read_token().ok_or(NoReply::NotRunning)?;
+    windm_core::ipc::client_handshake(&mut s, &token).await.ok_or(NoReply::NotRunning)?;
+    Ok(s)
+}
+
+/// The argument that starts WinDM hidden in the tray (`pcside::TRAY_ARG` in the app): the main window opens only when the
+/// person clicks WinDM's own icon (owner, 2026-12-19). Its per-download windows still show.
+const TRAY_ARG: &str = "--tray";
+
+/// True while this helper is waiting for a WinDM it started, so a second request doesn't start another copy, and the
+/// add-on's "is it running?" check hears "starting" instead of "off".
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+/// What the add-on hears when its request takes long (#22): "running", "starting" or "off".
+async fn app_state() -> &'static str {
+    if STARTING.load(Ordering::SeqCst) {
+        return "starting";
+    }
+    if port_open().await.is_some() {
+        "running"
+    } else {
+        "off"
+    }
+}
+
+/// A plain connection to WinDM's control port (closed again at once: WinDM drops a connection without its secret).
+async fn port_open() -> Option<TcpStream> {
+    tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(("127.0.0.1", LOCAL_CONTROL_PORT))).await.ok()?.ok()
 }
 
 /// Starts WinDM so it outlives this helper. Firefox runs its helper inside a Windows job and closes everything in it
@@ -326,7 +287,7 @@ fn start_app(app: &std::path::Path) -> Option<()> {
     use std::process::{Command, Stdio};
     let plain = || {
         let mut c = Command::new(app);
-        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.arg(TRAY_ARG).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         c
     };
     #[cfg(windows)]
@@ -341,42 +302,58 @@ fn start_app(app: &std::path::Path) -> Option<()> {
     plain().spawn().ok().map(|_| ())
 }
 
-async fn connect_raw(launch: bool) -> Option<TcpStream> {
-    let try_once = || async { tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(("127.0.0.1", LOCAL_CONTROL_PORT))).await.ok()?.ok() };
-    if let Some(s) = try_once().await {
-        return Some(s);
+async fn connect_raw(launch: bool) -> Result<TcpStream, NoReply> {
+    if let Some(s) = port_open().await {
+        return Ok(s);
     }
-    if !launch {
-        return None;
+    if !launch && !STARTING.load(Ordering::SeqCst) {
+        return Err(NoReply::NotRunning);
     }
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let app = ["WinDM.exe", "windm.exe", "windm"].iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
-    start_app(&app)?;
+    // Only the first request starts WinDM; the others wait for that same start.
+    if STARTING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        let started = (|| {
+            let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let app = ["WinDM.exe", "windm.exe", "windm"].iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
+            start_app(&app)
+        })();
+        if started.is_none() {
+            STARTING.store(false, Ordering::SeqCst);
+            return Err(NoReply::DidntStart);
+        }
+        let s = wait_for_port().await;
+        STARTING.store(false, Ordering::SeqCst);
+        return s.ok_or(NoReply::DidntStart);
+    }
+    wait_for_port().await.ok_or(NoReply::DidntStart)
+}
+
+async fn wait_for_port() -> Option<TcpStream> {
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Some(s) = try_once().await {
+        if let Some(s) = port_open().await {
             return Some(s);
         }
     }
     None
 }
 
-async fn forward_once(request: &Incoming, wait_secs: u64) -> Option<Outgoing> {
-    // Browsing alone (an early quality lookup) never opens WinDM.
-    let stream = connect_app(!matches!(request, Incoming::Formats { early: true, .. })).await?;
+async fn forward_once(request: &Incoming, wait_secs: u64) -> Result<Outgoing, NoReply> {
+    let stream = connect_app(may_start(request)).await?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut line = serde_json::to_string(request).ok()?;
+    let mut line = serde_json::to_string(request).map_err(|_| NoReply::Busy)?;
     line.push('\n');
-    write_half.write_all(line.as_bytes()).await.ok()?;
-    write_half.flush().await.ok()?;
-    let reply = tokio::time::timeout(Duration::from_secs(wait_secs), BufReader::new(read_half).lines().next_line()).await.ok()?.ok()??;
-    serde_json::from_str(&reply).ok()
+    write_half.write_all(line.as_bytes()).await.map_err(|_| NoReply::Busy)?;
+    write_half.flush().await.map_err(|_| NoReply::Busy)?;
+    match tokio::time::timeout(Duration::from_secs(wait_secs), BufReader::new(read_half).lines().next_line()).await {
+        Ok(Ok(Some(reply))) => serde_json::from_str(&reply).map_err(|_| NoReply::Busy),
+        // WinDM closed the connection without an answer (it's quitting): it may well be gone now.
+        Ok(_) => Err(if port_open().await.is_some() { NoReply::Busy } else { NoReply::NotRunning }),
+        Err(_) => Err(NoReply::Busy),
+    }
 }
 
-/// Tries to hand this download off to an already-running WinDM
-/// instance over the local control port. `None` means no GUI is listening
-/// (or the connection otherwise failed) and the caller should fall back to
-/// downloading it in this process, exactly as it always did.
+/// Hands this download to WinDM over the local control port, starting WinDM in the tray if it isn't running. An error
+/// means WinDM couldn't take it: the add-on then lets the browser download it.
 async fn try_relay_to_gui(
     id: String,
     url: String,
@@ -386,16 +363,16 @@ async fn try_relay_to_gui(
     session: Option<windm_core::ipc::BrowserSession>,
     active: ActiveMap,
     out_tx: mpsc::UnboundedSender<Outgoing>,
-) -> Option<(mpsc::UnboundedSender<()>, JoinHandle<()>)> {
+) -> Result<(mpsc::UnboundedSender<()>, JoinHandle<()>), NoReply> {
     let stream = connect_app(true).await?;
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
 
     let request = windm_core::ipc::Request::Download { id: id.clone(), url, filename, directory, connections, session };
-    let mut line = serde_json::to_string(&request).ok()?;
+    let mut line = serde_json::to_string(&request).map_err(|_| NoReply::Busy)?;
     line.push('\n');
-    write_half.write_all(line.as_bytes()).await.ok()?;
-    write_half.flush().await.ok()?;
+    write_half.write_all(line.as_bytes()).await.map_err(|_| NoReply::Busy)?;
+    write_half.flush().await.map_err(|_| NoReply::Busy)?;
 
     tracing::info!("handing download {id} off to an already-running WinDM");
     let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<()>();
@@ -433,7 +410,7 @@ async fn try_relay_to_gui(
         task_active.lock().await.remove(&task_id);
     });
 
-    Some((cancel_tx, task))
+    Ok((cancel_tx, task))
 }
 
 async fn shutdown_gracefully(active: ActiveMap) {
@@ -526,5 +503,33 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(bad_request_reply(&serde_json::json!({ "type": "video" }), "x").is_none());
+    }
+
+    #[test]
+    fn only_what_the_person_does_starts_windm() {
+        // #22: opening Edge (settings sync) or browsing (early lookup) must not start WinDM.
+        let parse = |j: serde_json::Value| serde_json::from_value::<Incoming>(j).unwrap();
+        assert!(!may_start(&parse(serde_json::json!({ "type": "prefs", "id": "p" }))));
+        assert!(!may_start(&parse(serde_json::json!({ "type": "formats", "id": "f", "url": "u", "early": true }))));
+        assert!(!may_start(&parse(serde_json::json!({ "type": "ping" }))));
+        assert!(may_start(&parse(serde_json::json!({ "type": "formats", "id": "f", "url": "u" }))));
+        assert!(may_start(&parse(serde_json::json!({ "type": "grab", "id": "g", "url": "u", "kind": "video" }))));
+        assert!(may_start(&parse(serde_json::json!({ "type": "set_prefs", "id": "s", "takeover": false }))));
+    }
+
+    #[tokio::test]
+    async fn a_background_request_never_starts_windm() {
+        // Nothing listens on the control port in a test run unless WinDM is open on this PC.
+        if port_open().await.is_some() {
+            return;
+        }
+        let prefs = parse_prefs();
+        assert_eq!(forward_once(&prefs, 1).await.unwrap_err(), NoReply::NotRunning);
+        assert!(!STARTING.load(Ordering::SeqCst));
+        assert_eq!(app_state().await, "off");
+    }
+
+    fn parse_prefs() -> Incoming {
+        serde_json::from_value(serde_json::json!({ "type": "prefs", "id": "p" })).unwrap()
     }
 }

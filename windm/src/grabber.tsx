@@ -9,7 +9,7 @@
 import { notify } from "./ui/Toast";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { Body1, Button, Caption1, Input, makeStyles, mergeClasses, MessageBar, MessageBarActions, MessageBarBody, Table, TableBody, TableCell, TableCellLayout, TableHeader, TableHeaderCell, TableRow, TableSelectionCell, Text, tokens, Tooltip } from "@fluentui/react-components";
+import { Body1, Button, Caption1, Input, makeStyles, mergeClasses, Table, TableBody, TableCell, TableCellLayout, TableHeader, TableHeaderCell, TableRow, TableSelectionCell, Text, tokens, Tooltip } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { DialogRoot, DialogShell } from "./ui/Dialog";
 import { DialogTitle as AnimateDialogTitle } from "@/components/animate-ui/ui/dialog";
@@ -266,7 +266,6 @@ const useGrabStyles = makeStyles({
   drag: { flex: 1, alignSelf: "stretch", minWidth: "8px" },
   depthMenu: { width: "250px" },
   menuHead: { fontSize: "12px", lineHeight: "16px", color: c.text3, padding: "6px 10px 4px", height: "auto", fontWeight: tokens.fontWeightRegular },
-  note: { flexShrink: 0, margin: "10px 16px 0" },
   // empty state
   empty: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "10px", textAlign: "center", padding: "24px" },
   emptyTile: { width: "48px", height: "48px", borderRadius: "12px", backgroundColor: "#127A73", color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center" },
@@ -366,7 +365,8 @@ export function GrabberPage({
   const [grabbedAt, setGrabbedAt] = useState(0);
   const [depth, setDepth] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
-  const [note, setNote] = useState<{ text: string; folder?: string; error?: boolean } | null>(null);
+  // Errors are toasts like everything else (owner, 2026-12-20: no bar at the top); the full text is one click away.
+  const failed = (title: string, e: unknown) => notify.error(title, String(e), { label: "Copy details", onClick: () => void writeText(String(e)).catch(() => {}) });
   const [links, setLinks] = useState<GrabbedLink[]>([]);
   const [pages, setPages] = useState(0);
   const [format, setFormat] = useState("all");
@@ -390,13 +390,12 @@ export function GrabberPage({
     if (!handed) return;
     setUrl(handed.page);
     setPage(handed.page);
-    setNote(null);
     setBusy("grab");
     setPages(0);
     api
       .describeLinks(handed.links.map((l) => l.url))
       .then(show)
-      .catch((e) => setNote({ text: String(e), error: true }))
+      .catch((e) => failed("Couldn't read these links", e))
       .finally(() => setBusy(null));
   }, [handed]);
 
@@ -414,13 +413,12 @@ export function GrabberPage({
     setUrl(target);
     setPage(target);
     setBusy("grab");
-    setNote(null);
     try {
       const r = await api.grabPage(target, depth);
       setPages(r.pages);
       show(r.links);
     } catch (e) {
-      setNote({ text: String(e), error: true });
+      failed("Couldn't open this page", e);
       setLinks([]);
     } finally {
       setBusy(null);
@@ -430,14 +428,13 @@ export function GrabberPage({
   const savePage = async (fmt: "html" | "pdf" | "png") => {
     if (!page) return;
     setBusy(fmt);
-    setNote(null);
     try {
       const path = await api.savePage(page, fmt);
       // Owner (#129, Q12): a toast "Saved · Open folder" (files go to Downloads\WinDM\Link Grabber\<site>).
       notify.success("Saved", path.split(/[\\/]/).pop(), { label: "Open folder", onClick: () => void api.openFolder(path).catch(() => {}) });
       onSaved();
     } catch (e) {
-      setNote({ text: String(e), error: true });
+      failed(`Couldn't save the page as ${fmt.toUpperCase()}`, e);
     } finally {
       setBusy(null);
     }
@@ -445,13 +442,12 @@ export function GrabberPage({
   const grabSvgs = async () => {
     if (!page) return;
     setBusy("svgs");
-    setNote(null);
     try {
       const grab = (await api.grabSvgs(page)) as SvgGrab;
       onSaved();
       onSvgs(grab);
     } catch (e) {
-      setNote({ text: String(e), error: true });
+      failed("Couldn't find SVGs on this page", e);
     } finally {
       setBusy(null);
     }
@@ -497,7 +493,7 @@ export function GrabberPage({
       added++;
     }
     if (added === 0) return;
-    setNote({ text: `${added} ${added === 1 ? "file" : "files"} added to the Downloader.`, folder: dir });
+    notify.success(`${added} ${added === 1 ? "file" : "files"} downloading`, "See them in the Downloader.", { label: "Open folder", onClick: () => void api.openFolder(dir).catch(() => {}) });
     onSaved();
     if (first && list.length === 1) onStarted(first);
   };
@@ -548,7 +544,6 @@ export function GrabberPage({
     setPage(null);
     setLinks([]);
     setPicked(new Set());
-    setNote(null);
     setText("");
     setBigPage(false);
   };
@@ -628,15 +623,6 @@ export function GrabberPage({
       {exists.dialog}
       {titleSlot && createPortal(controls, titleSlot)}
 
-      {note && (
-        <MessageBar intent={note.error ? "error" : "success"} layout={note.error ? "multiline" : "auto"} className={g.note}>
-          <MessageBarBody style={{ userSelect: "text", wordBreak: "break-word" }}>{note.text}</MessageBarBody>
-          <MessageBarActions containerAction={<V2Button look="icon" label="Dismiss" icon={<I.Close size={16} />} onClick={() => setNote(null)} />}>
-            {note.error && <V2Button onClick={() => writeText(note.text).catch(() => {})}>Copy details</V2Button>}
-            {note.folder && <V2Button onClick={() => api.openFolder(note.folder!)}>Open</V2Button>}
-          </MessageBarActions>
-        </MessageBar>
-      )}
 
       {!page ? (
         <div className={g.empty}>

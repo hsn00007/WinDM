@@ -64,21 +64,9 @@ input, textarea, [contenteditable="true"], .selectable { -webkit-user-select: te
 [data-fui-focus-visible] { outline: none !important; }
 [data-fui-focus-visible]::after, [data-fui-focus-within]::after { border-color: transparent !important; outline: none !important; }
 
-/* "Frosted surfaces" off (owner, Appearance page): dialogs, small windows and pop-ups solid, without blur. */
-/* Set on every element, not only the root (owner, v1.9.9 test #3): the main window's FluentProvider sets its own
-   --v2-frost (98 %) lower down, which won over the root's, so "off" stayed 2 % see-through with no blur. */
-:root[data-solid-surfaces], :root[data-solid-surfaces] * { --v2-frost: var(--windm-acrylic-fallback) !important; --windm-acrylic: var(--windm-acrylic-fallback) !important; }
-:root[data-solid-surfaces] *, :root[data-solid-surfaces] *::before { backdrop-filter: none !important; }
-
-/* Frosted theme (stored as "glass"): Mica shows on the window only. Panels, dialogs, menus and pop-ups are the nearly
-   solid frost of the Dark theme (owner, 2026-11-28: WebView2 can't blur over a see-through page, and a blurred page
-   behind dialogs only was not wanted). */
-/* The main window's pages show Mica (owner, 2026-11-28): the table header is see-through while its list is at the top
-   and gets the window's solid base color once the list is scrolled (scrollnear.ts sets data-scrolled), so rows don't
-   show behind the column names. Error log cards are see-through cards instead of the pop-up color. */
-:root[data-see-through] [data-sticky-head] { background-color: transparent; background-image: none; }
-:root[data-see-through] [data-scrolled] [data-sticky-head] { background-color: var(--windm-base); }
-:root[data-see-through] [data-errorlog-card]:not([data-selected]) { background-color: var(--v2-card); border-color: var(--v2-strokeCard); }
+/* Pop-ups, menus, dialogs and small windows are solid, with no blur, in every theme (owner, 2026-12-20: the Frosted
+   pop-ups switch was removed). Animate UI's shipped menus and dialog overlays carry blur classes; this turns them off. */
+*, *::before { backdrop-filter: none !important; }
 
 /* Light mode (owner, 2026-11-28: Linear's colors): fields and the segmented switcher sit on white, so they get Linear's
    1 px field line (--v2-fieldLine, transparent in dark themes) or they vanish. */

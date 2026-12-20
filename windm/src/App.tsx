@@ -5,21 +5,16 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import {
-  Button,
   FluentProvider,
   Image,
   makeStyles,
   mergeClasses,
-  MessageBar,
-  MessageBarActions,
-  MessageBarBody,
-  MessageBarTitle,
   Text,
   tokens,
   Tooltip,
   useId,
 } from "@fluentui/react-components";
-import { ask, notify, Toaster } from "./ui/Toast";
+import { ask, closeToast, notify, Toaster, updateToast } from "./ui/Toast";
 import { ThemeButton } from "./ui/ThemeButton";
 import { api, AppState, formatBytes, hostOf, listenMainTasks, isPlaylist, isSpotify, isUrl, isWrappedLink, LinkRoute, normalizeUrl, routeLink, sureRoute, Queue, SavedGif, SavedSite, Settings, Task } from "./api";
 import { accentVars, applyRootTheme, applyText, buildTheme, captionCloseHover, Mode as ThemeMode, resolveTheme, themeVars, winui } from "./theme";
@@ -80,8 +75,7 @@ const useStyles = makeStyles({
   shell: { display: "grid", height: "100vh", overflow: "hidden", position: "relative" },
   sideWrap: { minHeight: 0, display: "flex", flexDirection: "column" },
   // Narrow window: the sidebar opens over the page (owner, FEEDBACK #106), solid in every theme: the Acrylic brush's
-  // own FallbackColor, what Windows draws when a flyout can't be see-through. In the see-through theme the blur didn't
-  // work in the real app and the page's text showed through (#143, owner: "solid when the blur can't work"). Same
+  // own FallbackColor (#143, owner: "solid when the blur can't work"). Same
   // padding as the docked sidebar (6 / 8 / 8 px).
   sideOverlay: {
     position: "absolute",
@@ -432,7 +426,6 @@ export function App() {
   const customKey = JSON.stringify(resolved.custom?.palette ?? null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const theme = useMemo(() => buildTheme(themeMode, resolved.palette), [themeMode, state?.accent, customKey]);
-  const isWindows = state?.platform === "windows";
 
   useEffect(() => {
     if (!settings) return;
@@ -526,6 +519,24 @@ export function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [pending]);
+  // It shows as a toast that counts down (owner, 2026-12-20: every top alert is a toast now).
+  const pendingText = pending && `${({ exit: "WinDM closes", sleep: "The PC goes to sleep", shutdown: "The PC shuts down" } as Record<string, string>)[pending.action] ?? "Done"} in ${Math.max(0, Math.ceil((pending.until - now) / 1000))} s.`;
+  useEffect(() => {
+    if (!pending) return;
+    ask({
+      id: "pending-action",
+      type: "warning",
+      title: pending.title,
+      description: pendingText,
+      timeout: 0,
+      action: { label: "Cancel", onClick: () => (api.cancelQueueAction(), setPending(null)) },
+    });
+    return () => closeToast("pending-action");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending]);
+  useEffect(() => {
+    if (pendingText) updateToast("pending-action", pendingText);
+  }, [pendingText]);
 
   function openTorrent(src: string) {
     setPopup(null);
@@ -591,10 +602,6 @@ export function App() {
   useEffect(() => {
     applyText(settings?.fontFamily, settings?.uiSize);
   }, [settings?.fontFamily, settings?.uiSize]);
-  // "Frosted surfaces" off: dialogs and pop-ups solid, no blur (global.css, data-solid-surfaces).
-  useEffect(() => {
-    document.documentElement.toggleAttribute("data-solid-surfaces", settings?.frostedSurfaces === false);
-  }, [settings?.frostedSurfaces]);
 
   const tasks = state?.tasks ?? [];
   tasksRef.current = tasks;
@@ -614,14 +621,8 @@ export function App() {
     notify.info("Started again", again.length === 1 ? again[0].fileName : `${again.length} downloads`, { label: "Show", onClick: show });
   }, [state?.tasks, go]);
 
-  // Mica shows through a transparent page on Windows 11; elsewhere use WinUI's solid base color.
-  // Solid (default) and Light: WinUI's solid base, like the Figma frames. Only "Frosted" (stored as glass) lets Mica show
-  // (a light theme over dark Mica was unreadable when Windows itself is dark).
-  const background = isWindows && settings?.theme === "glass" ? "transparent" : w.base;
-  // Dialogs dim the page without a blur in the see-through theme (tailwind.css, "data-see-through").
-  useEffect(() => {
-    document.documentElement.toggleAttribute("data-see-through", background === "transparent");
-  }, [background]);
+  // WinUI's solid base in every theme, like the Figma frames (the see-through Frosted theme was removed, owner 2026-12-20).
+  const background = w.base;
   const win = getCurrentWindow();
   const canBack = navStack.i > 0;
   const canForward = navStack.i < navStack.list.length - 1;
@@ -722,7 +723,7 @@ export function App() {
                   <Brand />
                   <SidebarButton open={showSidebar} onClick={toggleSidebar} />
                   {titleButtons.sound && <SoundButton />}
-                  {state && titleButtons.theme && <ThemeButton theme={state.settings.theme} resolved={themeMode} onChange={saveTheme} />}
+                  {state && titleButtons.theme && <ThemeButton theme={state.settings.theme} darkTheme={state.settings.darkTheme} resolved={themeMode} onChange={saveTheme} />}
                 </>
               }
               section={nav.section}
@@ -759,7 +760,7 @@ export function App() {
                 <Image src="/logo.png" width={16} height={16} alt="WinDM" style={{ marginRight: 8 }} />
                 <SidebarButton open={false} onClick={toggleSidebar} />
                 {titleButtons.sound && <SoundButton />}
-                {state && titleButtons.theme && <ThemeButton theme={state.settings.theme} resolved={themeMode} onChange={saveTheme} />}
+                {state && titleButtons.theme && <ThemeButton theme={state.settings.theme} darkTheme={state.settings.darkTheme} resolved={themeMode} onChange={saveTheme} />}
               </div>
             )}
             {/* The SVGs page draws its own title with Back (Figma 175036-9904). */}
@@ -862,26 +863,6 @@ export function App() {
             </div>
           </div>
           <main className={mergeClasses(s.main, showErrors && s.mainPlain)}>
-            {pending && (
-              <MessageBar intent="warning">
-                <MessageBarBody>
-                  <MessageBarTitle>{pending.title}</MessageBarTitle>
-                  {({ exit: "WinDM closes", sleep: "The PC goes to sleep", shutdown: "The PC shuts down" } as Record<string, string>)[pending.action] ?? ""} in{" "}
-                  {Math.max(0, Math.ceil((pending.until - now) / 1000))} s
-                </MessageBarBody>
-                <MessageBarActions>
-                  <Button
-                    appearance="primary"
-                    onClick={() => {
-                      api.cancelQueueAction();
-                      setPending(null);
-                    }}
-                  >
-                    Cancel
-                  </Button>
-                </MessageBarActions>
-              </MessageBar>
-            )}
             {showErrors ? (
               <ErrorLogPage list={errors} setList={setErrors} />
             ) : !state ? (

@@ -348,7 +348,7 @@ async fn add_uri(engine: &Shared, params: &[Value]) -> RpcResult {
         return Ok(json!(gid(&t)));
     }
     // The caller's request headers (an aria2 add-on sends the browser's cookie, referrer and browser name).
-    let mut session = windm_core::ipc::BrowserSession { cookie: None, referrer: text("referer"), user_agent: text("user-agent"), size: None, mime: None };
+    let mut session = windm_core::ipc::BrowserSession { cookie: None, referrer: text("referer"), user_agent: text("user-agent"), size: None, mime: None, ..Default::default() };
     let headers: Vec<String> = match opts.get("header") {
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         Some(Value::String(s)) => vec![s.clone()],

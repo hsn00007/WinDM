@@ -13,7 +13,7 @@ pub use download::{download, DownloadOptions, DownloadOutcome, OnBusy, OnWait, P
 pub use servers::ServerLimits;
 pub use limit::RateLimiter;
 pub use error::{WindmError, Result};
-pub use probe::{probe, TargetInfo};
+pub use probe::{probe, probe_for, TargetInfo};
 pub use state::{DownloadState, Segment};
 
 /// A best-effort filename guessed from a URL's last path segment, for callers

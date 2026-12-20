@@ -27,6 +27,17 @@ pub struct BrowserSession {
     pub size: Option<u64>,
     #[serde(default)]
     pub mime: Option<String>,
+    /// Other headers the page's player sent with the request (Origin, a player's own `X-…` headers), name → value.
+    /// Some video servers refuse requests without them (grabber part 1, #25).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// A caught video's site cookies as a cookies file (Netscape text), kept with that download for Retry / resume
+    /// (owner's cookie rule 2026-11-23). Never YouTube's (its bot-check cookies are never stored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_file: Option<String>,
+    /// The video's server lets only a browser in: yt-dlp acts like Chrome for it (WinDM's `media::needs_chrome`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chrome: bool,
 }
 
 /// Where WinDM keeps the control-port secret: `<data dir>\\WinDM\\control.token`
@@ -236,10 +247,19 @@ pub enum Request {
         referer: Option<String>,
         #[serde(default)]
         user_agent: Option<String>,
+        /// Origin and other non-standard headers the player sent with the stream's request (#25).
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
         /// A lookup started while browsing (FEEDBACK #1), not by a click: the host
         /// must not start WinDM for it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         early: bool,
+        /// Asked after a quick answer (`Response::Formats::fast`): wait for yt-dlp's full lookup of the same link.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
+        /// The link is a stream list the add-on caught (not a page): WinDM may read it itself first (quick list).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stream: bool,
     },
     /// Download a video page in one quality (picked from that list).
     Video {
@@ -270,6 +290,13 @@ pub enum Request {
         referer: Option<String>,
         #[serde(default)]
         user_agent: Option<String>,
+        /// Origin and other non-standard headers the player sent with the stream's request (#25).
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        /// The rows the page's menu showed: the Download video window lists them at once while WinDM's own lookup
+        /// (yt-dlp) is still running (owner, 2026-12-20).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        formats: Vec<MediaFormat>,
     },
     /// SVGs collected on a page (SVG grabber): WinDM shows them in its gallery.
     Svgs {
@@ -346,8 +373,17 @@ pub enum Response {
         thumbnail: Option<String>,
         site: Option<String>,
         formats: Vec<MediaFormat>,
+        /// WinDM read a caught stream's list itself (quick); yt-dlp still looks it up behind it, and the add-on asks
+        /// again with `full` to get that answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fast: bool,
     },
-    Pong,
+    /// Answer to `Request::Ping`. From the browser helper, `app` says whether WinDM itself can be reached: "running",
+    /// "starting" (the helper has just started it) or "off" (#22: the add-on shows "not running" only for "off").
+    Pong {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
     /// Answer to `Request::Prefs` / `Request::SetPrefs`: the add-on's settings as WinDM keeps them.
     Prefs {
         id: String,
@@ -444,6 +480,10 @@ mod tests {
         assert!(matches!(click, Request::Formats { early: false, .. }));
         let early: Request = serde_json::from_str(r#"{"type":"formats","id":"f2","url":"u","early":true}"#).unwrap();
         assert!(matches!(early, Request::Formats { early: true, .. }));
+        let full: Request = serde_json::from_str(r#"{"type":"formats","id":"f3","url":"u","full":true}"#).unwrap();
+        assert!(matches!(full, Request::Formats { full: true, early: false, .. }));
+        let quick = serde_json::to_value(Response::Formats { id: "f".into(), title: "t".into(), thumbnail: None, site: None, formats: vec![], fast: true }).unwrap();
+        assert_eq!(quick["fast"], true);
     }
 
     #[test]

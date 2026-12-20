@@ -3,7 +3,7 @@
 // in a gallery. Copy (as a file), Download (copies to a picked folder) and select several (v1.4).
 // Built only from Fluent UI React v9 components.
 import { useEffect, useRef, useState } from "react";
-import { Caption1, makeStyles, mergeClasses, MessageBar, MessageBarActions, MessageBarBody, tokens } from "@fluentui/react-components";
+import { Caption1, makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { I } from "./icons";
 import { c } from "./theme";
@@ -21,7 +21,6 @@ const useStyles = makeStyles({
   secondary: { color: c.text3 },
   toolbar: { display: "flex", alignItems: "center", gap: "10px", padding: "10px 16px 6px", flexShrink: 0, flexWrap: "wrap" },
   filter: { width: "220px" },
-  note: { flexShrink: 0, margin: "0 16px 6px" },
   scroll: { flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" },
   grid: { position: "relative", display: "flex", flexWrap: "wrap", gap: "12px", padding: "6px 16px 16px", userSelect: "none" },
   card: {
@@ -94,7 +93,6 @@ export function GifsPage({ tasks, downloadDir }: { tasks: Task[]; downloadDir: s
   const [gifs, setGifs] = useState<SavedGif[] | null>(null);
   const [limit, setLimit] = useState(60);
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [note, setNote] = useState<string | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const anchor = useRef<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -104,15 +102,15 @@ export function GifsPage({ tasks, downloadDir }: { tasks: Task[]; downloadDir: s
     api
       .copyFiles(paths)
       .then(() => notify.success("Copied", paths.length === 1 ? "Paste it into a chat." : `${paths.length} GIFs. Paste them into a chat.`))
-      .catch((e) => setNote(String(e)));
+      .catch((e) => notify.error("Couldn't copy", String(e)));
   // Download = save copies to a folder you pick.
   const saveCopies = async (paths: string[]) => {
     const dir = await openDialog({ directory: true, multiple: false });
     if (typeof dir !== "string") return;
     api
       .copyFilesTo(paths, dir)
-      .then((n) => setNote(`${n} saved to ${dir}`))
-      .catch((e) => setNote(String(e)));
+      .then((n) => notify.success(`${n} ${n === 1 ? "GIF" : "GIFs"} saved`, dir, { label: "Open folder", onClick: () => void api.openFolder(dir).catch(() => {}) }))
+      .catch((e) => notify.error("Couldn't save", String(e)));
   };
   const load = () => api.listGifs().then(setGifs).catch(() => setGifs([]));
   // reload when a GIF download finishes
@@ -196,12 +194,6 @@ export function GifsPage({ tasks, downloadDir }: { tasks: Task[]; downloadDir: s
           {allPicked ? "Deselect all" : "Select all"}
         </V2Button>
       </div>
-      {note && (
-        <MessageBar intent="info" className={s.note}>
-          <MessageBarBody>{note}</MessageBarBody>
-          <MessageBarActions containerAction={<V2Button look="icon" label="Dismiss" icon={<I.Close size={16} />} onClick={() => setNote(null)} />} />
-        </MessageBar>
-      )}
       <div className={s.scroll}>
         {gifs === null ? (
           <Spinner label="Loading…" style={{ marginTop: 24 }} />

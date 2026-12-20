@@ -51,6 +51,20 @@ fn has_both(f: &serde_json::Value) -> bool {
 
 /// FEEDBACK #26: plain files whose size the site only estimates (X guesses from the bitrate in the link, often 10-20x
 /// too big) get their real size from the server (HEAD, in parallel, a few seconds at most).
+/// yt-dlp doesn't always see an HLS stream's DRM: Vimeo's player read with the page it sits in as referrer (#25) lists
+/// FairPlay streams (`METHOD=SAMPLE-AES`, `skd://`) as plain ones, and the download then fails. One quality's list is
+/// read the way WinDM's download engine reads it (`hls::unsupported`); true = it names a DRM key (never DRM, owner).
+/// At most 6 s, alongside the size checks.
+async fn hls_drm(formats: &[serde_json::Value]) -> bool {
+    let Some(f) = formats.iter().find(|f| is_hls(f) && has_video(f)).or_else(|| formats.iter().find(|f| is_hls(f))) else { return false };
+    let Some(url) = f["url"].as_str() else { return false };
+    let client = crate::engine::client_for_format(f);
+    match tokio::time::timeout(std::time::Duration::from_secs(6), windm_core::hls::load_media(&client, url, None)).await {
+        Ok(Ok(m)) => windm_core::hls::unsupported(&m) == Some("protected (DRM)"),
+        _ => false,
+    }
+}
+
 async fn exact_sizes(formats: &mut [serde_json::Value]) {
     let jobs: Vec<(usize, String, serde_json::Value)> = formats
         .iter()
@@ -407,13 +421,16 @@ pub fn is_youtube(url: &str) -> bool {
     crate::engine::host_of(url).is_some_and(|h| h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtube-nocookie.com")
 }
 
-/// A stream the add-on caught on a page (Round F): the page's address (referrer), the browser's user agent and the
-/// page's title, by stream link. In memory only, for 2 hours. yt-dlp sends the first two (some video servers refuse
-/// requests without them); the title names the file (a stream's own name is often a code like "x36xhzz").
+/// A stream the add-on caught on a page (Round F): the page's address (referrer), the browser's user agent, the other
+/// headers the player sent (Origin…, #25) and the page's title, by stream link. In memory for 2 hours; a download
+/// also keeps the headers with itself (`Engine::add_media`, read back by `remember_page` on Retry / after a restart).
+/// yt-dlp sends the headers (some video servers refuse requests without them); the title names the file (a stream's
+/// own name is often a code like "x36xhzz").
 #[derive(Clone, Default)]
-struct PageInfo {
-    referer: Option<String>,
-    user_agent: Option<String>,
+pub struct PageInfo {
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub headers: std::collections::BTreeMap<String, String>,
     title: Option<String>,
 }
 
@@ -426,25 +443,75 @@ fn header_value(v: Option<&str>) -> Option<String> {
     v.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control)).map(str::to_string)
 }
 
-pub fn remember_page(url: &str, referer: Option<&str>, user_agent: Option<&str>, title: Option<&str>) {
+/// The player's other headers WinDM sends again: a real header name, a clean value, and none the HTTP library or
+/// yt-dlp sets itself (Host, Cookie, Range, lengths, the browser's own `Sec-…` / `Accept…`). At most 16.
+pub fn clean_headers(headers: &std::collections::BTreeMap<String, String>) -> std::collections::BTreeMap<String, String> {
+    const OWN: &[&str] = &[
+        "host", "cookie", "referer", "user-agent", "range", "content-length", "content-type", "connection", "keep-alive", "transfer-encoding",
+        "te", "upgrade", "proxy-authorization", "proxy-connection", "expect", "if-range", "if-none-match", "if-modified-since", "accept-encoding",
+        "accept", "accept-language", "cache-control", "pragma", "priority", "dnt", "upgrade-insecure-requests",
+    ];
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let k = k.trim().to_ascii_lowercase();
+            let ok_name = !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            (ok_name && !OWN.contains(&k.as_str()) && !k.starts_with("sec-")).then_some(k).zip(header_value(Some(v)))
+        })
+        .take(16)
+        .collect()
+}
+
+pub fn remember_page(url: &str, referer: Option<&str>, user_agent: Option<&str>, title: Option<&str>, headers: &std::collections::BTreeMap<String, String>) {
     let referer = header_value(referer).filter(|r| web_url(r).is_ok());
     let user_agent = header_value(user_agent);
     let title = header_value(title);
-    if referer.is_none() && user_agent.is_none() && title.is_none() {
+    let headers = clean_headers(headers);
+    if referer.is_none() && user_agent.is_none() && title.is_none() && headers.is_empty() {
         return;
     }
     let mut map = PAGES.locked();
     map.retain(|_, (_, at)| at.elapsed() < PAGE_TTL);
     let old = map.remove(url).map(|(p, _)| p).unwrap_or_default();
-    let info = PageInfo { referer: referer.or(old.referer), user_agent: user_agent.or(old.user_agent), title: title.or(old.title) };
+    let info = PageInfo {
+        referer: referer.or(old.referer),
+        user_agent: user_agent.or(old.user_agent),
+        headers: if headers.is_empty() { old.headers } else { headers },
+        title: title.or(old.title),
+    };
     map.insert(url.to_string(), (info, std::time::Instant::now()));
 }
 
-fn page_info(url: &str) -> Option<PageInfo> {
+/// Links whose server refuses yt-dlp's own requests but lets a browser in (Cloudflare and similar check how the
+/// connection looks, owner's test 2026-12-20: an anime player's stream server answered 403 until yt-dlp acted like
+/// Chrome). Found by a refused lookup (`ytdlp_json`), kept with the download (`BrowserSession::chrome`).
+static CHROME: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+pub fn needs_chrome(url: &str) -> bool {
+    CHROME.locked().contains(url)
+}
+
+pub fn mark_chrome(url: &str) {
+    let mut set = CHROME.locked();
+    if set.len() > 500 {
+        set.clear();
+    }
+    set.insert(url.to_string());
+}
+
+/// yt-dlp's words for a server that refused it but may let a browser in.
+fn refused_like_a_bot(err: &str) -> bool {
+    let l = err.to_lowercase();
+    l.contains("impersonat") || l.contains("cloudflare") || l.contains("http error 403")
+}
+
+/// What the page sent with a caught stream (see `PageInfo`), while it's remembered.
+pub fn page_info(url: &str) -> Option<PageInfo> {
     PAGES.locked().get(url).filter(|(_, at)| at.elapsed() < PAGE_TTL).map(|(p, _)| p.clone())
 }
 
-/// The referrer and user agent of a caught stream, for yt-dlp.
+/// The referrer, user agent and the player's other headers of a caught stream, for yt-dlp. yt-dlp also puts them in
+/// each format's `http_headers`, so WinDM's own engine sends them too (`client_for_format`).
 fn add_page(cmd: &mut tokio::process::Command, url: &str) {
     let Some(p) = page_info(url) else { return };
     if let Some(r) = p.referer {
@@ -452,6 +519,16 @@ fn add_page(cmd: &mut tokio::process::Command, url: &str) {
     }
     if let Some(ua) = p.user_agent {
         cmd.arg("--user-agent").arg(ua);
+    }
+    for (k, v) in p.headers {
+        cmd.arg("--add-header").arg(format!("{k}:{v}"));
+    }
+}
+
+/// yt-dlp acts like Chrome for a link whose server refused it (`needs_chrome`).
+fn add_chrome(cmd: &mut tokio::process::Command, url: &str) {
+    if needs_chrome(url) {
+        cmd.args(["--impersonate", "chrome", "--extractor-args", "generic:impersonate"]);
     }
 }
 
@@ -495,10 +572,41 @@ fn explain(err: &str) -> String {
         format!("{} doesn't allow this video from your internet connection right now. Try again later or on another network.", site_name(&lower))
     } else if lower.contains("http error 404") {
         "The video wasn't found. It may have been deleted or made private.".into()
+    } else if let Some(plain) = network_words(&lower) {
+        plain
     } else {
         err.replace("ERROR: ", "").trim().to_string()
     }
 }
+
+/// yt-dlp's network and site answers in plain words (#24, §18 bug 3: Instagram "Could not contact DNS servers" was
+/// shown as it came, and it only meant "no internet"). None: say yt-dlp's own text.
+fn network_words(lower: &str) -> Option<String> {
+    let any = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if any(&["could not resolve host", "failed to resolve", "getaddrinfo failed", "could not contact dns", "name or service not known", "no address associated"]) {
+        return Some("No internet connection (or the site's address doesn't exist any more). Check your connection and use Retry.".into());
+    }
+    if any(&["connection aborted", "connectionreseterror", "connection was reset", "forcibly closed", "recv failure", "connection refused", "timed out", "network is unreachable"]) {
+        return Some("The connection to the video site broke off. Check your internet and use Retry.".into());
+    }
+    if any(&["http error 403", "error 403 when using impersonate", "anti-bot challenge"]) {
+        return Some(format!("{REFUSED_403}. Open the page in your browser and use the add-on's Download video button there."));
+    }
+    if lower.contains("http error 429") {
+        return Some("The video site says too many requests are coming from this PC (429). Wait a few minutes and use Retry.".into());
+    }
+    if let Some(code) = ["500", "502", "503", "504"].iter().find(|c| lower.contains(&format!("http error {c}"))) {
+        return Some(format!("The video site is having problems right now ({code}). Try again later."));
+    }
+    // The add-on looks for "unsupported URL" to try the video the page plays instead (`content.js`): keep the words.
+    if lower.contains("unsupported url") {
+        return Some("No video found at this link: yt-dlp doesn't know this site (unsupported URL). If the video plays in your browser, use the add-on's Download video button there.".into());
+    }
+    None
+}
+
+/// The start of the plain 403 message; `newer_ytdlp_may_fix` looks for it too.
+const REFUSED_403: &str = "The video site refused the download (403)";
 
 /// The site's name from yt-dlp's "[reddit] …" prefix, for the messages above.
 fn site_name(lower: &str) -> String {
@@ -610,32 +718,76 @@ pub async fn info_json(url: &str, info_cache: &Path, cookies: Option<&Path>) -> 
             return Ok(v);
         }
     }
-    let stdout = ytdlp_json(url, cookies).await?;
+    let stdout = ytdlp_json_shared(url, cookies).await?;
     if let Some(dir) = info_cache.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(info_cache, &stdout);
+    let _ = std::fs::write(info_cache, &*stdout);
     serde_json::from_slice(&stdout).map_err(|e| e.to_string())
 }
+
+/// yt-dlp's lookup of `url`, run once for everyone who asks at the same time (owner, 2026-12-20): the page's menu, the
+/// download that starts hidden at the pick and the window's Start button (file name) used to start one yt-dlp each
+/// for the same video. A finished answer is kept in `RAW` like before; failed ones are not. Calls with and without
+/// cookies (YouTube's bot check) never share a run.
+async fn ytdlp_json_shared(url: &str, cookies: Option<&Path>) -> Result<std::sync::Arc<Vec<u8>>, String> {
+    if let Some(raw) = RAW.locked().get(url, std::time::Instant::now()) {
+        return Ok(raw);
+    }
+    let key = format!("{}|{url}", cookies.is_some());
+    let cell = RAW_RUNNING.locked().entry(key.clone()).or_default().clone();
+    let result = cell
+        .get_or_init(|| async {
+            let out = std::sync::Arc::new(ytdlp_json(url, cookies).await?);
+            RAW.locked().put(url.to_string(), out.clone(), std::time::Instant::now());
+            Ok(out)
+        })
+        .await
+        .clone();
+    let mut running = RAW_RUNNING.locked();
+    if running.get(&key).is_some_and(|c| std::sync::Arc::ptr_eq(c, &cell)) {
+        running.remove(&key);
+    }
+    result
+}
+
+/// yt-dlp lookups running now, by "cookies?|link" (`ytdlp_json_shared`).
+static RAW_RUNNING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<Result<std::sync::Arc<Vec<u8>>, String>>>>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// yt-dlp's lookup (`-J`) of a page. A page yt-dlp reads only as a web page (its generic reader, one "html" format)
 /// under a language folder (`/en/`, `/de-de/`) is read once more without that folder: sites send visitors to their
 /// own language's address, which yt-dlp's reader for the site doesn't know (add-on test 2026-12-02: Bilibili's
 /// `/en/video/…` gave the web page itself as "Best quality", and the download failed with "extension html").
 async fn ytdlp_json(url: &str, cookies: Option<&Path>) -> Result<Vec<u8>, String> {
+    // Err = yt-dlp's own last error line (explained below)
     async fn run(url: &str, link: String, cookies: Option<&Path>) -> Result<Vec<u8>, String> {
         let mut cmd = tools::command(&need(Tool::YtDlp)?);
         cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8"]);
         add_common(&mut cmd, cookies);
         add_page(&mut cmd, url);
+        add_chrome(&mut cmd, url);
         let out = cmd.arg("--").arg(link).output().await.map_err(|e| e.to_string())?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link")));
+            return Err(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link").to_string());
         }
         Ok(out.stdout)
     }
-    let first = run(url, ytdlp_url(url)?, cookies).await?;
+    let first = match run(url, ytdlp_url(url)?, cookies).await {
+        // Refused (403, a Cloudflare check): once more acting like Chrome; if that works, the download does too.
+        Err(e) if refused_like_a_bot(&e) && !needs_chrome(url) && !is_youtube(url) => {
+            mark_chrome(url);
+            match run(url, ytdlp_url(url)?, cookies).await {
+                Ok(out) => out,
+                Err(_) => {
+                    CHROME.locked().remove(url);
+                    return Err(explain(&e));
+                }
+            }
+        }
+        r => r.map_err(|e| explain(&e))?,
+    };
     if only_page(&first) {
         if let Some(plain) = without_language(url) {
             if let Ok(again) = run(url, ytdlp_url(&plain)?, cookies).await {
@@ -761,14 +913,30 @@ fn pick_with(formats: &[serde_json::Value], quality: &str, direct: &dyn Fn(&serd
 /// `analyze_video`, answered from the 30-minute cache when it can. The extension starts a
 /// lookup as soon as a video page opens, so the click usually finds the answer here.
 /// Failed lookups (bot check, errors) are not kept.
+/// A lookup already running for a link is shared (owner, 2026-12-20: the Download video window said "Finding
+/// qualities…" on YouTube while the add-on's lookup of the same video was still running, and started a second yt-dlp):
+/// a second ask waits for that run instead. Calls with cookies (YouTube's bot check) and without never share one.
 pub async fn analyze_video_cached(url: &str, cookies: Option<&Path>) -> Result<VideoInfo, String> {
     if let Some(info) = FORMATS.locked().get(url, std::time::Instant::now()) {
         return Ok(info);
     }
-    let info = analyze_video(url, cookies).await?;
+    let key = format!("{}|{url}", cookies.is_some());
+    let cell = RUNNING.locked().entry(key.clone()).or_default().clone();
+    let result = cell.get_or_init(|| analyze_video(url, cookies)).await.clone();
+    {
+        let mut running = RUNNING.locked();
+        if running.get(&key).is_some_and(|c| std::sync::Arc::ptr_eq(c, &cell)) {
+            running.remove(&key); // done: a later ask looks again (failed lookups are not kept)
+        }
+    }
+    let info = result?;
     FORMATS.locked().put(url.to_string(), info.clone(), std::time::Instant::now());
     Ok(info)
 }
+
+/// Lookups running now, by "cookies?|link" (`analyze_video_cached`).
+static RUNNING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<Result<VideoInfo, String>>>>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// About how big an MP3 of this length is: MP3s are made with `--audio-quality 0` (VBR, ~245 kbit/s).
 pub fn mp3_size(seconds: Option<f64>) -> Option<u64> {
@@ -788,13 +956,12 @@ pub fn quality_rung(width: Option<u64>, height: u64) -> u64 {
 }
 
 pub async fn analyze_video(url: &str, cookies: Option<&Path>) -> Result<VideoInfo, String> {
-    let stdout = ytdlp_json(url, cookies).await?;
+    let stdout = ytdlp_json_shared(url, cookies).await?;
     if only_page(&stdout) {
         // yt-dlp read it only as a web page: there's no video here it knows (the add-on's other ways take over).
         return Err(format!("Unsupported URL: {url}"));
     }
     let v: serde_json::Value = serde_json::from_slice(&stdout).map_err(|e| e.to_string())?;
-    RAW.locked().put(url.to_string(), std::sync::Arc::new(stdout), std::time::Instant::now());
     let mut formats = v["formats"].as_array().cloned().unwrap_or_default();
     // Never DRM (owner): a protected format can't be saved, so it isn't offered (add-on test 2026-12-02: Vimeo listed
     // qualities, then every download said "protected (DRM)"). All of them protected: say so now.
@@ -803,7 +970,20 @@ pub async fn analyze_video(url: &str, cookies: Option<&Path>) -> Result<VideoInf
     if all > 0 && formats.is_empty() {
         return Err(explain("DRM"));
     }
-    exact_sizes(&mut formats).await;
+    let probe = formats.clone();
+    let (hidden_drm, ()) = tokio::join!(hls_drm(&probe), exact_sizes(&mut formats));
+    if hidden_drm {
+        formats.retain(|f| !is_hls(f));
+        if formats.is_empty() {
+            return Err(explain("DRM"));
+        }
+    }
+    Ok(info_from(&v, &formats))
+}
+
+/// The menu's rows from a lookup (yt-dlp's, or WinDM's quick read of a stream list, `quick`): its formats after the
+/// DRM checks.
+fn info_from(v: &serde_json::Value, formats: &[serde_json::Value]) -> VideoInfo {
     let size = |f: &serde_json::Value| f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64());
     let best_audio = formats
         .iter()
@@ -847,7 +1027,7 @@ pub async fn analyze_video(url: &str, cookies: Option<&Path>) -> Result<VideoInf
     qualities.push(q("audio", "Audio only (MP3)", best_audio));
     // Owner (FEEDBACK #30): one "Best audio" row; the MP3 / M4A / Opus choice stays in the window.
     let audios = vec![q("audio", "Best audio", best_audio)];
-    Ok(VideoInfo {
+    VideoInfo {
         title: v["title"].as_str().unwrap_or("Video").to_string(),
         thumbnail: v["thumbnail"].as_str().map(String::from),
         duration: v["duration"].as_f64(),
@@ -860,7 +1040,7 @@ pub async fn analyze_video(url: &str, cookies: Option<&Path>) -> Result<VideoInf
             langs.sort();
             langs
         },
-    })
+    }
 }
 
 /// The videos of a playlist or channel, without reading each one (fast).
@@ -924,6 +1104,10 @@ pub fn newer_ytdlp_may_fix(err: &str) -> bool {
     let e = err.to_lowercase();
     if e.starts_with(&BOT_CHECK.to_lowercase()) || ["private video", "video unavailable", "has been removed", "members-only", "timed out", "getaddrinfo", "connection"].iter().any(|w| e.contains(w)) {
         return false;
+    }
+    // YouTube's 403 comes in WinDM's words (`network_words`) or yt-dlp's.
+    if e.starts_with(&REFUSED_403.to_lowercase()) {
+        return true;
     }
     ["yt-dlp -u", "signature", "nsig", "unable to extract", "precondition check failed", "requested format is not available", "no video formats found", "player response", "http error 403"]
         .iter()
@@ -1014,6 +1198,7 @@ async fn run_video_once(
     }
     add_common(&mut cmd, cookies);
     add_page(&mut cmd, url);
+    add_chrome(&mut cmd, url);
     let fmt = extras.format.as_deref().unwrap_or("");
     if let Some(stream) = quality.strip_prefix("audio") {
         // "audio" = best audio; "audio:<id>" = that audio stream of the site.
@@ -1212,8 +1397,357 @@ pub async fn run_streams(streams: &[String], dir: &Path, title: &str, ext: &str,
     }
 }
 
+// ---- Quick quality list (NEXT_CHANGES §19 "Order from here" step 2, owner 2026-12-20: "working slow is better than
+// not working"). For an HLS stream the add-on caught, WinDM reads the list itself with the player's headers (≈ 1 s)
+// instead of waiting for yt-dlp (≈ 6 s). yt-dlp still looks the same link up behind it (`full_answer`); the add-on
+// asks for that answer and updates its menu. Anything unsure stays on yt-dlp: YouTube and the big sites, a link that
+// needed Chrome, DASH, live and DRM lists, lists WinDM can't read, qualities without a picture size, and every site
+// where the quick way failed once (`quick_failed`, kept in WinDM's folder). Settings › Video & music › "Fast quality
+// list" turns it off.
+
+/// What WinDM read itself, by stream link (the same 30 minutes as yt-dlp's answers): a yt-dlp-like lookup, so the
+/// download picks its streams the usual way (`pick_streams`) and WinDM's own HLS engine downloads them.
+static QUICK: std::sync::LazyLock<std::sync::Mutex<TtlCache<std::sync::Arc<serde_json::Value>>>> = std::sync::LazyLock::new(Default::default);
+
+/// yt-dlp's lookup behind a quick answer, one per link: the background run and the add-on's second ask share it.
+type FullCell = std::sync::Arc<tokio::sync::OnceCell<Result<VideoInfo, String>>>;
+static FULL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FullCell)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Pages and stream servers yt-dlp knows by name (its own readers do more than the list): never the quick way.
+const QUICK_NEVER: &[&str] = &[
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "google.com", "vimeo.com", "vimeocdn.com", "dailymotion.com", "dmcdn.net",
+    "x.com", "twitter.com", "twimg.com", "instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "tiktok.com", "tiktokcdn.com",
+    "twitch.tv", "ttvnw.net", "reddit.com", "redd.it", "bilibili.com", "bilivideo.com", "soundcloud.com", "sndcdn.com", "netflix.com",
+    "nflxvideo.net", "primevideo.com", "disneyplus.com", "hulu.com", "spotify.com",
+];
+
+const QUICK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn host_in(host: &str, list: &[&str]) -> bool {
+    list.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// The stream's server and the page it played on: both are remembered when the quick way fails.
+fn quick_hosts(url: &str) -> Vec<String> {
+    let page = page_info(url).and_then(|p| p.referer);
+    [Some(url.to_string()), page].into_iter().flatten().filter_map(|u| crate::engine::host_of(&u)).collect()
+}
+
+fn slow_file() -> PathBuf {
+    crate::engine::data_dir().join("quick-list-off.json")
+}
+
+/// Sites where the quick way failed once (host → when, ms): they go the old yt-dlp way from then on.
+fn slow_sites() -> std::collections::BTreeMap<String, u64> {
+    std::fs::read(slow_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The quick way is never tried for `url` (see the list above).
+fn quick_unsure(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path = url::Url::parse(url).map(|u| u.path().to_ascii_lowercase()).unwrap_or_default();
+    let slow = slow_sites();
+    is_youtube(url)
+        || needs_chrome(url)
+        || path.ends_with(".mpd")
+        || !lower.starts_with("http")
+        || quick_hosts(url).iter().any(|h| host_in(h, QUICK_NEVER) || slow.contains_key(h))
+}
+
+/// The quick way failed for this link (its list couldn't be read, or its download got no bytes): its site goes the
+/// old way from now on, and this link's quick answer is dropped.
+pub fn quick_failed(url: &str) {
+    QUICK.locked().map.remove(url);
+    let mut slow = slow_sites();
+    for h in quick_hosts(url) {
+        slow.insert(h, crate::engine::now_ms_pub());
+    }
+    while slow.len() > 500 {
+        let oldest = slow.iter().min_by_key(|(_, t)| **t).map(|(h, _)| h.clone());
+        oldest.map(|h| slow.remove(&h));
+    }
+    let _ = std::fs::create_dir_all(crate::engine::data_dir());
+    let _ = std::fs::write(slow_file(), serde_json::to_vec_pretty(&slow).unwrap_or_default());
+}
+
+/// WinDM's own quick lookup of `url`, when there is one and yt-dlp's isn't there yet (a download then starts from it).
+pub fn quick_info(url: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+    if RAW.locked().get(url, std::time::Instant::now()).is_some() {
+        return None; // yt-dlp's own answer came in: the old way
+    }
+    QUICK.locked().get(url, std::time::Instant::now())
+}
+
+/// The site's cookies for `url` as yt-dlp keeps them in a format (`split_cookies` reads them back): only the lines
+/// the browser would send to that server.
+pub fn cookie_field(text: &str, url: &str) -> Option<String> {
+    let host = crate::engine::host_of(url)?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [domain, _, path, _, _, name, value] = f[..] else { continue };
+        let d = domain.trim_start_matches('.').to_ascii_lowercase();
+        if !d.is_empty() && (host == d || host.ends_with(&format!(".{d}"))) {
+            out.push(format!("{name}={value}; Domain={d}; Path={path}"));
+        }
+    }
+    (!out.is_empty()).then(|| out.join("; "))
+}
+
+fn video_codec(c: &str) -> bool {
+    ["avc", "hvc", "hev", "vp0", "vp8", "vp9", "av01", "dvh", "dva"].iter().any(|p| c.starts_with(p))
+}
+
+/// A quality that names only sound codecs (some lists offer sound alone as a quality): yt-dlp lists it as audio.
+fn sound_only(v: &windm_core::hls::Variant) -> bool {
+    v.height.is_none() && v.codecs.as_deref().is_some_and(|c| c.split(',').map(str::trim).all(|c| !c.is_empty() && !video_codec(c)))
+}
+
+/// yt-dlp-like formats for a master list: one per quality (picture + sound, or picture only when the sound is a
+/// separate list), then each separate sound list (the default last: the download takes the last best one).
+fn quick_formats(master: &windm_core::hls::Master, base: &str, headers: &serde_json::Value, cookies: Option<&str>) -> Vec<serde_json::Value> {
+    let with_extras = |mut f: serde_json::Value| {
+        f["manifest_url"] = base.into();
+        f["protocol"] = "m3u8_native".into();
+        f["ext"] = "mp4".into();
+        f["http_headers"] = headers.clone();
+        if let Some(c) = cookies {
+            f["cookies"] = c.into();
+        }
+        f
+    };
+    let mut out = Vec::new();
+    let mut audio_codec = None;
+    for v in master.variants.iter().filter(|v| sound_only(v)) {
+        let f = serde_json::json!({
+            "format_id": format!("hls-audio-{}", v.bandwidth / 1000),
+            "url": v.uri,
+            "vcodec": "none",
+            "acodec": v.codecs.as_deref().unwrap_or("").split(',').next().unwrap_or("").trim(),
+            "tbr": v.bandwidth as f64 / 1000.0,
+            "abr": v.bandwidth as f64 / 1000.0,
+        });
+        out.push(with_extras(f));
+    }
+    for v in master.variants.iter().filter(|v| !sound_only(v)) {
+        let codecs: Vec<&str> = v.codecs.as_deref().unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+        let vcodec = codecs.iter().find(|c| video_codec(c)).copied();
+        let acodec = codecs.iter().find(|c| !video_codec(c)).copied();
+        audio_codec = audio_codec.or(acodec);
+        let separate = v.audio.as_ref().is_some_and(|g| master.audio.iter().any(|r| &r.group == g && r.uri.is_some()));
+        let mut f = serde_json::json!({
+            "format_id": format!("hls-{}", v.bandwidth / 1000),
+            "url": v.uri,
+            "tbr": v.bandwidth as f64 / 1000.0,
+        });
+        if let Some(h) = v.height {
+            f["height"] = h.into();
+        }
+        if let Some(w) = v.width {
+            f["width"] = w.into();
+        }
+        if let Some(fps) = v.fps {
+            f["fps"] = fps.into();
+        }
+        if let Some(c) = vcodec {
+            f["vcodec"] = c.into();
+        }
+        if separate {
+            f["acodec"] = "none".into();
+        } else if let Some(c) = acodec {
+            f["acodec"] = c.into();
+        } else if vcodec.is_some() {
+            f["acodec"] = "none".into(); // the list names only a picture codec: no sound in this one
+        }
+        out.push(with_extras(f));
+    }
+    let mut tracks: Vec<&windm_core::hls::Rendition> = Vec::new();
+    for r in master.audio.iter().filter(|r| r.uri.is_some()) {
+        if !tracks.iter().any(|t| t.uri == r.uri) {
+            tracks.push(r);
+        }
+    }
+    tracks.sort_by_key(|r| r.default);
+    for (i, r) in tracks.iter().enumerate() {
+        let mut f = serde_json::json!({
+            "format_id": format!("hls-audio-{i}"),
+            "url": r.uri,
+            "vcodec": "none",
+        });
+        if let Some(c) = audio_codec {
+            f["acodec"] = c.into();
+        }
+        if let Some(l) = &r.language {
+            f["language"] = l.as_str().into();
+        }
+        out.push(with_extras(f));
+    }
+    out
+}
+
+/// WinDM reads the caught stream list `url` itself (with the player's headers and, on a click, the site's cookies)
+/// and gives the menu's rows. None = not sure: the caller asks yt-dlp, as before. At most ~5 s.
+pub async fn quick_lookup(url: &str, cookies: Option<&str>) -> Option<VideoInfo> {
+    if quick_unsure(url) {
+        return None;
+    }
+    if let Some(v) = QUICK.locked().get(url, std::time::Instant::now()) {
+        return Some(info_from(&v, v["formats"].as_array()?));
+    }
+    let page = page_info(url).unwrap_or_default();
+    let mut headers = serde_json::json!({ "User-Agent": page.user_agent.clone().unwrap_or_else(|| QUICK_UA.to_string()) });
+    if let Some(r) = &page.referer {
+        headers["Referer"] = r.as_str().into();
+    }
+    for (k, v) in &page.headers {
+        headers[k.as_str()] = v.as_str().into();
+    }
+    let cookies = cookies.and_then(|c| cookie_field(c, url));
+    let probe = serde_json::json!({ "url": url, "http_headers": headers, "cookies": cookies });
+    let client = crate::engine::client_for_format(&probe);
+    let wait = std::time::Duration::from_secs(4);
+    let read = tokio::time::timeout(wait, windm_core::hls::read_playlist(&client, url)).await;
+    let (base, list) = match read {
+        Ok(Ok(r)) => r,
+        // Refused or not a list WinDM reads: yt-dlp (it may act like Chrome); a refusal is remembered.
+        Ok(Err(windm_core::WindmError::BadStatus(..))) => {
+            quick_failed(url);
+            return None;
+        }
+        _ => return None,
+    };
+    let formats = match &list {
+        windm_core::hls::Playlist::Master(m) => {
+            // Every quality needs its picture size (else the menu can't name it): unsure otherwise.
+            if m.variants.len() > 1 && m.variants.iter().any(|v| v.height.is_none() && !sound_only(v)) {
+                return None;
+            }
+            quick_formats(m, base.as_str(), &headers, cookies.as_deref())
+        }
+        windm_core::hls::Playlist::Media(_) => {
+            let mut f = serde_json::json!({ "format_id": "hls", "url": base.as_str(), "manifest_url": base.as_str(), "protocol": "m3u8_native", "ext": "mp4", "http_headers": headers });
+            if let Some(c) = &cookies {
+                f["cookies"] = c.as_str().into();
+            }
+            vec![f]
+        }
+    };
+    // One quality's piece list read the way the download reads it: live, DRM or ads in parts → yt-dlp.
+    let media = match &list {
+        windm_core::hls::Playlist::Media(m) => m.clone(),
+        windm_core::hls::Playlist::Master(_) => {
+            let best = formats.iter().filter(|f| f["vcodec"] != "none").max_by_key(|f| f["height"].as_u64().unwrap_or(0))?;
+            let client = crate::engine::client_for_format(best);
+            let load = windm_core::hls::load_media_from(&client, best["url"].as_str()?, Some(base.as_str()), None);
+            match tokio::time::timeout(wait, load).await {
+                Ok(Ok(m)) => m,
+                _ => return None,
+            }
+        }
+    };
+    if media.pieces.is_empty() || windm_core::hls::unsupported(&media).is_some() {
+        return None;
+    }
+    let seconds: f64 = media.pieces.iter().map(|p| p.duration).sum();
+    let stem = base.path_segments().and_then(|mut s| s.next_back()).map(|n| n.trim_end_matches(".m3u8").to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "video".into());
+    let v = serde_json::json!({
+        "id": stem,
+        "title": page.title.clone().unwrap_or_else(|| stem.clone()),
+        "extractor_key": "Generic",
+        "webpage_url": url,
+        "original_url": url, // names the file after the page (`video_base`), as yt-dlp's answer does
+        "duration": if seconds > 0.0 { serde_json::json!(seconds) } else { serde_json::Value::Null },
+        "formats": formats,
+        "_windm_quick": true,
+    });
+    let info = info_from(&v, &formats);
+    QUICK.locked().put(url.to_string(), std::sync::Arc::new(v), std::time::Instant::now());
+    Some(info)
+}
+
+/// yt-dlp's answer for `url`, looked up once behind a quick answer (`lookup` runs it): the background run and the
+/// add-on's second ask (`full`) wait for the same run.
+pub async fn full_answer<F: std::future::Future<Output = Result<VideoInfo, String>>>(url: &str, lookup: F) -> Result<VideoInfo, String> {
+    let cell = {
+        let mut map = FULL.locked();
+        map.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(10 * 60));
+        map.entry(url.to_string()).or_insert_with(|| (std::time::Instant::now(), Default::default())).1.clone()
+    };
+    cell.get_or_init(|| lookup).await.clone()
+}
+
 #[cfg(test)]
 mod tests {
+    fn quick_master(text: &str) -> Vec<serde_json::Value> {
+        let base = url::Url::parse("https://cdn.example.test/v/master.m3u8?token=1").unwrap();
+        let windm_core::hls::Playlist::Master(m) = windm_core::hls::parse(text, &base).unwrap() else { panic!("master") };
+        super::quick_formats(&m, base.as_str(), &serde_json::json!({ "Referer": "https://page.test/" }), None)
+    }
+
+    #[test]
+    fn quick_list_gives_the_same_rows_and_streams_as_ytdlp_would() {
+        // Picture and sound in each quality (the usual player list).
+        let f = quick_master(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\n360/index.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n720/index.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n1080/index.m3u8\n",
+        );
+        let v = serde_json::json!({ "title": "t", "formats": f });
+        let info = super::info_from(&v, &f);
+        let ids: Vec<&str> = info.qualities.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["best", "1080", "720", "360", "audio"]);
+        assert_eq!(info.qualities[1].label, "1080p");
+        let (video, audio) = super::pick_streams(&f, "720").unwrap();
+        assert_eq!(video["url"], "https://cdn.example.test/v/720/index.m3u8");
+        assert_eq!(video["manifest_url"], "https://cdn.example.test/v/master.m3u8?token=1");
+        assert_eq!(video["http_headers"]["Referer"], "https://page.test/");
+        assert!(audio.is_none(), "sound is inside each quality");
+        assert!(super::is_hls(&video));
+    }
+
+    #[test]
+    fn quick_list_takes_the_separate_default_sound() {
+        let f = quick_master(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Hindi\",DEFAULT=YES,URI=\"a/hi.m3u8\"\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",DEFAULT=NO,URI=\"a/en.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"a\"\n720.m3u8\n",
+        );
+        let (video, audio) = super::pick_streams(&f, "best").unwrap();
+        assert_eq!(video["url"], "https://cdn.example.test/v/720.m3u8");
+        assert_eq!(audio.unwrap()["url"], "https://cdn.example.test/v/a/hi.m3u8");
+    }
+
+    #[test]
+    fn quick_list_without_codecs_still_picks_picture_and_sound() {
+        let f = quick_master("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480\n480.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=426x240\n240.m3u8\n");
+        let (video, audio) = super::pick_streams(&f, "best").unwrap();
+        assert_eq!(video["url"], "https://cdn.example.test/v/480.m3u8");
+        assert!(audio.is_none());
+    }
+
+    #[test]
+    fn quick_list_lists_sound_only_qualities_as_audio() {
+        let f = quick_master(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=932000,CODECS=\"mp4a.40.2,avc1.66.30\",RESOLUTION=448x200\nv1.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2468000,CODECS=\"mp4a.40.2,avc1.100.40\",RESOLUTION=1680x750\nv2.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=136000,CODECS=\"mp4a.40.2\"\na.m3u8\n",
+        );
+        let v = serde_json::json!({ "title": "t", "formats": f });
+        let ids: Vec<String> = super::info_from(&v, &f).qualities.into_iter().map(|q| q.label).collect();
+        assert_eq!(ids, ["Best available", "720p", "240p", "Audio only (MP3)"]);
+        let (video, audio) = super::pick_streams(&f, "best").unwrap();
+        assert_eq!(video["url"], "https://cdn.example.test/v/v2.m3u8");
+        assert!(audio.is_none(), "the picture's own list has sound");
+    }
+
+    #[test]
+    fn quick_cookies_only_for_the_streams_server() {
+        let text = ".cdn.example.test\tTRUE\t/\tTRUE\t0\tcf\tabc\nother.test\tFALSE\t/\tFALSE\t0\tx\ty\n";
+        assert_eq!(super::cookie_field(text, "https://s1.cdn.example.test/a.m3u8").as_deref(), Some("cf=abc; Domain=cdn.example.test; Path=/"));
+        assert_eq!(super::cookie_field(text, "https://elsewhere.test/a.m3u8"), None);
+    }
+
     #[test]
     fn names_qualities_like_youtube() {
         let r = |w, h| super::quality_rung(Some(w), h);
@@ -1284,13 +1818,44 @@ mod tests {
         assert!(super::explain("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser").starts_with(super::BOT_CHECK));
     }
 
+    #[test]
+    fn network_errors_in_plain_words() {
+        // Texts yt-dlp gave in the owner's Error log (site names changed).
+        let dns = super::explain("ERROR: [Instagram] abc: Unable to download webpage: Failed to perform, curl: (6) Could not resolve host: www.example.com (Could not contact DNS servers). See https://curl.se/libcurl/c/libcurl-errors.html first for more details.");
+        assert!(dns.starts_with("No internet connection"), "{dns}");
+        let dns2 = super::explain("ERROR: [generic] player: Unable to download webpage: HTTPSConnection(host='www.example.com', port=443): Failed to resolve 'www.example.com' ([Errno 11001] getaddrinfo failed)");
+        assert!(dns2.starts_with("No internet connection"), "{dns2}");
+        let reset = super::explain("ERROR: [generic] x: Unable to download webpage: ('Connection aborted.', ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host', None, 10054, None))");
+        assert!(reset.starts_with("The connection to the video site broke off"), "{reset}");
+        let slow = super::explain("ERROR: [generic] x: Unable to download webpage: HTTPSConnectionPool(host='a.example.com', port=443): Read timed out. (read timeout=20.0)");
+        assert!(slow.starts_with("The connection to the video site broke off"), "{slow}");
+        let refused = super::explain("ERROR: [generic] x: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)");
+        assert!(refused.starts_with("The video site refused the download (403)"), "{refused}");
+        let ip = super::explain("ERROR: [generic] x: Got HTTP Error 403 when using impersonate target \"chrome-152:windows-10\". If you are using a data center IP or VPN/proxy, your IP may be blocked");
+        assert!(ip.starts_with("The video site refused the download (403)"), "{ip}");
+        let cf = super::explain("ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge; try again with --extractor-args \"generic:impersonate\"");
+        assert!(cf.starts_with("The video site refused the download (403)"), "{cf}");
+        let many = super::explain("ERROR: [Reddit] x: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)");
+        assert!(many.contains("(429)"), "{many}");
+        let down = super::explain("ERROR: [generic] x: Unable to download webpage: HTTP Error 503: Service Temporarily Unavailable");
+        assert!(down.starts_with("The video site is having problems right now (503)"), "{down}");
+        // The add-on matches "unsupported url" to try the page's own video instead.
+        let unknown = super::explain("ERROR: Unsupported URL: https://www.example.com/player");
+        assert!(unknown.to_lowercase().contains("unsupported url"), "{unknown}");
+        assert!(unknown.starts_with("No video found at this link"), "{unknown}");
+        // YouTube's 403 in plain words still lets WinDM try a newer yt-dlp; a network error doesn't.
+        assert!(super::newer_ytdlp_may_fix(&super::explain("ERROR: [youtube] abc: HTTP Error 403: Forbidden")));
+        assert!(!super::newer_ytdlp_may_fix(&dns));
+        assert!(!super::newer_ytdlp_may_fix(&reset));
+    }
+
     use super::*;
 
     // Round F: a caught stream's page details (from the add-on) are checked, and the page title names the file.
     #[test]
     fn caught_stream_page_details() {
         let url = "https://cdn.example.test/v/master.m3u8";
-        remember_page(url, Some("https://news.example.test/clip"), Some("Mozilla/5.0 Edg/150"), Some("A clip"));
+        remember_page(url, Some("https://news.example.test/clip"), Some("Mozilla/5.0 Edg/150"), Some("A clip"), &Default::default());
         let p = page_info(url).unwrap();
         assert_eq!(p.referer.as_deref(), Some("https://news.example.test/clip"));
         assert_eq!(p.user_agent.as_deref(), Some("Mozilla/5.0 Edg/150"));
@@ -1299,8 +1864,51 @@ mod tests {
         // a header with a line break, or a referrer that isn't a web link, is dropped
         let bad = "https://cdn.example.test/v/other.m3u8";
         remember_page(bad, Some("file:///C:/x"), Some("UA
-X-Evil: 1"), None);
+X-Evil: 1"), None, &Default::default());
         assert!(page_info(bad).is_none());
+    }
+
+    #[test]
+    fn refused_lookups_try_as_chrome() {
+        assert!(refused_like_a_bot("ERROR: [generic] abc: Unable to download webpage: HTTP Error 403: Forbidden"));
+        assert!(refused_like_a_bot("ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge; try again with --extractor-args \"generic:impersonate\""));
+        assert!(!refused_like_a_bot("ERROR: Unsupported URL: https://example.test/x"));
+        assert!(!refused_like_a_bot("ERROR: [generic] x: HTTP Error 404: Not Found"));
+        let url = "https://cdn.example.test/chrome.m3u8";
+        assert!(!needs_chrome(url));
+        mark_chrome(url);
+        assert!(needs_chrome(url));
+    }
+
+    #[test]
+    fn player_headers_kept_and_cleaned() {
+        // #25: Origin and a player's own header go along; the ones the HTTP library sets itself, the browser's own,
+        // and broken names or values are dropped.
+        let sent: std::collections::BTreeMap<String, String> = [
+            ("Origin", "https://embed.example.test"),
+            ("X-Player-Token", "abc123"),
+            ("Cookie", "a=b"),
+            ("Range", "bytes=0-"),
+            ("Sec-Fetch-Mode", "cors"),
+            ("Accept", "*/*"),
+            ("Bad Name", "x"),
+            ("X-Line", "a\nb"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let kept = clean_headers(&sent);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept.get("origin").map(String::as_str), Some("https://embed.example.test"));
+        assert_eq!(kept.get("x-player-token").map(String::as_str), Some("abc123"));
+        let url = "https://cdn.example.test/v/hdr.m3u8";
+        remember_page(url, None, None, None, &sent);
+        assert_eq!(page_info(url).unwrap().headers, kept);
+        // a later lookup without headers keeps the ones already known
+        remember_page(url, Some("https://site.example.test/"), None, None, &Default::default());
+        let p = page_info(url).unwrap();
+        assert_eq!(p.headers, kept);
+        assert_eq!(p.referer.as_deref(), Some("https://site.example.test/"));
     }
     use std::time::{Duration, Instant};
 

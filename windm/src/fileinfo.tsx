@@ -46,6 +46,8 @@ export interface PendingVideo {
   streams?: string[];
   taskId?: string;
   folder?: string;
+  /** The rows the page's menu showed: listed at once while WinDM's own lookup still runs (owner, 2026-12-20). */
+  formats?: { id: string; label: string; size: number | null }[];
 }
 
 const typeLabels: Record<string, string> = { video: "Video", music: "Music", documents: "Document", compressed: "Compressed", programs: "Program", images: "Image", other: "File" };
@@ -189,7 +191,14 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const [directory, setDirectory] = useState(pending.folder ?? "");
   const [busy, setBusy] = useState(false);
   const streams = !!pending.streams?.length; // Instagram: the browser's own tracks, no choice
-  const [info, setInfo] = useState<VideoInfo | null>(null);
+  // The page's menu rows (sent with the pick) show at once; WinDM's own lookup replaces them when it's in (owner,
+  // 2026-12-20: "Finding qualities…" waited for yt-dlp although the menu already had the qualities).
+  const [info, setInfo] = useState<VideoInfo | null>(() => {
+    const rows = streams ? [] : pending.formats ?? [];
+    if (!rows.some((f) => f.id !== "best" && !f.id.startsWith("audio"))) return null;
+    const q = (f: { id: string; label: string; size: number | null }): Quality => ({ id: f.id, label: f.label, size: f.size });
+    return { title: pending.title ?? "", thumbnail: pending.thumbnail, duration: null, uploader: null, site: pending.site, qualities: rows.filter((f) => !f.id.startsWith("audio")).map(q), audios: rows.filter((f) => f.id.startsWith("audio")).map(q), subtitles: [] };
+  });
   // Why the video couldn't be read, shown in the window instead of an empty quality list (owner, 2026-12-01). A link
   // with no video at all (an Instagram photo post) can't be started.
   const [lookupErr, setLookupErr] = useState("");
@@ -213,6 +222,8 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       .catch((e) => {
         if (!alive) return;
         setLookupErr(String(e));
+        // The page's rows stay when the lookup failed (the error shows with them).
+        if (pending.formats?.some((f) => f.id !== "best" && !f.id.startsWith("audio"))) return;
         setInfo({ title: "", thumbnail: null, duration: null, uploader: null, site: null, qualities: pending.quality.startsWith("audio") ? [] : [{ id: pending.quality, label: pending.label ?? pending.quality, size: pending.size }], audios: pending.quality.startsWith("audio") ? [{ id: pending.quality, label: pending.label ?? "Best audio", size: pending.size }] : [], subtitles: [] });
       });
     return () => {

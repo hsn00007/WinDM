@@ -47,6 +47,25 @@ pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, wid
         bring_to_front(w);
         return;
     }
+    // Two quick double-clicks asked at the same moment, before the first window existed, and two windows opened for one
+    // download (owner, 2026-12-20). The second ask now leaves it to the first; it shows itself when it's ready.
+    static OPENING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        use crate::lock::Lock;
+        let mut opening = OPENING.locked();
+        if opening.contains(&label) {
+            return;
+        }
+        opening.push(label.clone());
+    }
+    struct Done(String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            use crate::lock::Lock;
+            OPENING.locked().retain(|l| *l != self.0);
+        }
+    }
+    let _done = Done(label.clone());
     let settings = app.state::<Shared>().settings();
     let theme = match settings.theme.as_str() {
         "light" => Some(tauri::Theme::Light),
@@ -65,8 +84,7 @@ pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, wid
         .center()
         .focused(true)
         .always_on_top(true);
-    // Small windows are solid in every theme (owner, 2026-11-28: Mica only on the main window; it turned gray whenever a
-    // flyout took the focus). Painted in the theme's base color from the first frame, so no see-through strip shows
+    // Small windows are solid in every theme (owner, 2026-11-28). Painted in the theme's base color from the first frame, so no see-through strip shows
     // before the page draws.
     let builder = builder.background_color(base_color(&settings));
     // Hidden until its page has drawn and sized itself (owner, 2026-11-28: Add download flashed a faint outline, then a
@@ -74,6 +92,7 @@ pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, wid
     // (the Download video window waits up to 1.2 s for its qualities after its page has loaded).
     let builder = builder.visible(false);
     if let Ok(w) = builder.build() {
+        title_bar(&w, &format!("#{:02X}{:02X}{:02X}", base_color(&settings).0, base_color(&settings).1, base_color(&settings).2));
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
             if w.is_visible().is_ok_and(|v| !v) {
@@ -161,6 +180,37 @@ fn place(w: &tauri::WebviewWindow) {
 
 /// FEEDBACK #9 / #20: Windows keeps a window that another program (the browser) is using in front of a new one.
 /// The small window opens "always on top", takes the focus, then becomes a normal window again.
+/// Windows' own title bar on a small window: the window's own base color, active or not (owner, 2026-12-20: newer
+/// Windows drew its Mica backdrop there while the window was active, which looked frosted; with no backdrop it was
+/// near-black, "too dark"). DWMSBT_NONE = no system backdrop; DWMWA_CAPTION_COLOR = the bar's color (COLORREF 0x00BBGGRR).
+/// https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
+fn title_bar(w: &tauri::WebviewWindow, hex: &str) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = w.hwnd() {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE};
+        let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+        let none = DWMSBT_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none as *const _ as *const core::ffi::c_void, std::mem::size_of_val(&none) as u32);
+        }
+        let h = hex.trim_start_matches('#');
+        if let Ok(rgb) = u32::from_str_radix(h.get(..6).unwrap_or(""), 16) {
+            let colorref: u32 = ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
+            unsafe {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &colorref as *const _ as *const core::ffi::c_void, 4);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (w, hex);
+}
+
+/// A small window's page tells its title bar color after a theme change (smallwindow.tsx).
+#[tauri::command]
+fn title_bar_color(window: tauri::WebviewWindow, color: String) {
+    title_bar(&window, &color);
+}
+
 fn bring_to_front(w: tauri::WebviewWindow) {
     let _ = w.set_always_on_top(true);
     let _ = w.set_focus();
@@ -300,10 +350,10 @@ async fn open_flyout(app: AppHandle, window: tauri::WebviewWindow, kind: String,
         .position(flyout_pos(&window, x, y, width, height, top).0, flyout_pos(&window, x, y, width, height, top).1)
         .parent(&window)
         .map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    let builder = builder.transparent(true).effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Acrylic).build());
+    // Solid like every pop-up (owner, 2026-12-20: no frosted pop-ups), painted in the theme's base from the first frame.
+    let builder = builder.background_color(base_color(&app.state::<Shared>().settings()));
     let fly = builder.build().map_err(|e| e.to_string())?;
-    // The download window keeps its see-through look while the flyout has the focus (#101).
+    // The download window keeps looking active while the flyout has the focus (#101).
     keepactive::track(&window, &fly);
     if !show {
         return Ok(false);
@@ -408,6 +458,46 @@ fn open_extension_folder(app: tauri::AppHandle) -> Result<String, String> {
     Ok(dir.display().to_string())
 }
 
+/// Settings › Browser › Firefox: opens the signed add-on the installer puts next to WinDM in Firefox, which asks
+/// "Add WinDM Integration?" (docs/plans/firefox-addon.md). Firefox is found where its installer registers it
+/// (App Paths) or in its usual folders.
+#[tauri::command]
+fn install_firefox_addon(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let xpi = app.path().resource_dir().map_err(|e| e.to_string())?.join("browser-extension-firefox").join("windm-firefox.xpi");
+    if !xpi.is_file() {
+        return Err("The Firefox add-on wasn't found next to WinDM.".into());
+    }
+    let firefox = firefox_exe().ok_or("Firefox isn't installed on this PC.")?;
+    let url = tauri::Url::from_file_path(&xpi).map_err(|_| "The add-on's path can't be opened.".to_string())?;
+    std::process::Command::new(firefox).arg(url.as_str()).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn firefox_exe() -> Option<std::path::PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let app_path = |root: HKEY| -> Option<std::path::PathBuf> {
+        let key = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe");
+        let mut buf = vec![0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        unsafe { RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) }.ok().ok()?;
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..end]).trim_matches('"')))
+    };
+    let usual = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v))
+        .map(|d| std::path::PathBuf::from(d).join("Mozilla Firefox").join("firefox.exe"));
+    [app_path(HKEY_CURRENT_USER), app_path(HKEY_LOCAL_MACHINE)].into_iter().flatten().chain(usual).find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn firefox_exe() -> Option<std::path::PathBuf> {
+    Some("firefox".into())
+}
+
 // ------------------------------------------------------------ queues (scheduler)
 
 /// Windows Settings > Apps > Default apps > WinDM (magnet links, .torrent files).
@@ -436,7 +526,11 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            let _ = show_main(app);
+            // A second start from the browser helper (`--tray`, while this WinDM was still starting) stays in the tray
+            // (#22); a click on WinDM's own icon opens the window.
+            if !args.iter().any(|a| a == pcside::TRAY_ARG) {
+                let _ = show_main(app);
+            }
             if let Some(t) = torrent_arg(&args) {
                 use tauri::Emitter;
                 let _ = app.emit("open-torrent", t);
@@ -461,10 +555,10 @@ fn main() {
                     let _ = handle.emit("open-torrent", t);
                 });
             }
-            // Keep the Run value pointing at this WinDM (it may have been installed somewhere else since).
-            if engine.settings().start_with_windows {
-                std::thread::spawn(|| pcside::set_start_with_windows(true));
-            }
+            // Keep the Run value pointing at this WinDM (it may have been installed somewhere else since), and show in
+            // Settings what Windows' Startup list says (#22).
+            pcside::refresh_run_value();
+            engine.follow_windows_startup();
             let busy = engine.clone();
             pcside::spawn_keep_awake(move || busy.settings().keep_awake && busy.tasks().iter().any(|t| t.status == engine::Status::Downloading));
             let sweeper = engine.clone();
@@ -515,6 +609,15 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Back in WinDM (maybe after Windows › Settings › Apps › Startup): its Start with Windows switch follows (#22).
+            if let WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    if let Some(s) = window.app_handle().try_state::<engine::Shared>().and_then(|e| e.follow_windows_startup()) {
+                        use tauri::Emitter;
+                        let _ = window.app_handle().emit("settings-changed", &s);
+                    }
+                }
+            }
             // Closing the window keeps WinDM running in the tray (PRD §4).
             // Small windows (Download file, download progress…) really close.
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -569,6 +672,7 @@ fn main() {
             open_flyout,
             flyout_done,
             window_ready,
+            title_bar_color,
             open_settings_page,
             hide_flyouts,
             commands::site::list_folder_grabs,
@@ -594,6 +698,7 @@ fn main() {
             commands::tasks::reset_settings,
             commands::tasks::task_segments, commands::tasks::set_task_options,
             open_extension_folder,
+            install_firefox_addon,
             commands::tasks::put_queue, commands::tasks::delete_queue, commands::tasks::start_queue, commands::tasks::stop_queue, commands::tasks::set_task_queue, commands::tasks::move_task, commands::tasks::cancel_queue_action,
             commands::tasks::file_icon,
             commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details

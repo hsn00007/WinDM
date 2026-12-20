@@ -1,6 +1,5 @@
-//! Keeps a download window looking active while its own flyout (Speed, When done) is open (owner, FEEDBACK #101: with
-//! the see-through theme the download window turned solid when the Speed flyout opened). Windows draws an inactive
-//! window without its Mica / Acrylic; the flyout is a window of its own and takes the focus, so the download window
+//! Keeps a download window looking active while its own flyout (Speed, When done) is open (owner, FEEDBACK #101).
+//! The flyout is a window of its own and takes the focus, so the download window
 //! went inactive. The standard fix for owned pop-ups: the owner answers WM_NCACTIVATE(FALSE) as if it were still
 //! active while its pop-up is up, and goes back to normal when the pop-up closes.
 //! https://learn.microsoft.com/windows/win32/winmsg/wm-ncactivate ·

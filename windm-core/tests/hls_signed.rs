@@ -1,4 +1,4 @@
-//! Signed video servers (add-on test 2026-12-02, Loom): the piece list's link carries a signature (`?sig=…`), the
+//! Signed video servers (add-on test 2026-12-02, Loom): the piece list's link carries a signature (`?sig=â€¦`), the
 //! pieces' links in it don't, and the server refuses a piece without the signature. WinDM gives the pieces the list's
 //! signature and the stream downloads whole; a server that accepts unsigned pieces gets them unchanged.
 
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use windm_core::hls::download_hls;
+use windm_core::hls::download_hls_from;
 use windm_core::{DownloadOptions, DownloadOutcome};
 
 fn piece(i: usize) -> Vec<u8> {
@@ -36,7 +36,9 @@ async fn server(strict: bool) -> (String, Arc<AtomicUsize>) {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
                 let range = req.lines().any(|l| l.to_ascii_lowercase().starts_with("range: bytes=0-0"));
-                let body: Option<Vec<u8>> = if path == "/s/list.m3u8" {
+                let body: Option<Vec<u8>> = if path == "/s/master.m3u8" {
+                    has_sig.then(|| b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlist.m3u8\n".to_vec())
+                } else if path == "/s/list.m3u8" {
                     has_sig.then(|| {
                         let mut l = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
                         for i in 0..4 {
@@ -66,12 +68,16 @@ async fn server(strict: bool) -> (String, Arc<AtomicUsize>) {
 }
 
 async fn fetch(url: &str, name: &str) -> Vec<u8> {
+    fetch_from(url, None, name).await
+}
+
+async fn fetch_from(url: &str, from: Option<&str>, name: &str) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("windm-hls-signed-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join(name);
     let client = reqwest::Client::new();
-    let r = download_hls(&client, url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await.unwrap();
+    let r = download_hls_from(&client, url, from, &out, &DownloadOptions::default(), CancellationToken::new(), None).await.unwrap();
     assert!(matches!(r, DownloadOutcome::Completed), "{r:?}");
     let data = std::fs::read(&out).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -93,4 +99,16 @@ async fn pieces_stay_as_they_are_when_the_server_accepts_them() {
     let got = fetch(&url, "b.ts").await;
     assert_eq!(got, (0..4).flat_map(piece).collect::<Vec<u8>>());
     assert_eq!(signed.load(Ordering::Relaxed), 1, "only the list itself carried the signature");
+}
+
+// Owner's test 2026-12-20: the player adds its token to every request; the master list's link has it, the quality
+// lists and pieces in it don't, and the server refuses them without it.
+#[tokio::test]
+async fn a_quality_list_gets_the_masters_token_when_the_server_wants_it() {
+    let (url, _) = server(true).await;
+    let master = url.replace("/s/list.m3u8", "/s/master.m3u8");
+    let want: Vec<u8> = (0..4).flat_map(piece).collect();
+    assert_eq!(fetch(&master, "c.ts").await, want, "followed from the master list");
+    let quality = url.split('?').next().unwrap().to_string();
+    assert_eq!(fetch_from(&quality, Some(&master), "d.ts").await, want, "the quality list yt-dlp named, with its master");
 }

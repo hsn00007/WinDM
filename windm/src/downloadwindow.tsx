@@ -236,8 +236,33 @@ function stateText(t: Task, connections: number) {
   }
 }
 
+/** The smallest piece a connection gets (`DownloadOptions::min_segment_size`, 2 MB): a small file uses fewer
+ *  connections, so it shows fewer dashes. */
+const MIN_PIECE = 2 * 1024 * 1024;
+
+/** How many dashes the bar has: the connections the download was set to, as many as its first pieces (the engine's
+ *  `plan_segments`). Fixed while it runs: a connection taking over half of another piece adds no dash (§19 C). */
+export const dashCount = (connections: number, total: number) => Math.max(1, Math.min(Math.max(1, connections), Math.floor(total / MIN_PIECE)));
+
+/** How full each of `n` equal parts of the file is (0..1), from the downloaded bytes of every piece (each piece's
+ *  bytes run from its start). Bytes only ever add, so a dash never empties (owner, 2026-12-19: "always 8, fill in"). */
+export function dashFills(segs: { start: number; end: number; downloaded: number }[], total: number, n: number): number[] {
+  const size = total / n;
+  const fills = new Array<number>(n).fill(0);
+  for (const g of segs) {
+    let [from, to] = [g.start, g.start + Math.min(g.downloaded, g.end - g.start + 1)];
+    while (from < to) {
+      const i = Math.min(n - 1, Math.floor(from / size));
+      const edge = i === n - 1 ? to : Math.min(to, (i + 1) * size);
+      fills[i] += edge - from;
+      from = edge;
+    }
+  }
+  return fills.map((f, i) => Math.min(1, f / ((i === n - 1 ? total - i * size : size) || 1)));
+}
+
 /** A small icon button inside the details card (28 px, 16 px icon). */
-/** The bar: one piece per connection (owner's decision 3, 2026-11-28). While downloading, Animate UI's Shine sweeps
+/** The bar: one dash per connection (owner's decision 3, 2026-11-28), each a fixed part of the file (§19 C). While downloading, Animate UI's Shine sweeps
  * once across the whole row every ~1.6 s, lit only where the pieces are filled (owner's pick A; one sweep across all).
  * Shine follows Windows' "Animation effects" off (reduced motion) by itself. */
 function PiecesBar({ pieces, fill, shine }: { pieces: number[]; fill: string; shine: boolean }) {
@@ -526,7 +551,9 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
   useEffect(() => {
     if (task.kind !== "file") return;
     let alive = true;
-    const load = () => api.taskSegments(task.id).then((v) => alive && setSegments(v)).catch(() => {});
+    // The checkpoint is gone for a moment before the download shows as complete: keep the last dashes meanwhile, not
+    // one full bar (seen testing §19 C).
+    const load = () => api.taskSegments(task.id).then((v) => alive && v && setSegments(v)).catch(() => {});
     load();
     const timer = setInterval(load, 1000);
     return () => {
@@ -544,8 +571,9 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
   const running = task.status === "downloading" || task.status === "queued";
   const segs = segments?.segments ?? [];
   const fill = task.status === "failed" ? tokens.colorPaletteRedBackground3 : task.status === "paused" ? tokens.colorPaletteDarkOrangeBackground3 : tokens.colorBrandBackground;
-  // One piece per connection (Figma: 8 pieces); a video shows one piece.
-  const pieces = segs.length ? segs.map((g) => Math.min(1, g.downloaded / Math.max(1, g.end - g.start + 1))) : [p];
+  // A fixed dash per connection, each an equal part of the file, filled in place (owner's pick A, §19 C); a video or
+  // a file without a size shows one piece.
+  const pieces = segs.length && segments?.total ? dashFills(segs, segments.total, dashCount(task.connections, segments.total)) : [p];
   const failed = task.status === "failed";
   const right = task.status === "downloading" ? [`${formatBytes(task.speed)}/s`, timeLeft(task)].filter(Boolean).join(" · ") : failed ? "Failed" : task.status === "paused" ? "Paused" : "Waiting";
   const resumable = task.kind !== "file" ? "Supported" : segments ? (segments.supportsRange ? "Supported" : "Not supported") : "—";

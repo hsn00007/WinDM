@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 
 export const GECKO_ID = "hussain@windm";
 export const UPDATE_URL = "https://github.com/hsn00007/WinDM/releases/latest/download/firefox-updates.json";
+// The signed file on the same release (firefox-addon-fetch.mjs writes it into firefox-updates.json).
+export const XPI_URL = "https://github.com/hsn00007/WinDM/releases/latest/download/windm-firefox.xpi";
 const SKIP = new Set(["keys", "extension_id.txt", "pubkey_b64.txt", "manifest.json"]);
 
 export function firefoxManifest(chrome) {

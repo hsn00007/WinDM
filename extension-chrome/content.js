@@ -65,6 +65,7 @@
     .item .size { color: rgba(255, 255, 255, 0.53); font-size: 12px; white-space: nowrap; }
     .item .thumb { width: 64px; height: 36px; object-fit: cover; border-radius: 4px; background: #000; flex-shrink: 0; }
     .note { padding: 8px 12px; color: rgba(255, 255, 255, 0.77); }
+    .checking { padding: 6px 12px 7px; font-size: 12px; color: rgba(255, 255, 255, 0.53); } /* quick list: yt-dlp still looking */
     .err { color: #ff99a4; }
   `;
   const button = document.createElement("button");
@@ -207,6 +208,30 @@
     },
     true,
   );
+
+  // #25: the first bytes of an answer this frame's player loaded with a type that says nothing (background.js
+  // `sniffList`), read the way the player reads it: from this frame, so with its Origin and Referer (strict servers
+  // refuse other requests). No cookies to other sites (players don't send them either). Answers { head } or null.
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (!msg || msg.type !== "sniff_list" || typeof msg.url !== "string") return false;
+    (async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const r = await fetch(msg.url, { signal: ctrl.signal });
+        if (!r.ok || !r.body) return reply({ head: "" });
+        const reader = r.body.getReader();
+        const { value } = await reader.read();
+        reader.cancel().catch(() => {});
+        reply({ head: new TextDecoder().decode((value || new Uint8Array()).slice(0, 4096)) });
+      } catch {
+        reply(null);
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    return true;
+  });
 
   // "Download all links" / "Download selected links": the links of this frame.
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
@@ -413,9 +438,11 @@
   // Start looking up the qualities before the click (FEEDBACK #1); WinDM keeps them 30 minutes.
   function prefetch(url) {
     if (/(^|\.)instagram\.com$/i.test(location.hostname) || cache.has(url)) return;
-    try {
-      chrome.runtime.sendMessage({ type: "prefetch_formats", url }, () => void chrome.runtime.lastError);
-    } catch {}
+    framePage(url).then((via) => {
+      try {
+        chrome.runtime.sendMessage({ type: "prefetch_formats", url, ...(via ? { referer: via.referer, ua: via.ua } : {}) }, () => void chrome.runtime.lastError);
+      } catch {}
+    });
   }
   const watchPage = () => /^\/(watch|shorts\/)/.test(location.pathname) && /(^|\.)youtube\.com$/i.test(location.hostname) && prefetch(location.href);
 
@@ -537,14 +564,23 @@
           // A caught stream goes as the stream's own link, asked for the way the page asked (Round F).
           // A row of a video that lists several files carries its own file (`elementFormats`).
           const from = f.via || latest.via;
-          const via = from ? { url: from.url, referer: from.referer, ua: from.ua } : { url: latest.pageUrl || url };
-          chrome.runtime.sendMessage({ type: "video_download", ...via, quality: f.id, title: latest.title, thumbnail: latest.thumbnail, site: latest.site, label: q.textContent, size: pickedSize || null }, (reply) => {
+          const via = from ? { url: from.url, referer: from.referer, ua: from.ua, headers: from.headers || {} } : { url: latest.pageUrl || url };
+          // The menu's rows go along: WinDM's window lists them at once while its own lookup still runs (owner, 2026-12-20).
+          const rows = (latest.formats || []).filter((x) => x && typeof x.id === "string").slice(0, 40).map((x) => ({ id: x.id, label: String(x.label || x.id), size: Number(x.size) || null }));
+          chrome.runtime.sendMessage({ type: "video_download", ...via, quality: f.id, title: latest.title, thumbnail: latest.thumbnail, site: latest.site, label: q.textContent, size: pickedSize || null, formats: rows }, (reply) => {
             if (chrome.runtime.lastError || !reply || reply.type !== "accepted") return note((reply && reply.message) || "WinDM isn't available", true);
             note("Opened in WinDM");
             setTimeout(closeMenu, 1500);
           });
         });
         menu.append(item);
+      }
+      // A quick list (WinDM read the stream's list itself): yt-dlp is still looking behind it (owner, 2026-12-20).
+      if (r.fast) {
+        const more = document.createElement("div");
+        more.className = "checking";
+        more.textContent = "Checking for more…";
+        menu.append(more);
       }
     };
     if (/(^|\.)instagram\.com$/i.test(location.hostname)) return openInstagram(url);
@@ -601,7 +637,18 @@
       // the stream this tab loaded for this video
       // A player that set up the browser's DRM system isn't always protected (Vimeo, YouTube do it for every video,
       // add-on test 2026-12-02): DRM is said only when nothing else found the video.
-      caughtSource(video).then((r) => (r && r.drm ? ((drmSeen = true), false) : offer(r, streamRank, "stream"))),
+      caughtSource(video).then((r) => {
+        if (r && r.drm) return (drmSeen = true), false;
+        const ok = offer(r, streamRank, "stream");
+        // A quick list (NEXT_CHANGES §19 step 2): yt-dlp's answer for the same stream replaces it when it has at least
+        // as many rows (e.g. separate sound); otherwise the quick list stays and only "Checking for more…" goes.
+        if (ok && r.fast)
+          fullFormats(r.via, r.title).then((full) => {
+            if (full && full.type === "formats" && full.formats && full.formats.length >= r.formats.length) offer(full, streamRank + 0.1, "stream");
+            else if (best && best.r === r) offer({ ...r, fast: false }, streamRank + 0.05, "stream");
+          });
+        return ok;
+      }),
     ];
     // Facebook plays like Instagram: a video track and a sound track (background.js `igStreams`)
     // (its own menu: nothing later replaces it)
@@ -654,6 +701,21 @@
     if (cache.has(ask.url)) return Promise.resolve(cache.get(ask.url));
     return new Promise((resolve) =>
       chrome.runtime.sendMessage({ type: "video_formats", ...ask }, (reply) => {
+        let r = chrome.runtime.lastError ? null : reply;
+        if (r && r.type === "formats") {
+          const name = (title || document.title || "").trim();
+          r = { ...r, title: name || r.title, site: location.hostname.replace(/^www\./, ""), via: ask };
+          cache.set(ask.url, r);
+        }
+        resolve(r);
+      }),
+    );
+  }
+
+  // yt-dlp's answer for a stream that got a quick list first (WinDM ran yt-dlp behind it): the same shape as above.
+  function fullFormats(ask, title) {
+    return new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "video_formats", ...ask, full: true }, (reply) => {
         let r = chrome.runtime.lastError ? null : reply;
         if (r && r.type === "formats") {
           const name = (title || document.title || "").trim();
@@ -768,10 +830,22 @@
       chrome.runtime.sendMessage({ type: "page_streams" }, (res) => {
         const all = ((!chrome.runtime.lastError && res && res.media) || []).filter((m) => m.kind !== "Audio");
         if (all.length && all.every((m) => m.drm)) return resolve({ drm: true });
-        const list = all.filter((m) => !m.drm);
+        // A file from a server the tab also streamed a list from is that list's piece (players fetch pieces named like
+        // videos, owner's test 2026-12-20): the list wins.
+        const host = (u) => { try { return new URL(u).hostname; } catch { return ""; } };
+        const listHosts = new Set(all.filter((m) => !m.drm && m.kind.includes("stream")).map((m) => host(m.url)));
+        let list = all.filter((m) => !m.drm && (m.kind.includes("stream") || !listHosts.has(host(m.url))));
+        // A player that was swapped (a site's other source loads a new frame) left its streams in the tab: what this
+        // frame's player plays was asked for after this frame opened (owner's test 2026-12-20: the second source
+        // handed over the first source's stream).
+        const opened = performance.timeOrigin - 1000;
+        const fresh = list.filter((m) => (m.at || 0) >= opened);
+        if (fresh.length) list = fresh;
         if (!list.length) return resolve(null);
         const rank = (m) => (!m.kind.includes("stream") ? 1 : m.master === true ? 4 : m.master === false ? 2 : 3);
-        const started = video && video.currentTime > 0 && !video.paused ? Date.now() - (video.currentTime * 1000) / (video.playbackRate || 1) : null;
+        // A player that resumes where the last one stopped starts at minutes in: a start before this frame opened isn't real.
+        let started = video && video.currentTime > 0 && !video.paused ? Date.now() - (video.currentTime * 1000) / (video.playbackRate || 1) : null;
+        if (started && started < opened) started = null;
         const before = started ? list.filter((m) => (m.at || 0) <= started + 3000) : [];
         const pool = before.length ? before : list;
         const pick = pool.sort((a, b) => (started ? (b.at || 0) - (a.at || 0) : 0) || rank(b) - rank(a) || (a.at || 0) - (b.at || 0))[0];
@@ -786,7 +860,7 @@
             .sort((a, b) => (b.at || 0) - (a.at || 0))[0];
           if (master) sameTime = master;
         }
-        streamFormats({ url: sameTime.url, referer: sameTime.referer || location.href, ua: sameTime.ua || navigator.userAgent }, res && res.title).then(resolve);
+        streamFormats({ stream: true, url: sameTime.url, referer: sameTime.referer || location.href, ua: sameTime.ua || navigator.userAgent, headers: sameTime.headers || {} }, res && res.title).then(resolve);
       }),
     );
   }
@@ -799,12 +873,29 @@
       page = p;
       if (p) early(p);
     });
-    return new Promise((resolve) =>
-      chrome.runtime.sendMessage({ type: "video_formats", url }, (reply) => {
-        const windm = chrome.runtime.lastError ? { type: "error", message: "WinDM isn't available" } : reply;
-        resolve(windm && windm.type === "formats" ? merge(page, windm) : windm);
-      }),
+    return framePage(url).then(
+      (via) =>
+        new Promise((resolve) =>
+          chrome.runtime.sendMessage({ type: "video_formats", ...(via || { url }) }, (reply) => {
+            const windm = chrome.runtime.lastError ? { type: "error", message: "WinDM isn't available" } : reply;
+            // the pick downloads it the same way (with the outer page as referrer)
+            resolve(windm && windm.type === "formats" ? { ...merge(page, windm), ...(via ? { via } : {}) } : windm);
+          }),
+        ),
     );
+  }
+
+  // #25: this frame's own page (an embed player like `…/embed.php`) refuses requests that don't come from the page it
+  // sits in, so it's asked for with that page as referrer: the one the browser sent for this frame, else the tab's
+  // address. Not YouTube's frames (its cookies keep their own rule) and not for the top page.
+  async function framePage(url) {
+    if (window === window.top || url !== location.href || /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return null;
+    let referer = /^https?:/i.test(document.referrer) ? document.referrer : "";
+    if (!referer) {
+      const tab = await tabPage();
+      referer = tab && /^https?:/i.test(tab.url) ? tab.url : "";
+    }
+    return referer ? { url, referer, ua: navigator.userAgent } : null;
   }
 
   // Instagram-style tracks (video + sound) the browser is playing, for sites that play that way (Facebook).

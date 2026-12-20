@@ -39,16 +39,6 @@ export function watchScrollBars() {
     },
     { passive: true },
   );
-  // A list scrolled away from its top gets [data-scrolled]: the Frosted theme's see-through table header gets a shade
-  // only then (owner, 2026-11-28; global.css).
-  document.addEventListener(
-    "scroll",
-    (e) => {
-      const el = e.target;
-      if (el instanceof HTMLElement) el.toggleAttribute("data-scrolled", el.scrollTop > 0);
-    },
-    { capture: true, passive: true },
-  );
   document.addEventListener("pointerleave", () => {
     shown?.removeAttribute("data-scroll-near");
     shown = null;

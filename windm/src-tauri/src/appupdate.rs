@@ -146,15 +146,16 @@ fn update_dir() -> PathBuf {
 
 /// Checks for a newer version. `user` = the Check for updates button (shows "You have the latest version"; no window,
 /// Settings shows the version and what's new).
-pub async fn check(app: AppHandle, user: bool) {
+/// Returns false when the update page couldn't be reached (the PC is offline): the automatic check tries again soon.
+pub async fn check(app: AppHandle, user: bool) -> bool {
     let u = app.state::<AppUpdate>();
     if u.busy.swap(true, Ordering::SeqCst) {
-        return;
+        return true;
     }
     // Already downloaded: nothing to check until it's installed.
     if matches!(state(&app), UpdateState::Ready { .. } | UpdateState::Waiting { .. }) {
         u.busy.store(false, Ordering::SeqCst);
-        return;
+        return true;
     }
     set(&app, UpdateState::Checking);
     let found = match app.updater_builder().timeout(Duration::from_secs(30)).build() {
@@ -176,15 +177,59 @@ pub async fn check(app: AppHandle, user: bool) {
                 *u.prompt.lock().unwrap() = Some(prompt.clone());
                 let _ = app.emit("app-update-prompt", prompt);
             }
-            return;
+            return true;
         }
         Ok(None) => set(&app, if user { UpdateState::Latest } else { UpdateState::Idle }),
+        // No connection (offline, just after wake or start): not an error (owner, 2026-12-19: "only check update when
+        // pc is online"). Settings says so when the button was clicked; the automatic check tries again later.
+        Err(e) if is_offline_error(&e) => {
+            set(&app, if user { UpdateState::Failed { message: "No internet connection. Check again when the PC is online.".into() } } else { UpdateState::Idle });
+            u.busy.store(false, Ordering::SeqCst);
+            return false;
+        }
         Err(e) => {
             crate::errors::report(&app, "Updates", "WinDM", &format!("Couldn't check for a new WinDM version: {e}"), false);
             set(&app, if user { UpdateState::Failed { message: "Couldn't reach the update page. Try again later.".into() } } else { UpdateState::Idle });
         }
     }
     u.busy.store(false, Ordering::SeqCst);
+    true
+}
+
+/// The update page couldn't be reached at all (no connection, name not found, timed out), unlike an answer that
+/// was wrong (bad signature, missing file).
+fn is_offline_error(e: &tauri_plugin_updater::Error) -> bool {
+    match e {
+        tauri_plugin_updater::Error::Reqwest(e) => e.is_connect() || e.is_timeout() || (e.is_request() && e.status().is_none()),
+        _ => false,
+    }
+}
+
+/// Whether Windows says the PC is connected to the internet (its network icon; Network List Manager). When Windows
+/// can't tell, it counts as online, so the check is never held back for good.
+#[cfg(windows)]
+fn pc_online() -> bool {
+    use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        match CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL) {
+            Ok(nlm) => nlm.IsConnectedToInternet().map(|b| b.as_bool()).unwrap_or(true),
+            Err(_) => true,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pc_online() -> bool {
+    true
+}
+
+/// Waits until the PC is online (asks Windows every 30 s).
+async fn wait_online() {
+    while !tauri::async_runtime::spawn_blocking(pc_online).await.unwrap_or(true) {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
 }
 
 /// Update now: downloads the version `check` found, checks its signature and installs it.
@@ -299,8 +344,11 @@ pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(4)).await;
         loop {
-            check(app.clone(), false).await;
-            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            // Only when the PC is online (owner, 2026-12-19); a check that still couldn't reach the page (Windows said
+            // online too early) tries again in 30 minutes instead of tomorrow.
+            wait_online().await;
+            let reached = check(app.clone(), false).await;
+            tokio::time::sleep(Duration::from_secs(if reached { 24 * 60 * 60 } else { 30 * 60 })).await;
         }
     });
 }

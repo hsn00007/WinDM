@@ -3,11 +3,14 @@
 // WEB_EXT_API_SECRET (never printed). AMO API v5 with a JWT per request:
 // https://mozilla.github.io/addons-server/topics/api/auth.html, https://mozilla.github.io/addons-server/topics/api/addons.html#version-list
 // Run from the repo root:  node windm/tools/firefox-addon-fetch.mjs [version]  → target/firefox-signed/
-import { createHmac, randomUUID } from "node:crypto";
+// It also copies the file to extension-firefox/windm-firefox.xpi (shipped in the installer) and writes
+// extension-firefox/firefox-updates.json; both go on every GitHub Release, where the add-on's update_url looks:
+// https://extensionworkshop.com/documentation/manage/updating-your-extension/
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GECKO_ID } from "./firefox-addon.mjs";
+import { GECKO_ID, XPI_URL } from "./firefox-addon.mjs";
 
 const key = process.env.WEB_EXT_API_KEY;
 const secret = process.env.WEB_EXT_API_SECRET;
@@ -35,5 +38,12 @@ if (!file.ok) throw new Error(`download answered ${file.status}`);
 const out = join(resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."), "target", "firefox-signed");
 mkdirSync(out, { recursive: true });
 const path = join(out, `windm-firefox-${v.version}.xpi`);
-writeFileSync(path, Buffer.from(await file.arrayBuffer()));
+const bytes = Buffer.from(await file.arrayBuffer());
+writeFileSync(path, bytes);
 console.log(path);
+const ship = join(out, "..", "..", "extension-firefox");
+mkdirSync(ship, { recursive: true });
+writeFileSync(join(ship, "windm-firefox.xpi"), bytes);
+const update = { version: v.version, update_link: XPI_URL, update_hash: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+writeFileSync(join(ship, "firefox-updates.json"), JSON.stringify({ addons: { [GECKO_ID]: { updates: [update] } } }, null, 2) + "\n");
+console.log(ship);

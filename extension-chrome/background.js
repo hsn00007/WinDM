@@ -51,7 +51,7 @@ function connectToHost() {
       handoff[id](false);
       delete handoff[id];
     }
-    if (pingWaiter) pingWaiter(false);
+    for (const w of pingWaiters.splice(0)) w(null);
   });
   return hostPort;
 }
@@ -73,20 +73,42 @@ function clean(msg) {
     out.size = Number.isFinite(n) && n > 0 ? n : null;
   }
   if ("streams" in out) out.streams = Array.isArray(out.streams) ? out.streams.filter((s) => typeof s === "string") : [];
+  if ("headers" in out) out.headers = playerHeaders(out.headers);
   return out;
 }
 
+/**
+ * One request to WinDM through the helper. When its answer takes longer than `timeoutMs`, the helper is asked whether
+ * WinDM runs (#22, owner 2026-12-19): running or just starting → keep waiting (the helper always answers in the end:
+ * WinDM's reply, "busy", or "not running"); off → "not running" now. Before, "WinDM didn't answer. Is it running?" showed
+ * whenever WinDM was slow, also while it ran.
+ */
 function request(msg, timeoutMs = 15000) {
   msg = clean(msg);
   return new Promise((resolve) => {
     pending[msg.id] = resolve;
     connectToHost().postMessage(msg);
-    setTimeout(() => {
-      if (pending[msg.id]) {
-        delete pending[msg.id];
-        resolve({ type: "error", message: "WinDM didn't answer. Is it running?" });
-      }
-    }, timeoutMs);
+    let missed = 0;
+    const check = async () => {
+      if (!pending[msg.id]) return;
+      const app = await appState();
+      if (!pending[msg.id]) return;
+      if (app === "running" || app === "starting") return void setTimeout(check, timeoutMs);
+      // The helper reads one message at a time while it starts WinDM for a handed-over download (up to 15 s): one
+      // missed ping is waited out. (A helper that stopped is noticed at once: onDisconnect answers every request.)
+      if (app === null && ++missed < 2) return void setTimeout(check, timeoutMs);
+      delete pending[msg.id];
+      resolve({
+        type: "error",
+        message:
+          app === "off"
+            ? "WinDM isn't running. Open WinDM and try again."
+            : app === "helper"
+              ? "WinDM didn't answer. Is it running?" // an older helper that can't tell
+              : "WinDM's browser helper didn't answer. Restart the browser and try again.",
+      });
+    };
+    setTimeout(check, timeoutMs);
   });
 }
 
@@ -119,11 +141,55 @@ function isYouTube(url) {
   return /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(h) || h === "youtu.be";
 }
 
-/** The qualities of a stream the page played (Round F), asked the way the page asked for it. */
-async function streamFormats(m, storeId) {
-  const cookies = await cookiesFor(m.url, storeId);
-  return request({ type: "formats", id: nextId(), url: m.url, cookies, referer: m.referer || null, user_agent: m.ua || null }, 130000);
+/**
+ * The qualities of a stream the page played (Round F), asked the way the page asked for it. One lookup per stream:
+ * a second ask while the first runs (or after it found the qualities) gets its answer, so the early lookup below and
+ * the click never run yt-dlp twice. `early` (asked when the stream was caught, before any click, owner 2026-12-20:
+ * "fetching the qualities takes a lot of time"): no cookies, and WinDM isn't started for it.
+ */
+const streamLookups = new Map(); // stream address → { done, at, early }
+async function streamFormats(m, storeId, early) {
+  const hit = streamLookups.get(m.url);
+  if (hit && Date.now() - hit.at < 25 * 60000) {
+    const r = await hit.done;
+    if (r && r.type === "formats") return r;
+    if (early) return r;
+  }
+  const done = (async () => {
+    const cookies = early ? null : await cookiesFor(m.url, storeId);
+    // `stream`: a list the tab loaded (not a page in a frame): WinDM may read it itself first (quick list).
+    const stream = !!(m.stream || (m.kind && m.kind.includes("stream")));
+    return request({ type: "formats", id: nextId(), url: m.url, cookies, referer: m.referer || null, user_agent: m.ua || null, headers: m.headers || {}, ...(early ? { early: true } : {}), ...(stream ? { stream: true } : {}) }, 130000);
+  })();
+  const mine = { done, at: Date.now(), early: !!early };
+  streamLookups.set(m.url, mine);
+  if (streamLookups.size > 100) streamLookups.delete(streamLookups.keys().next().value);
+  const r = await done;
+  if ((!r || r.type !== "formats") && streamLookups.get(m.url) === mine) streamLookups.delete(m.url);
+  return r;
 }
+
+// yt-dlp's answer behind a quick list (WinDM started it with the quick answer; this waits for that same run).
+async function fullFormats(m, storeId) {
+  const cookies = await cookiesFor(m.url, storeId);
+  return request({ type: "formats", id: nextId(), url: m.url, cookies, referer: m.referer || null, user_agent: m.ua || null, headers: m.headers || {}, full: true }, 130000);
+}
+
+// A caught stream's qualities are looked up at once (the first 3 streams a tab), so the Download video menu opens
+// without waiting for yt-dlp.
+const earlyPerTab = new Map();
+async function earlyStream(tabId, url) {
+  const { [`media_${tabId}`]: list = [] } = await chrome.storage.session.get(`media_${tabId}`);
+  const m = list.find((x) => x.url === url);
+  // a list the player asked for again is the same lookup, not one of the 3 (owner's test 2026-12-20: a player read its
+  // master list twice and the quality it then played was never looked up early)
+  if (!m || m.drm || streamLookups.has(url)) return;
+  const n = earlyPerTab.get(tabId) || 0;
+  if (n >= 3) return;
+  earlyPerTab.set(tabId, n + 1);
+  streamFormats(m, undefined, true).catch(() => {});
+}
+chrome.tabs.onRemoved.addListener((tabId) => earlyPerTab.delete(tabId));
 
 /**
  * Early quality lookup (owner, 2026-11-24, FEEDBACK #1): when a video page opens or a video is
@@ -131,18 +197,20 @@ async function streamFormats(m, storeId) {
  * at the click. One at a time; while one runs, only the newest page waits. Never sends cookies.
  */
 const prefetch = { running: null, next: null };
-function prefetchFormats(url) {
+// A player in a frame is looked up with the page it sits in as referrer (#25, content.js `framePage`).
+function prefetchFormats(url, page) {
   if (prefetch.running) {
-    if (prefetch.running.url !== url) prefetch.next = url;
+    if (prefetch.running.url !== url) prefetch.next = { url, page };
     return;
   }
-  const done = request({ type: "formats", id: nextId(), url, early: true }, 130000).catch(() => null);
+  const via = page && page.referer ? { referer: page.referer, user_agent: page.ua || null } : {};
+  const done = request({ type: "formats", id: nextId(), url, early: true, ...via }, 130000).catch(() => null);
   prefetch.running = { url, done };
   done.then(() => {
     prefetch.running = null;
     const next = prefetch.next;
     prefetch.next = null;
-    if (next) prefetchFormats(next);
+    if (next) prefetchFormats(next.url, next.page);
   });
 }
 
@@ -188,26 +256,43 @@ function netscape(cookies) {
   return lines.length ? "# Netscape HTTP Cookie File\n" + lines.join("\n") + "\n" : null;
 }
 
-/** The popup asks whether WinDM can be reached. */
-let pingWaiter = null;
-function ping() {
+/** The helper's answer to a ping (null: no answer in 3 s). Several may wait at once; one pong answers them all. */
+const pingWaiters = [];
+function pingHost() {
   return new Promise((resolve) => {
-    pingWaiter = (ok) => {
-      pingWaiter = null;
-      resolve(ok);
+    let done = false;
+    const w = (pong) => {
+      if (done) return;
+      done = true;
+      const i = pingWaiters.indexOf(w);
+      if (i >= 0) pingWaiters.splice(i, 1);
+      resolve(pong);
     };
+    pingWaiters.push(w);
     try {
       connectToHost().postMessage({ type: "ping" });
     } catch {
-      pingWaiter(false);
+      w(null);
     }
-    setTimeout(() => pingWaiter && pingWaiter(false), 3000);
+    setTimeout(() => w(null), 3000);
   });
+}
+
+/** The popup asks whether WinDM can be reached (the helper answers). */
+function ping() {
+  return pingHost().then((pong) => !!pong);
+}
+
+/** Whether WinDM runs, as the helper sees it: "running", "starting", "off"; "helper" from an older helper that only
+ *  answers that it's there; null when the helper doesn't answer. */
+async function appState() {
+  const pong = await pingHost();
+  return pong ? pong.app || "helper" : null;
 }
 
 function handleHostMessage(msg) {
   if (msg.type === "pong") {
-    if (pingWaiter) pingWaiter(true);
+    for (const w of pingWaiters.slice()) w(msg);
     return;
   }
   const id = msg.id;
@@ -528,15 +613,34 @@ function mediaKind(url, type) {
   return "Video";
 }
 
-// Round F: the referrer and user agent the page sent with each request it made for media, so WinDM can ask for a
-// caught stream the same way (some video servers check them). Recent requests only, in memory.
+// The headers a browser always sets itself; any other header a player sent (Origin, a player's own X-… header) is kept
+// with the caught request and sent again by WinDM (#25: servers behind players in frames refuse requests without
+// Origin). WinDM checks them again (`media::clean_headers`).
+const OWN_HEADERS = new Set([
+  "host", "cookie", "referer", "user-agent", "range", "content-length", "content-type", "connection", "keep-alive", "transfer-encoding",
+  "te", "upgrade", "proxy-authorization", "proxy-connection", "expect", "if-range", "if-none-match", "if-modified-since", "accept-encoding",
+  "accept", "accept-language", "cache-control", "pragma", "priority", "dnt", "upgrade-insecure-requests",
+]);
+function playerHeaders(list) {
+  const out = {};
+  const pairs = Array.isArray(list) ? list.map((x) => [x.name, x.value]) : Object.entries(list || {});
+  for (const [k, v] of pairs) {
+    const name = String(k || "").toLowerCase();
+    if (!/^[a-z0-9_-]{1,64}$/.test(name) || OWN_HEADERS.has(name) || name.startsWith("sec-") || typeof v !== "string" || !v || v.length > 2048) continue;
+    if (Object.keys(out).length < 16) out[name] = v;
+  }
+  return out;
+}
+
+// Round F: the referrer, user agent and the player's other headers (#25) the page sent with each request it made for
+// media, so WinDM can ask for a caught stream the same way (some video servers check them). Recent requests only.
 const sentHeaders = new Map();
 chrome.webRequest.onSendHeaders.addListener(
   (d) => {
     if (d.tabId < 0) return;
     const h = (n) => ((d.requestHeaders || []).find((x) => x.name.toLowerCase() === n) || {}).value || "";
     sentHeaders.delete(d.url);
-    sentHeaders.set(d.url, { referer: h("referer"), ua: h("user-agent") });
+    sentHeaders.set(d.url, { referer: h("referer"), ua: h("user-agent"), headers: playerHeaders(d.requestHeaders) });
     if (sentHeaders.size > 300) sentHeaders.delete(sentHeaders.keys().next().value);
   },
   { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
@@ -578,6 +682,82 @@ async function addMedia(tabId, entry) {
   return true;
 }
 
+// #25: a stream list with no .m3u8 / .mpd in its address and a type that says nothing (text/plain, octet-stream, none),
+// as players behind embeds serve them: caught by what it starts with (#EXTM3U, <MPD). Only small or unsized answers
+// (a list is a few KB; pieces are bigger and their size is known), only the first bytes are read, each address once,
+// and at most 40 a minute per tab. The frame that loaded it reads it (content.js `sniff_list`: the player's own Origin
+// and Referer, which strict servers check); the add-on itself only when that frame can't answer.
+const VAGUE_TYPE = /^(|text\/plain|application\/octet-stream|binary\/octet-stream|application\/x-binary|application\/binary|application\/unknown|text\/html)$/i;
+const NOT_A_LIST = /\.(js|css|json|html?|php|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|ts|m4s|m4f|mp4|webm|vtt|webvtt|srt|key|aac|mp3)(\?|$)/i;
+const sniffed = new Map(); // tab + address without query → when it was read
+const listSeen = new Map(); // address without query → "HLS stream" / "DASH stream" (known: no read needed again)
+const sniffBudget = new Map(); // tab → [times]
+async function sniffList(d, type, header) {
+  if (!VAGUE_TYPE.test(type.split(";")[0].trim()) || NOT_A_LIST.test(d.url) || SEGMENT.test(d.url)) return;
+  if (/(^|\.)(googlevideo\.com|youtube\.com|google\.com|gstatic\.com|doubleclick\.net|googlesyndication\.com)$/i.test(hostOf(d.url))) return;
+  const length = Number((header("content-length") || {}).value || 0);
+  if (length > 256 * 1024 || (header("content-range") || {}).value) return;
+  const id = d.url.split("?")[0];
+  const now = Date.now();
+  const sent = sentHeaders.get(d.url) || {}; // the player's own request (a read below is a new one)
+  const add = (kind) =>
+    addMedia(d.tabId, { url: d.url, kind, size: 0, name: decodeURIComponent(new URL(d.url).pathname.split("/").pop() || "stream"), referer: sent.referer || "", ua: sent.ua || "", headers: sent.headers || {}, at: now });
+  if (listSeen.has(id)) return void add(listSeen.get(id)).then(async (added) => added && (await inspectStream(d.tabId, d.url), earlyStream(d.tabId, d.url)));
+  const key = `${d.tabId} ${id}`;
+  if (sniffed.has(key)) return;
+  const times = (sniffBudget.get(d.tabId) || []).filter((t) => now - t < 60000);
+  if (times.length >= 40) return;
+  times.push(now);
+  sniffBudget.set(d.tabId, times);
+  sniffed.set(key, now);
+  if (sniffed.size > 2000) sniffed.delete(sniffed.keys().next().value);
+  // The player often asks for its list before the add-on's script in that frame is ready (it starts when the frame
+  // has loaded): asked again for up to ~6 s.
+  const ask = () =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 9000);
+      chrome.tabs.sendMessage(d.tabId, { type: "sniff_list", url: d.url }, { frameId: d.frameId || 0 }, (r) => {
+        clearTimeout(timer);
+        resolve(chrome.runtime.lastError ? undefined : r); // undefined: nobody there (yet)
+      });
+    });
+  let fromFrame = await ask();
+  for (let i = 0; fromFrame === undefined && i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    fromFrame = await ask();
+  }
+  let head = fromFrame && typeof fromFrame.head === "string" ? fromFrame.head : "";
+  if (!fromFrame) try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const r = await fetch(d.url, { credentials: "include", signal: ctrl.signal });
+    if (r.ok && r.body) {
+      const reader = r.body.getReader();
+      const { value } = await reader.read();
+      head = new TextDecoder().decode((value || new Uint8Array()).slice(0, 4096));
+      reader.cancel().catch(() => {});
+    }
+    clearTimeout(timer);
+  } catch {
+    head = "";
+  }
+  // Not read (refused, gone, timed out): may be tried again later. Read and not a list: never again.
+  if (!head) return void sniffed.delete(key);
+  const kind = listKind(head);
+  if (!kind) return;
+  listSeen.set(id, kind);
+  if (listSeen.size > 500) listSeen.delete(listSeen.keys().next().value);
+  if (await add(kind)) await inspectStream(d.tabId, d.url), earlyStream(d.tabId, d.url);
+}
+
+/** "HLS stream" / "DASH stream" from a list's first bytes, else null. */
+function listKind(head) {
+  const text = String(head || "").replace(/^\uFEFF/, "").trimStart();
+  if (/^#EXTM3U/.test(text)) return "HLS stream";
+  if (/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<MPD[\s>]/i.test(text)) return "DASH stream";
+  return null;
+}
+
 // onResponseStarted, not onHeadersReceived: it also fires for a video the browser plays from its cache (a page seen
 // before; add-on test 2026-12-02: BitChute's file was never caught on the second visit).
 chrome.webRequest.onResponseStarted.addListener(
@@ -586,19 +766,22 @@ chrome.webRequest.onResponseStarted.addListener(
     const header = (n) => (d.responseHeaders || []).find((h) => h.name.toLowerCase() === n);
     const type = (header("content-type") || {}).value || "";
     const manifest = /\.(m3u8|mpd)(\?|$)/i.test(d.url);
-    if (!manifest && !MEDIA_TYPES.test(type)) return;
+    if (!manifest && !MEDIA_TYPES.test(type)) return void sniffList(d, type, header);
     // YouTube is handled from the page address (Download video), and stream
     // pieces aren't downloads on their own.
     if (/(^|\.)googlevideo\.com$/i.test(hostOf(d.url)) || SEGMENT.test(d.url)) return;
     if (IG_HOST.test(hostOf(d.url))) return; // Instagram tracks are handled below (video + sound together)
+    // A stream's piece the player fetched itself (MPEG-TS pieces with no .ts in the address, owner's test 2026-12-20:
+    // a movie page saved one 1.6 MB piece instead of the film). A whole .ts video the page plays is a "media" request.
+    if (d.type !== "media" && /^(video|audio)\/(mp2t|iso\.segment)/i.test(type)) return;
     const range = /\/(\d+)$/.exec((header("content-range") || {}).value || "");
     const size = range ? Number(range[1]) : Number((header("content-length") || {}).value || 0);
     const kind = mediaKind(d.url, type);
     if (!kind.includes("stream") && size > 0 && size < 512 * 1024) return; // short clips and pieces
     const sent = sentHeaders.get(d.url) || {};
-    addMedia(d.tabId, { url: d.url, kind, size: kind.includes("stream") ? 0 : size, name: decodeURIComponent(new URL(d.url).pathname.split("/").pop() || "media"), referer: sent.referer || "", ua: sent.ua || "", at: Date.now() }).then(
+    addMedia(d.tabId, { url: d.url, kind, size: kind.includes("stream") ? 0 : size, name: decodeURIComponent(new URL(d.url).pathname.split("/").pop() || "media"), referer: sent.referer || "", ua: sent.ua || "", headers: sent.headers || {}, at: Date.now() }).then(
       // Once per stream: a live stream's list is asked for again every few seconds.
-      (added) => added && kind.includes("stream") && inspectStream(d.tabId, d.url),
+      async (added) => added && kind.includes("stream") && (await inspectStream(d.tabId, d.url), earlyStream(d.tabId, d.url)),
     );
   },
   { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
@@ -788,13 +971,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message && message.type === "prefetch_formats") {
-    prefetchFormats(message.url);
+    prefetchFormats(message.url, message.referer ? { referer: message.referer, ua: message.ua } : null);
     return false;
   }
   if (message && message.type === "video_formats") {
     // Firefox: a container tab's own cookies (cookieStoreId); Chrome / Edge have none and pass undefined.
     const store = _sender.tab && _sender.tab.cookieStoreId;
-    (message.referer !== undefined ? streamFormats(message, store) : videoFormats(message.url, store)).then(sendResponse);
+    (message.full ? fullFormats(message, store) : message.referer !== undefined ? streamFormats(message, store) : videoFormats(message.url, store)).then(sendResponse);
     return true;
   }
   if (message && message.type === "page_streams" && _sender.tab) {
@@ -836,7 +1019,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     delete ytCookiesFor[message.url];
     (stream || (!cookies && !isYouTube(message.url)) ? cookiesFor(message.url, _sender.tab && _sender.tab.cookieStoreId) : Promise.resolve(cookies))
       .then((c) =>
-        request({ type: "video", id: nextId(), url: message.url, quality: message.quality, title: message.title || null, thumbnail: message.thumbnail || null, site: message.site || null, label: message.label || null, size: message.size || null, streams: message.streams || [], cookies: c, ...(stream ? { referer: message.referer || null, user_agent: message.ua || null } : {}) }),
+        request({ type: "video", id: nextId(), url: message.url, quality: message.quality, title: message.title || null, thumbnail: message.thumbnail || null, site: message.site || null, label: message.label || null, size: message.size || null, streams: message.streams || [], formats: Array.isArray(message.formats) ? message.formats : [], cookies: c, ...(stream ? { referer: message.referer || null, user_agent: message.ua || null, headers: message.headers || {} } : {}) }),
       )
       .then(sendResponse);
     return true;

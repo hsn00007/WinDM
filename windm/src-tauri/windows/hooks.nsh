@@ -67,5 +67,7 @@
   DeleteRegValue HKCU "Software\RegisteredApplications" "WinDM"
   DeleteRegKey HKCU "Software\WinDM"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinDM"
+  ; Windows' own on/off for it (Settings > Apps > Startup), which WinDM's Start with Windows switch writes since #22.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "WinDM"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend

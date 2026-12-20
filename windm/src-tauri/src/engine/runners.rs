@@ -125,7 +125,9 @@ impl Engine {
         let id = task.id.clone();
         let needed_tools = Self::video_tools(&task.url, true);
         let needed: &[Tool] = &needed_tools;
-        let cookie_text = self.yt_cookies_for(&task.url);
+        // #25: what the page sent with a caught video, kept with the download (Retry, resume after a restart).
+        let kept_cookies = self.restore_page_session(&task);
+        let cookie_text = self.yt_cookies_for(&task.url).or(kept_cookies);
         let quality = task.quality.clone().unwrap_or_else(|| "best".into());
         let result = async {
             // Pause while the video tools come in stops the wait (the run counts as paused below); the tools'
@@ -171,11 +173,53 @@ impl Engine {
             }
             let info_cache = data_dir().join("cache").join(format!("{id}.info.json"));
             let cookies = cookie_text.as_deref().and_then(|t| media::CookieFile::new(t, &task.url));
+            let mut task = task;
+            // Quick list (NEXT_CHANGES §19 step 2): the qualities came from WinDM's own read of the stream list and
+            // yt-dlp's answer isn't in yet. WinDM's own engine downloads the picked streams at once; when that gets
+            // no bytes, the site is remembered and the old yt-dlp way below takes over by itself.
+            let quick_ok = task.clip.is_none() && task.subs.is_none() && matches!(task.format.as_deref(), None | Some("mp4")) && !quality.starts_with("audio");
+            if let (true, true, Some(quick)) = (quick_ok, self.settings().fast_quality_list, media::quick_info(&task.url)) {
+                let mut info = (*quick).clone();
+                if let (Some(text), Some(list)) = (cookie_text.as_deref(), info["formats"].as_array_mut()) {
+                    for f in list.iter_mut().filter(|f| f["cookies"].is_null()) {
+                        if let Some(c) = f["url"].as_str().and_then(|u| media::cookie_field(text, u)) {
+                            f["cookies"] = c.into();
+                        }
+                    }
+                }
+                if task.video_name.is_none() {
+                    if let Some(base) = media::video_base(Some(&info), task.number, None) {
+                        let name = media::free_stem(&task.path, &base, "mp4");
+                        self.update(&id, |t| t.video_name = Some(name.clone()));
+                        task.video_name = Some(name);
+                    }
+                }
+                match self.run_video_direct_with(&task, &quality, &info, None, &cancel).await {
+                    Some(Ok(())) => return Ok(()),
+                    _ if cancel.is_cancelled() => return Ok(()),
+                    Some(Err(e)) if self.task(&id).is_some_and(|t| t.downloaded > 0) => return Err(e),
+                    // No stream of the quick list fits this pick (not the site's fault): the old way, nothing remembered.
+                    None => {}
+                    Some(Err(e)) => {
+                        // Remembered only when the server refused or sent something else; a lost connection (no network
+                        // for a moment) isn't the site's fault. Either way the old way takes over now.
+                        let refused = !(e.starts_with("http request failed") || e.contains("connection stayed down") || e.starts_with("io error"));
+                        if refused {
+                            media::quick_failed(&task.url);
+                        }
+                        remove_video_work(&task.path, &id);
+                        self.update(&id, |t| {
+                            t.stage = Some("Connecting".into());
+                            t.downloaded = 0;
+                            t.total = None;
+                        });
+                    }
+                }
+            }
             // FEEDBACK #17: start from the lookup the window already made.
             media::prime_info_cache(&task.url, &info_cache);
             // One name for both ways of downloading (owner, 2026-11-28): the one File already exists settled, or on
             // the first run "Title [id]" (+ " (1)" when that's already in the folder). Kept for Resume.
-            let mut task = task;
             if task.video_name.is_none() {
                 if let Some(ext) = media::video_ext(&quality, task.format.as_deref()) {
                     let info = if task.song.is_some() { None } else { media::info_json(&task.url, &info_cache, cookies.as_ref().map(|c| c.path())).await.ok() };
@@ -188,7 +232,8 @@ impl Engine {
             }
             let extras = media::VideoExtras { clip: task.clip.clone(), subs: task.subs.clone(), format: task.format.clone(), streams: None, size: task.total.filter(|_| task.clip.is_none()), number: task.number, song: task.song.clone(), name: task.video_name.clone(), overwrite: false, tags: self.settings().cover_tags };
             // FEEDBACK #18: plain video + audio streams with WinDM's own engine (several connections each).
-            let plain = task.clip.is_none() && task.subs.is_none() && matches!(task.format.as_deref(), None | Some("mp4"));
+            // (Not for a server that lets only a browser in: WinDM's own requests would be refused; yt-dlp acts like Chrome.)
+            let plain = task.clip.is_none() && task.subs.is_none() && matches!(task.format.as_deref(), None | Some("mp4")) && !media::needs_chrome(&task.url);
             if plain {
                 if let Some(r) = self.run_video_direct(&task, &quality, &info_cache, cookies.as_ref().map(|c| c.path()), &cancel).await {
                     return r;
@@ -251,8 +296,13 @@ impl Engine {
     /// DASH streams (`windm_core::dash`). None = not possible here (live, DRM, no FFmpeg, lookup failed): yt-dlp
     /// downloads it as before.
     pub(super) async fn run_video_direct(self: &Arc<Self>, task: &Task, quality: &str, info_cache: &Path, cookies: Option<&Path>, cancel: &CancellationToken) -> Option<Result<(), String>> {
+        let info = crate::media::info_json(&task.url, info_cache, cookies).await.ok()?;
+        self.run_video_direct_with(task, quality, &info, Some(info_cache), cancel).await
+    }
+
+    /// `run_video_direct` from a lookup already in hand (yt-dlp's, or WinDM's quick read of a caught stream list).
+    async fn run_video_direct_with(self: &Arc<Self>, task: &Task, quality: &str, info: &serde_json::Value, info_cache: Option<&Path>, cancel: &CancellationToken) -> Option<Result<(), String>> {
         use crate::media;
-        let info = media::info_json(&task.url, info_cache, cookies).await.ok()?;
         let (video, audio) = media::pick_streams(info["formats"].as_array()?, quality)?;
         crate::tools::exe(crate::tools::Tool::Ffmpeg)?;
         let work = video_work_dir(&task.path, &task.id).ok()?;
@@ -269,7 +319,7 @@ impl Engine {
             Some(name) => task.path.join(format!("{name}.mp4")),
             None => media::free_name(&task.path, &title, "mp4"),
         };
-        self.fetch_and_join(task, files, out, Some(info_cache), cancel).await
+        self.fetch_and_join(task, files, out, info_cache, cancel).await
     }
 
     /// A reel the browser was playing (Instagram: its video and sound tracks as plain MP4 files): downloaded by
@@ -388,7 +438,7 @@ impl Engine {
             });
             let client = crate::engine::client_for_format(f);
             let r = if media::is_hls(f) {
-                windm_core::hls::download_hls(&client, url, path, &opts, cancel.clone(), Some(tx)).await
+                windm_core::hls::download_hls_from(&client, url, f["manifest_url"].as_str(), path, &opts, cancel.clone(), Some(tx)).await
             } else if media::is_dash(f) {
                 windm_core::dash::download_dash(&client, url, &media::dash_want(f), path, &opts, cancel.clone(), Some(tx)).await
             } else {

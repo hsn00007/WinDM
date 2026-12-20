@@ -85,7 +85,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
     match request {
         Request::Hello { .. } | Request::HelloChallenge { .. } | Request::HelloProof { .. } => {}
         Request::Ping => {
-            let _ = send(&mut write, &Response::Pong).await;
+            let _ = send(&mut write, &Response::Pong { app: Some("running".into()) }).await;
         }
         Request::Prefs { id, browser } => {
             *ADDON_SEEN.locked() = Some((browser.unwrap_or_else(|| "the browser".into()), crate::engine::now_ms_pub()));
@@ -171,15 +171,33 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             let _ = app.emit("open-links", serde_json::json!({ "page": page, "links": links }));
             let _ = send(&mut write, &Response::Accepted { id }).await;
         }
-        Request::Formats { id, url, cookies, early, referer, user_agent } => {
-            crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), None);
-            let reply = match async {
-                engine.ensure_tools(&crate::engine::Engine::video_tools(&url, false), None).await?;
-                let file = cookies.as_deref().and_then(|t| crate::media::CookieFile::new(t, &url));
-                crate::media::analyze_video_cached(&url, file.as_ref().map(|c| c.path())).await
-            }
-            .await
-            {
+        Request::Formats { id, url, cookies, early, referer, user_agent, headers, full, stream } => {
+            crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), None, &headers);
+            // yt-dlp's lookup, as always (also behind a quick answer, NEXT_CHANGES §19 step 2).
+            let ytdlp = {
+                let (engine, url, cookies) = (engine.clone(), url.clone(), cookies.clone());
+                async move {
+                    engine.ensure_tools(&crate::engine::Engine::video_tools(&url, false), None).await?;
+                    let file = cookies.as_deref().and_then(|t| crate::media::CookieFile::new(t, &url));
+                    crate::media::analyze_video_cached(&url, file.as_ref().map(|c| c.path())).await
+                }
+            };
+            // A caught stream list: WinDM reads it itself first (≈ 1 s) and yt-dlp runs behind it; the add-on then
+            // asks again with `full` for yt-dlp's answer. Anything unsure gets None here and goes the old way.
+            let quick = if stream && !full && engine.settings().fast_quality_list { crate::media::quick_lookup(&url, cookies.as_deref()).await } else { None };
+            let fast = quick.is_some();
+            let result = match quick {
+                Some(info) => {
+                    let u = url.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::media::full_answer(&u, ytdlp).await;
+                    });
+                    Ok(info)
+                }
+                None if full => crate::media::full_answer(&url, ytdlp).await,
+                None => ytdlp.await,
+            };
+            let reply = match result {
                 Err(e) if e.starts_with(crate::media::BOT_CHECK) => {
                     if cookies.is_none() && engine.settings().youtube_cookies_on_block && crate::media::is_youtube(&url) {
                         Response::NeedsCookies { id }
@@ -188,7 +206,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
                     }
                 }
                 Ok(info) => {
-                    if let Some(c) = cookies {
+                    if let (Some(c), false) = (cookies, fast) {
                         engine.remember_yt_cookies(&url, c); // for this video's download only
                     }
                     Response::Formats {
@@ -210,6 +228,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
                             .map(|q| MediaFormat { id: q.id, label: q.label, size: q.size })
                             .collect()
                     },
+                    fast,
                     }
                 }
                 Err(message) => Response::Error { id, message },
@@ -220,9 +239,9 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             }
             let _ = send(&mut write, &reply).await;
         }
-        Request::Video { id, url, quality, title, thumbnail, site, label, size, streams, cookies, referer, user_agent } => {
+        Request::Video { id, url, quality, title, thumbnail, site, label, size, streams, cookies, referer, user_agent, headers, formats } => {
             if referer.is_some() {
-                crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), title.as_deref());
+                crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), title.as_deref(), &headers);
             }
             if let Some(c) = cookies {
                 engine.remember_yt_cookies(&url, c);
@@ -235,7 +254,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             let extras = crate::media::VideoExtras { streams: Some(streams.clone()).filter(|s| !s.is_empty()), size, ..Default::default() };
             let pre = engine.add_media(crate::engine::Kind::Video, url.clone(), quality.clone(), title.clone(), thumbnail.clone(), site.clone(), None, true, None, extras);
             engine.set_hidden(&pre.id, true);
-            let payload = serde_json::json!({ "id": id, "url": url, "quality": quality, "title": title, "thumbnail": thumbnail, "site": site, "label": label, "size": size, "streams": streams, "taskId": pre.id, "folder": pre.path });
+            let payload = serde_json::json!({ "id": id, "url": url, "quality": quality, "title": title, "thumbnail": thumbnail, "site": site, "label": label, "size": size, "streams": streams, "taskId": pre.id, "folder": pre.path, "formats": formats });
             engine.window_payloads.locked().insert(id.clone(), payload);
             crate::open_small_window(&app, "video", &id, "Download video · WinDM", 580.0, 360.0);
             let _ = send(&mut write, &Response::Accepted { id }).await;

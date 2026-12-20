@@ -238,14 +238,16 @@ pub struct Settings {
     pub schedule_start: String,
     pub schedule_stop_enabled: bool,
     pub schedule_stop: String,
-    /// "dark", "glass" (see-through), "light", "system" or "custom" (owner, 2026-11-27: Appearance page).
+    /// "dark", "light", "system" or "custom" (owner, 2026-11-27: Appearance page). The Frosted theme ("glass") was
+    /// removed (owner, 2026-12-20); a saved "glass" reads as "dark".
     pub theme: String,
     /// The Custom theme's three inputs (Linear-style): accent and background colors (#RRGGBB) and contrast 0–100.
     pub custom_accent: String,
     pub custom_background: String,
     pub custom_contrast: u8,
-    /// Dialogs, small windows and pop-ups frosted (tint + blur) or solid, for every theme.
-    pub frosted_surfaces: bool,
+    /// The dark look the title-bar theme button returns to ("dark" or "custom"; owner, 2026-12-20): the last
+    /// one picked in Settings › Theme. Empty = none picked yet (the button then uses the current theme, or Dark).
+    pub dark_theme: String,
     pub clipboard_watch: bool,
     /// Torrent upload limit in KiB/s; 0 = no limit.
     pub upload_limit_kbps: u64,
@@ -304,6 +306,10 @@ pub struct Settings {
     /// youtube.com cookies for that one video (owner's one exception; never stored).
     #[serde(default = "default_true")]
     pub youtube_cookies_on_block: bool,
+    /// Video & music › Fast quality list (on by default, owner 2026-12-20): WinDM reads a caught stream's list itself
+    /// and shows its qualities at once; yt-dlp still runs behind it (`media::quick_lookup`). Off = yt-dlp only.
+    #[serde(default = "default_true")]
+    pub fast_quality_list: bool,
     /// Appearance › Font: a font family installed on this PC; empty = Windows' own (Segoe UI).
     pub font_family: String,
     /// Appearance › Size: 100 (Normal), 112 (Large) or 125 (Larger) percent (owner, 2026-11-30).
@@ -389,7 +395,7 @@ impl Default for Settings {
             custom_accent: "#575AC6".into(),
             custom_background: "#191A22".into(),
             custom_contrast: 30,
-            frosted_surfaces: true,
+            dark_theme: String::new(),
             clipboard_watch: true,
             upload_limit_kbps: 0,
             // Same values as qBittorrent's Options > Speed defaults (owner's screenshot).
@@ -425,6 +431,7 @@ impl Default for Settings {
             seed_action: "stop".into(),
             seed_after: default_seed_after(),
             youtube_cookies_on_block: true,
+            fast_quality_list: true,
             font_family: String::new(),
             ui_size: 100,
             notify_windows: true,
@@ -778,6 +785,13 @@ impl Engine {
             let _ = std::fs::remove_file(data_dir().join(f));
         }
         let mut settings: Settings = read_json("settings.json").unwrap_or_default();
+        // The Frosted theme is gone (owner, 2026-12-20): it becomes Dark.
+        if settings.theme == "glass" {
+            settings.theme = "dark".into();
+        }
+        if settings.dark_theme == "glass" {
+            settings.dark_theme = "dark".into();
+        }
         // v0.8: the engine now re-splits pieces and defaults to 8 connections;
         // move the old untouched default (4) up once.
         if settings.connections_version < 2 {
@@ -1069,9 +1083,9 @@ impl Engine {
         s.server_wait_secs = s.server_wait_secs.clamp(5, 600);
         s.torrent_port = s.torrent_port.max(1024);
         s.torrent_peer_limit = s.torrent_peer_limit.clamp(10, 2000);
+        // Written at once (a few registry values), so the next check of Windows' Startup list already sees it.
         if self.settings().start_with_windows != s.start_with_windows {
-            let on = s.start_with_windows;
-            std::thread::spawn(move || crate::pcside::set_start_with_windows(on));
+            crate::pcside::set_start_with_windows(s.start_with_windows);
         }
         let sweep = self.settings().remove_finished != s.remove_finished;
         // "Right away" counts from when it's picked: the finished downloads already in the list stay (found in the
@@ -1199,6 +1213,17 @@ impl Engine {
             write_bytes("tasks.json", &bytes);
         }
         self.changed();
+    }
+
+    /// Settings › Start with Windows shows what Windows › Settings › Apps › Startup says (#22). Returns the new settings
+    /// when they changed, for the open windows.
+    pub fn follow_windows_startup(&self) -> Option<Settings> {
+        let on = crate::pcside::starts_with_windows()?;
+        if self.settings().start_with_windows == on {
+            return None;
+        }
+        self.update_settings(|s| s.start_with_windows = on);
+        Some(self.settings())
     }
 
     /// Changes settings under their lock and saves them, so two changes at the same time can't undo each other
@@ -1449,6 +1474,7 @@ impl Engine {
             video_name,
             replaces,
         };
+        self.keep_page_session(&task);
         self.tasks.locked().push(task.clone());
         self.save();
         self.schedule();

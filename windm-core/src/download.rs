@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WindmError, Result};
-use crate::probe::probe;
+use crate::probe::probe_for;
 use crate::state::{DownloadState, Segment};
 
 #[derive(Debug, Clone)]
@@ -111,7 +111,12 @@ pub async fn download(
     // Pause must not wait for a slow server to answer (v1.8 test #57).
     let info = tokio::select! {
         _ = cancel.cancelled() => return Ok(DownloadOutcome::Paused),
-        info = probe(client, url) => info?,
+        // The site limits connections already on its first answer (429): wait like the pieces do (#24).
+        info = probe_for(client, url, opts.retry_for, |wait| match (&opts.on_server_busy, &opts.on_wait) {
+            (Some(b), _) => (b.0)(),
+            (None, Some(w)) => (w.0)(wait),
+            _ => {}
+        }) => info?,
     };
 
     let part = crate::state::part_path_for(output_path);
@@ -782,13 +787,7 @@ async fn download_range_once(job: &SegmentJob) -> Result<()> {
     // The site limits how many connections one PC may open (its answer is a small web page, but not "the file is a
     // page": fewer connections get the file, Round I).
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let wait = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|s| Duration::from_secs(s.clamp(1, 120)));
-        return Err(WindmError::TooManyRequests(wait));
+        return Err(WindmError::TooManyRequests(crate::probe::retry_after(resp.headers())));
     }
     if !(ok_partial || ok_full) {
         // A web page where a part of the file was asked for (Drive's limit page): say so, not "server returned 200".

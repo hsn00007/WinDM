@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use reqwest::Client;
 
 use crate::error::{WindmError, Result};
@@ -19,28 +21,99 @@ pub struct TargetInfo {
 /// fetch byte ranges and how big the file is. Some servers lie about
 /// `Accept-Ranges`, so callers should still be ready for a 200 (not 206)
 /// on the first ranged GET and fall back gracefully.
+///
+/// A "429 Too Many Requests" here is waited out for up to 20 s (the Add download window asks with this); a download
+/// waits longer with [`probe_for`].
 pub async fn probe(client: &Client, url: &str) -> Result<TargetInfo> {
-    let resp = client.head(url).send().await?;
+    probe_for(client, url, Duration::from_secs(20), |_| {}).await
+}
 
-    if !resp.status().is_success() {
-        return Err(WindmError::BadStatus(resp.status(), url.to_string()));
+/// [`probe`], waiting out "429 Too Many Requests" (the site's Retry-After, else 2, 4, 8, 16, 30 s…) for up to
+/// `budget`, like the download's pieces do (#24: an r2.dev link failed at once on its first request). `on_busy` runs
+/// before each wait (with its length), so the list can say "the site is busy".
+pub async fn probe_for(client: &Client, url: &str, budget: Duration, on_busy: impl Fn(Duration)) -> Result<TargetInfo> {
+    let start = Instant::now();
+    let mut tries = 0u32;
+    loop {
+        match probe_once(client, url).await {
+            Err(WindmError::TooManyRequests(wait)) => {
+                tries += 1;
+                let backoff = wait.unwrap_or_else(|| Duration::from_secs(2u64.pow(tries.min(5)).min(30)));
+                if start.elapsed() + backoff > budget {
+                    return Err(WindmError::TooManyRequests(None));
+                }
+                on_busy(backoff);
+                tokio::time::sleep(backoff).await;
+            }
+            r => return r,
+        }
     }
+}
 
-    let headers = resp.headers();
+/// HEAD first; a GET when HEAD isn't answered with OK (sites that refuse HEAD but send the file on GET), or when
+/// HEAD's answer says nothing (an empty web page with no size: Google's download servers answer every HEAD like that
+/// while GET gives the real answer, #24).
+async fn probe_once(client: &Client, url: &str) -> Result<TargetInfo> {
+    let resp = client.head(url).send().await?;
+    if resp.status().is_success() {
+        let info = read_headers(resp.headers(), false);
+        if !(info.is_html && info.total_size.is_none()) {
+            return Ok(info);
+        }
+    }
+    probe_with_get(client, url).await
+}
 
-    let total_size = headers
-        .get(reqwest::header::CONTENT_LENGTH)
+/// Asks for the file from its first byte and reads only the answer's headers; the body is never read (dropping the
+/// answer closes it).
+async fn probe_with_get(client: &Client, url: &str) -> Result<TargetInfo> {
+    let resp = client.get(url).header(reqwest::header::RANGE, "bytes=0-").send().await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(WindmError::TooManyRequests(retry_after(resp.headers())));
+    }
+    if !status.is_success() {
+        return Err(WindmError::BadStatus(status, url.to_string()));
+    }
+    Ok(read_headers(resp.headers(), status == reqwest::StatusCode::PARTIAL_CONTENT))
+}
+
+/// The site's `Retry-After` in seconds (1–120), if it sent one.
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        // Some servers answer HEAD with "Content-Length: 0" for a file that isn't empty (a GIF from the Site grabber
-        // came out as an empty file, v1.8 test #75): 0 means "not known", and the download reads the real size.
-        .filter(|&n| n > 0);
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(1, 120)))
+}
 
-    let supports_range = headers
-        .get(reqwest::header::ACCEPT_RANGES)
+/// What a HEAD answer, or a GET answer for `bytes=0-` (`partial` = it came back as 206), says about the file.
+fn read_headers(headers: &reqwest::header::HeaderMap, partial: bool) -> TargetInfo {
+    // A 206 says the whole size after the slash: `Content-Range: bytes 0-999/1000`.
+    let range_total = headers
+        .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("bytes"))
-        .unwrap_or(false);
+        .and_then(|v| v.rsplit_once('/'))
+        .and_then(|(_, total)| total.trim().parse::<u64>().ok());
+
+    let total_size = if partial {
+        range_total
+    } else {
+        headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+    }
+    // Some servers answer HEAD with "Content-Length: 0" for a file that isn't empty (a GIF from the Site grabber
+    // came out as an empty file, v1.8 test #75): 0 means "not known", and the download reads the real size.
+    .filter(|&n| n > 0);
+
+    let supports_range = (partial && range_total.is_some())
+        || headers
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("bytes"))
+            .unwrap_or(false);
 
     let etag = headers
         .get(reqwest::header::ETAG)
@@ -57,16 +130,14 @@ pub async fn probe(client: &Client, url: &str) -> Result<TargetInfo> {
         .and_then(|v| v.to_str().ok().map(String::from).or_else(|| Some(String::from_utf8_lossy(v.as_bytes()).into_owned())))
         .and_then(|v| disposition_name(&v));
 
-    let is_html = is_html_type(headers);
-
-    Ok(TargetInfo {
+    TargetInfo {
         total_size,
         supports_range,
         etag,
         last_modified,
         file_name,
-        is_html,
-    })
+        is_html: is_html_type(headers),
+    }
 }
 
 /// `Content-Type: text/html` (or XHTML): a web page, not a file's bytes.

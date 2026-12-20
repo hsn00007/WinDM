@@ -84,6 +84,11 @@ pub fn client_with_login(session: Option<&windm_core::ipc::BrowserSession>, logi
         if let Some(v) = s.referrer.as_deref().and_then(|r| reqwest::header::HeaderValue::from_str(r).ok()) {
             h.insert(reqwest::header::REFERER, v);
         }
+        for (k, v) in &crate::media::clean_headers(&s.headers) {
+            if let (Ok(k), Ok(v)) = (reqwest::header::HeaderName::from_bytes(k.as_bytes()), reqwest::header::HeaderValue::from_str(v)) {
+                h.insert(k, v);
+            }
+        }
         b = b.default_headers(h);
     }
     if let Some((user, pass)) = login {

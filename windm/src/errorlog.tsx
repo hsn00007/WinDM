@@ -60,7 +60,7 @@ const useStyles = makeStyles({
   emptyText: { fontSize: "13px", lineHeight: "18px", color: c.text2, maxWidth: "360px" },
   // Entries as cards (owner, v1.9.9 test #8: "like the toast cards", Figma 82-26103 "Toast · frosted"): icon 20,
   // title 14 semibold, text 12 secondary, buttons after 8 px, a close (here: delete) button at the top right;
-  // padding 14 / 10 / 14 / 16, gap 12, 12 px corners, the pop-up surface (frosted in the Frosted theme).
+  // padding 14 / 10 / 14 / 16, gap 12, 12 px corners, the pop-up surface.
   list: { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: "8px", padding: "2px 0 12px" },
   card: {
     display: "flex",
@@ -178,7 +178,7 @@ export function ErrorLogPage({ list, setList }: { list: ErrorEntry[]; setList: (
       ) : (
         <div className={s.list} role="list" aria-label="Error log">
           {rows.slice(0, limit).map((e) => (
-            <div key={e.id} role="listitem" data-errorlog-card="" data-selected={selected === e.id || undefined} className={mergeClasses(s.card, selected === e.id && s.selected)} onClick={() => setSelected(e.id)}>
+            <div key={e.id} role="listitem" className={mergeClasses(s.card, selected === e.id && s.selected)} onClick={() => setSelected(e.id)}>
               <span className={s.cardIcon} style={{ color: tab === "open" ? c.critical : tab === "solved" ? c.success : c.text2 }}>
                 {tab === "open" ? <I.ErrorOpen /> : tab === "solved" ? <I.ErrorSolved /> : <I.ErrorInfo />}
               </span>
