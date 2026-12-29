@@ -7,6 +7,7 @@ import { Button, ButtonProps, Tooltip, TableColumnDefinition, TableColumnId } fr
 import { I } from "./icons";
 import { Menu, MenuDivider, MenuItem, MenuItemCheckbox, MenuList, MenuPopover, MenuTrigger } from "./ui/Menu";
 import { columnFitter } from "./ui/Table";
+import type { Sort } from "./ui/Table";
 
 export interface ColumnChoice {
   id: string;
@@ -32,6 +33,31 @@ export function useHiddenColumns(table: string) {
     }
   };
   return [hidden, setHidden] as const;
+}
+
+/** A table's sort (column and direction), remembered in localStorage like the hidden columns, so it stays after
+ *  another page or a restart (fix 2.04). A saved column that no longer exists means no sort. */
+export function useSavedSort<K extends string>(table: string, keys: readonly K[]) {
+  const key = `windm.sort.${table}`;
+  const [sort, setState] = useState<Sort<K>>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(key) ?? "null");
+      return v && keys.includes(v.key) && typeof v.desc === "boolean" ? { key: v.key, desc: v.desc } : null;
+    } catch {
+      return null;
+    }
+  });
+  const setSort = (next: Sort<K> | ((old: Sort<K>) => Sort<K>)) =>
+    setState((old) => {
+      const v = typeof next === "function" ? next(old) : next;
+      try {
+        localStorage.setItem(key, JSON.stringify(v));
+      } catch {
+        /* only a convenience */
+      }
+      return v;
+    });
+  return [sort, setSort] as const;
 }
 
 export function visibleColumns<T>(columns: TableColumnDefinition<T>[], hidden: string[]) {

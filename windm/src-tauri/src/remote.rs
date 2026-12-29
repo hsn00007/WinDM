@@ -97,7 +97,8 @@ pub async fn download(job: Job<'_>, progress: impl Fn(u64, Option<u64>)) -> Resu
     };
     if offset == 0 {
         // a fresh start (or the half file was longer than the file): begin with an empty file
-        std::fs::File::create(&part).map_err(|e| RemoteError::Other(e.to_string()))?;
+        // (in_work_dir: another download may have removed the empty hidden folder meanwhile, I-10)
+        windm_core::state::in_work_dir(job.output, || std::fs::File::create(&part)).map_err(|e| RemoteError::Other(e.to_string()))?;
     }
     let mut file = tokio::fs::OpenOptions::new().write(true).open(&part).await.map_err(|e| RemoteError::Other(e.to_string()))?;
     file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| RemoteError::Other(e.to_string()))?;

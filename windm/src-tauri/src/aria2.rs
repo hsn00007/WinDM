@@ -342,7 +342,7 @@ async fn add_uri(engine: &Shared, params: &[Value]) -> RpcResult {
         .ok_or_else(|| err("No link WinDM can download"))?;
     let opts = params.get(1).cloned().unwrap_or(json!({}));
     let text = |k: &str| opts.get(k).and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
-    let name = text("out").map(|n| windm_core::ipc::clean_file_name(&n));
+    let name = text("out").map(|n| windm_core::ipc::plain_file_name(&n));
     if url.starts_with("magnet:") {
         let t = engine.add_torrent(url, name, None, None, true).await.map_err(|e| err(&e))?;
         return Ok(json!(gid(&t)));

@@ -8,7 +8,7 @@ import { makeStyles, mergeClasses } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { Checkbox } from "./ui/Toggles";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, formatBytes, formatDuration, mp3Size, normalizeUrl, Queue, Settings, Song, SongMatch, SpotifyInfo, Task } from "./api";
+import { api, formatBytes, formatDuration, mp3Size, normalizeUrl, Queue, Settings, Song, SongMatch, SpotifyInfo, Task, pathSep } from "./api";
 import { I } from "./icons";
 import { NameIcon } from "./fileicon";
 import { pickFolder } from "./pages";
@@ -59,6 +59,7 @@ export function SpotifyWindow({ pending, settings, queues, onDone }: { pending: 
   const [busy, setBusy] = useState(false);
   const [changing, setChanging] = useState(false);
   const [otherLink, setOtherLink] = useState("");
+  const [otherError, setOtherError] = useState("");
 
   useEffect(() => {
     api
@@ -102,7 +103,7 @@ export function SpotifyWindow({ pending, settings, queues, onDone }: { pending: 
   const single = info?.kind === "track";
   const songs = info?.songs ?? [];
   // Settings › Playlist folder: an album or playlist gets a folder of its own (on by default).
-  const folder = directory ?? (single || settings.playlistFolder === false ? pending.folder : `${pending.folder}\\${clean(info?.name ?? "Playlist") || "Playlist"}`);
+  const folder = directory ?? (single || settings.playlistFolder === false ? pending.folder : `${pending.folder}${pathSep(pending.folder)}${clean(info?.name ?? "Playlist") || "Playlist"}`);
   const found = (song: Song) => matches[song.id];
   const usable = (song: Song) => (single ? !!found(song) : !!found(song)?.same);
   // MP3 is made from the best stream, so its size comes from the length; M4A / Opus keep the stream's size.
@@ -184,10 +185,21 @@ export function SpotifyWindow({ pending, settings, queues, onDone }: { pending: 
     const song = songs[0];
     if (!song || !otherLink.trim()) return;
     const url = normalizeUrl(otherLink.trim());
-    const v = await api.analyzeVideo(url).catch(() => null);
+    // Fix 3.14: a link WinDM can't read says why (it said nothing), as Change address in the download window does.
+    const v = await api.analyzeVideo(url).catch((e) => {
+      setOtherError(String(e));
+      return null;
+    });
     if (!v) return;
+    setOtherError("");
     setMatches((x) => ({ ...x, [song.id]: { url, title: v.title, duration: v.duration, same: v.duration != null && Math.abs(v.duration - song.duration) <= 3, size: v.audios[0]?.size ?? null } }));
     setChanging(false);
+  };
+
+  // 3.14: back out of Change without a new link (the match found before stays).
+  const stopChanging = () => {
+    setChanging(false);
+    setOtherError("");
   };
 
   const length = songs.reduce((sum, x) => sum + x.duration, 0);
@@ -249,7 +261,23 @@ export function SpotifyWindow({ pending, settings, queues, onDone }: { pending: 
               <span className={m.matchLabel}>Found on</span>
               {changing ? (
                 <>
-                  <Field className={m.matchValue} placeholder="Paste a YouTube link" value={otherLink} onChange={(_, d) => setOtherLink(d.value)} autoFocus />
+                  <Field
+                    className={m.matchValue}
+                    placeholder="Paste a YouTube link"
+                    value={otherLink}
+                    onChange={(_, d) => setOtherLink(d.value)}
+                    autoFocus
+                    onKeyDown={(e) => {
+                      // 3.14 (owner, 2026-12-27): Esc goes back like Cancel, it doesn't close the window.
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        stopChanging();
+                      }
+                    }}
+                  />
+                  <Button look="subtle" onClick={stopChanging}>
+                    Cancel
+                  </Button>
                   <Button onClick={useOther}>Use</Button>
                 </>
               ) : (
@@ -269,6 +297,14 @@ export function SpotifyWindow({ pending, settings, queues, onDone }: { pending: 
                 </>
               )}
             </div>
+            {changing && otherError && (
+              <div className={m.matchRow}>
+                <span className={m.matchLabel} />
+                <span className={m.matchValue} style={{ color: c.critical }}>
+                  {otherError}
+                </span>
+              </div>
+            )}
             <div className={m.matchRow}>
               <span className={m.matchLabel}>Adds</span>
               <span className={m.matchValue}>Cover, title, artist, album and track number</span>

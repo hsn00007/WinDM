@@ -1,6 +1,6 @@
 [package]
 name = "windm"
-version = "1.9.44"
+version = "1.9.46"
 license = "MIT"
 edition = "2021"
 
@@ -41,6 +41,16 @@ russh-sftp = "4.0.0"
 webpki-roots = "1"
 percent-encoding = "2"
 tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Saved cookies and the proxy login in the desktop's Secret Service (GNOME Keyring / KWallet), pure Rust (zbus).
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
+# Saved cookie files encrypted with a key kept in the Secret Service (the Linux counterpart of DPAPI).
+chacha20poly1305 = "0.10"
+# Logout / shutdown send SIGTERM (also SIGHUP / SIGINT): WinDM saves its downloads first, like the tray's Quit.
+tokio = { version = "1.54.1", features = ["signal"] }
+# Copy files to the clipboard without xclip / wl-clipboard (the same GTK the window already uses).
+gtk = "0.18"
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62", features = ["UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_NetworkListManager", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

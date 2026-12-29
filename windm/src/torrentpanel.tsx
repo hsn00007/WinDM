@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { makeStyles, mergeClasses } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { Checkbox } from "./ui/Toggles";
-import { api, formatBytes, Task, timeLeft, TorrentDetails, TorrentFile } from "./api";
+import { api, compareText, formatBytes, Task, timeLeft, TorrentDetails, TorrentFile } from "./api";
 import { I } from "./icons";
 import { Button } from "./ui/Button";
 import { InfoPanel } from "./ui/InfoPanel";
@@ -19,7 +19,8 @@ const useStyles = makeStyles({
   pieces: { display: "flex", alignItems: "center", gap: "10px", fontSize: "12px", lineHeight: "16px", color: c.text3 },
   pieceMap: { flex: 1, minWidth: 0, height: "8px", borderRadius: "3px", overflow: "hidden", display: "flex", gap: "1px" },
   piece: { flex: 1, minWidth: 0, height: "8px" },
-  table: { display: "flex", flexDirection: "column", maxHeight: "190px", overflowY: "auto", ...sideways },
+  // Fills the panel's height and scrolls inside it (fix 4.11: 190 px at most showed 5 rows, with empty space under).
+  table: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflowY: "auto", ...sideways },
   tHead: { display: "flex", alignItems: "center", height: "26px", fontSize: "12px", lineHeight: "16px", color: c.text3, flexShrink: 0 },
   tRow: { display: "flex", alignItems: "center", height: "32px", fontSize: "13px", lineHeight: "18px", color: c.text2, flexShrink: 0 },
   cell: { padding: "0 8px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 },
@@ -39,6 +40,7 @@ const useStyles = makeStyles({
 });
 
 /** The torrent's state as a pill (Figma "Status pill": "Downloading · 39%"). */
+
 export function torrentStatus(t: Task): [Tone, string] {
   const p = t.total ? Math.floor((t.downloaded / t.total) * 100) : 0;
   if (t.status === "failed") return ["critical", "Errored"];
@@ -115,7 +117,7 @@ function MiniTable({ cols, rows }: { cols: [string, number?][]; rows: MiniRow[] 
     ? rows
     : [...rows].sort((a, b) => {
         const [x, y] = [a.sort[sort.key], b.sort[sort.key]];
-        const by = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: "base" });
+        const by = typeof x === "number" && typeof y === "number" ? x - y : compareText(String(x), String(y), { numeric: true, sensitivity: "base" });
         return (sort.desc ? -1 : 1) * by;
       });
   return (
@@ -194,6 +196,7 @@ export function TorrentPanel({ task: given }: { task: Task | undefined }) {
       api
         .torrentDetails(task.id)
         .then((x) => {
+          if (!x) return; // deleted: the panel goes with it (fix 4.10)
           // Peer speeds from the bytes moved since the last second.
           const now = Date.now();
           const speeds = new Map<string, { down: number; up: number }>();
@@ -259,8 +262,10 @@ export function TorrentPanel({ task: given }: { task: Task | undefined }) {
         title: "Transfer",
         rows: [
           ["Downloaded", formatBytes(d.downloaded)],
-          ["Uploaded", formatBytes(d.uploaded)],
-          ["Share ratio", d.total ? (d.uploaded / d.total).toFixed(2) : "0.00"],
+          // WinDM's count, as the table's Ratio (S-42): the torrent library's starts at 0 each time it runs and is 0 when
+          // it's stopped.
+          ["Uploaded", formatBytes(task.uploaded)],
+          ["Share ratio", task.total ? (task.uploaded / task.total).toFixed(2) : "0.00"],
           ["ETA", timeLeft(task).replace(" left", "") || "∞"],
         ] as [string, React.ReactNode][],
       },

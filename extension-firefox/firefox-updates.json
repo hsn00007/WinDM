@@ -3,9 +3,9 @@
     "hussain@windm": {
       "updates": [
         {
-          "version": "1.9.42",
+          "version": "1.9.45",
           "update_link": "https://github.com/hsn00007/WinDM/releases/latest/download/windm-firefox.xpi",
-          "update_hash": "sha256:0b484b99a2e33c2624e40b246c95f1983edb3744e166948ed5eea9aac77133e9"
+          "update_hash": "sha256:d12ced842fb03aa424edd5e7c8c7a6499a316bc54c220e6030954ba8651b618e"
         }
       ]
     }

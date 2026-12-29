@@ -11,9 +11,10 @@ import { Button } from "./ui/Button";
 import { Field } from "./ui/Field";
 import { PageTitle, ScrollGroup } from "./ui/Pane";
 import { Spinner } from "./ui/Spinner";
+import { bySystem } from "./platform";
 
 const ROW = 36;
-const DEFAULT = "Segoe UI (default)";
+const DEFAULT = bySystem("Segoe UI (default)", "System font (default)");
 
 const useStyles = makeStyles({
   search: { width: "100%", height: "36px", flexShrink: 0 },

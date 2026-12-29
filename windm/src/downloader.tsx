@@ -3,16 +3,17 @@
 // Ctrl, Shift, drag select), the information panel in three groups, the frosted right-click menu and the v2 dialogs
 // (Rename, Remove all finished / failed; Delete and Add download live in pages.tsx). The link field is in the title bar (App.tsx).
 import { moveToQueue, startQueue } from "./queuemove";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { makeStyles, tokens, Tooltip } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { writeText } from "./clipboard";
-import { api, formatBytes, hostOf, MAIN_QUEUE, Queue, Task, timeLeft } from "./api";
+import { api, compareText, formatBytes, hostOf, LINK_WORDS, MAIN_QUEUE, Queue, Task, timeLeft } from "./api";
 import { useLiveTask, useLiveTasks } from "./taskstore";
 import { FileIcon } from "./fileicon";
 import { RemoveDialog } from "./pages";
+import { RowSpeed } from "./downloadwindow";
 import { ExplorerMenu } from "./menu";
-import { ColumnsButton, ColumnsContextMenu, useHiddenColumns } from "./columns";
+import { ColumnsButton, ColumnsContextMenu, useHiddenColumns, useSavedSort } from "./columns";
 import { I } from "./icons";
 import { downloaderFilter, progressOf, ProgressCell } from "./home";
 import { when } from "./errorlog";
@@ -26,7 +27,7 @@ import { SelectionPanel } from "./selection";
 import { Highlight, useReveal } from "./search";
 import { Menu, MenuDivider, MenuGroupHeader, MenuItem, MenuList, MenuSurface, MenuTrigger } from "./ui/Menu";
 import { Switcher } from "./ui/Switcher";
-import { Column, StatusLabel, Table, Tone, usePageKeys } from "./ui/Table";
+import { Column, CutText, StatusLabel, Table, Tone, usePageKeys } from "./ui/Table";
 import { pressed } from "./shortcuts";
 
 /** Opens a download's file or folder; a file that was moved or deleted shows a message instead (FEEDBACK #15). */
@@ -56,6 +57,9 @@ const useStyles = makeStyles({
   busyText: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   sort: { display: "inline-flex", alignItems: "center", gap: "6px" },
   toolbar: { margin: "-8px -12px 0" },
+  // Fix 1.04: the file types, their line and the columns button wrap together (at the right), so the columns button
+  // never drops alone to a second line (960 px wide with Ubuntu's wider font).
+  toolbarEnd: { display: "flex", alignItems: "center", gap: "2px", marginLeft: "auto" },
   tableArea: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, margin: "0 -4px" },
   empty: { padding: "48px 0", textAlign: "center", color: c.text2 },
   note: { color: c.text2, fontSize: tokens.fontSizeBase200 },
@@ -63,7 +67,7 @@ const useStyles = makeStyles({
 
 /** Where a download came from (source, quality, format…). */
 export function describe(t: Task) {
-  const quality = t.quality?.startsWith("audio") ? "audio" : t.quality === "best" ? "best quality" : t.quality ? `${t.quality}p` : null;
+  const quality = t.quality === "transcript" ? "transcript" : t.quality?.startsWith("audio") ? "audio" : t.quality === "best" ? "best quality" : t.quality ? `${t.quality}p` : null;
   const extra = [t.format?.toUpperCase(), t.clip ? `part ${t.clip}` : null, t.subs ? `subtitles ${t.subs}` : null].filter(Boolean);
   return [t.source ?? hostOf(t.url), t.kind === "video" ? quality : null, ...extra].filter(Boolean).join(" · ");
 }
@@ -101,7 +105,7 @@ const STATUS_RANK: Record<string, number> = { failed: 0, paused: 1, queued: 2, d
 const progressRank = (t: Task) => (STATUS_RANK[t.status] ?? 1) * 2 + (t.status === "completed" || t.status === "seeding" ? 1 : t.total ? Math.min(1, t.downloaded / t.total) : 0);
 type SortKey = "name" | "size" | "progress" | "speed" | "added";
 const compare: Record<SortKey, (a: Task, b: Task) => number> = {
-  name: (a, b) => a.fileName.localeCompare(b.fileName),
+  name: (a, b) => compareText(a.fileName, b.fileName),
   size: (a, b) => (a.total ?? 0) - (b.total ?? 0),
   // Status first, then how far it got: a failed bar is drawn full, so sorting by the bar put failed rows among the
   // finished ones (owner, v1.9.8 test).
@@ -189,7 +193,10 @@ export function DownloaderHome({
   onCount,
   onQueueSettings,
   onQueueDeleted,
+  welcome,
 }: {
+  /** Q-9: the welcome card of a new install, shown instead of the empty list's line (the info panel hides meanwhile). */
+  welcome?: ReactNode;
   /** How many rows show (the count in the search box). */
   onCount?: (n: number) => void;
   /** More → Queue settings…: the Scheduler, on this queue. */
@@ -210,10 +217,13 @@ export function DownloaderHome({
   const [active, setActive] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Task[] | null>(null);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
+  // 2.08: the rows whose Speed limit dialog is open (ids: the dialog shows the live rows).
+  const [speedFor, setSpeedFor] = useState<string[] | null>(null);
+  const speedTasks = speedFor ? tasks.filter((t) => speedFor.includes(t.id)) : [];
   // More (…) holds actions for the whole list (owner, v1.9.5 test #6): remove every finished or failed one, retry failed.
   const [clearing, setClearing] = useState<"completed" | "failed" | null>(null);
   const [renaming, setRenaming] = useState<Task | null>(null);
-  const [sort, setSort] = useState<{ key: SortKey; desc: boolean } | null>(null);
+  const [sort, setSort] = useSavedSort("downloads", Object.keys(compare) as SortKey[]);
   const [hidden, setHidden] = useHiddenColumns("downloads");
   const [message, setMessage] = useState<string | null>(null);
   notice = setMessage;
@@ -227,9 +237,9 @@ export function DownloaderHome({
     return () => window.removeEventListener("focus", check);
   }, [doneCount]);
 
-  // Sorted by progress or speed: follow the live values so the order keeps up (M6 part 2: progress no longer
-  // reaches this page otherwise).
-  const live = useLiveTasks(tasks, sort?.key === "progress" || sort?.key === "speed");
+  // Sorted by progress, speed or size: follow the live values so the order keeps up (M6 part 2: progress no longer
+  // reaches this page otherwise; a running download's size is a progress value too, fix 2.03).
+  const live = useLiveTasks(tasks, sort?.key === "progress" || sort?.key === "speed" || sort?.key === "size");
   const shown = useMemo(() => {
     const tasks = live;
     const test = downloaderFilter(filter);
@@ -243,9 +253,11 @@ export function DownloaderHome({
   useEffect(() => onCount?.(shown.length), [shown.length]);
   // Picked in the search drop-down (search.tsx): every type, that row selected.
   useReveal((id) => {
+    if (!tasks.some((t) => t.id === id && t.kind !== "torrent")) return false;
     setType("all");
     setSelected(new Set([id]));
     setActive(id);
+    return true;
   });
   const resumable = picked.filter((t) => t.status === "paused" || t.status === "failed");
   const stoppable = picked.filter((t) => t.status === "downloading" || t.status === "queued");
@@ -258,8 +270,10 @@ export function DownloaderHome({
   const scope = activeQueue ? tasks.filter((t) => t.queue === activeQueue.id) : tasks;
   const completed = scope.filter((t) => t.kind !== "torrent" && t.status === "completed");
   const failed = scope.filter((t) => t.kind !== "torrent" && t.status === "failed");
-  const stopAll = () => (activeQueue ? scope.filter((t) => t.status === "downloading" || t.status === "queued").forEach((t) => api.pause(t.id)) : api.pauseAll());
-  const resumeAll = () => (activeQueue ? scope.filter((t) => t.status === "paused" || t.status === "failed").forEach((t) => api.resume(t.id)) : api.resumeAll());
+  // T-3: `tasks` here leaves out the Site grabber's files, so Stop all / Resume all go one by one over this list (the
+  // engine's pause_all would stop them too; it stays for the tray, quitting and updates).
+  const stopAll = () => scope.filter((t) => t.status === "downloading" || t.status === "queued").forEach((t) => api.pause(t.id));
+  const resumeAll = () => scope.filter((t) => t.status === "paused" || t.status === "failed").forEach((t) => api.resume(t.id));
   const clearList = clearing === "failed" ? failed : completed;
   const activeTask = shown.find((t) => t.id === active) ?? (picked.length === 1 ? picked[0] : undefined);
 
@@ -279,9 +293,9 @@ export function DownloaderHome({
       cell: (t) => (
         <span className={s.name}>
           <FileIcon task={t} size={16} />
-          <span className={s.ell} style={missing.has(t.id) ? { color: c.text3, textDecoration: "line-through" } : undefined}>
+          <CutText full={t.fileName} className={s.ell} style={missing.has(t.id) ? { color: c.text3, textDecoration: "line-through" } : undefined}>
             <Highlight text={t.fileName} q={query} />
-          </span>
+          </CutText>
           {missing.has(t.id) && (
             <Tooltip content="Not on your PC any more (moved or deleted)" relationship="label" withArrow>
               <span className={s.gone}>
@@ -446,9 +460,11 @@ export function DownloaderHome({
           </MenuSurface>
         </Menu>
         <Grow />
-        <Switcher label="File types" items={types} value={type} onChange={setType} />
-        <ToolbarSep />
-        <ColumnsButton columns={columnChoices} hidden={hidden} setHidden={setHidden} table="Downloads" />
+        <span className={s.toolbarEnd}>
+          <Switcher label="File types" items={types} value={type} onChange={setType} />
+          <ToolbarSep />
+          <ColumnsButton columns={columnChoices} hidden={hidden} setHidden={setHidden} table="Downloads" />
+        </span>
       </CardToolbar>
 
       <div className={s.tableArea}>
@@ -471,8 +487,9 @@ export function DownloaderHome({
           onSelect={(sel, id) => {
             setSelected(sel);
             // Nothing selected any more: the info panel and the row's icons go too (owner, v1.8 test #58).
-            if (id) setActive(id);
-            else if (!sel.size) setActive(null);
+            // The panel and row buttons follow a selected row: a Ctrl+click that takes the clicked row out keeps the
+            // last one still selected, or none (then a single selected row fills the panel) (fix 2.02).
+            setActive((a) => (id && sel.has(id) ? id : a && sel.has(a) ? a : null));
           }}
           // Double-click: open a finished file, or the download window of one that isn't.
           onOpen={(t) => (t.status === "completed" ? openFile(t.id, false) : openWindow(t.id))}
@@ -496,11 +513,12 @@ export function DownloaderHome({
               />
             </>
           )}
-          empty={tasks.some((t) => t.kind !== "torrent") ? "No downloads here" : "No downloads yet. Paste a link above or copy one."}
+          empty={tasks.some((t) => t.kind !== "torrent") ? "No downloads here" : (welcome ?? "No downloads yet. Paste a link above or copy one.")}
         />
       </div>
 
       {showPanel &&
+        !(welcome && !tasks.some((t) => t.kind !== "torrent")) &&
         (picked.length > 1 ? (
           <SelectionPanel tasks={picked} />
         ) : activeTask ? (
@@ -520,6 +538,7 @@ export function DownloaderHome({
           openWindow={openWindow}
           onDelete={setRemoving}
           onRename={setRenaming}
+          onSpeed={(t) => setSpeedFor(t.map((x) => x.id))}
           onClose={() => setMenu(null)}
         />
       )}
@@ -557,11 +576,24 @@ export function DownloaderHome({
             : `${inQueue.length === 1 ? "Its download stays in your list and just leaves" : `Its ${inQueue.length} downloads stay in your list and just leave`} the queue. Downloads that are running keep going.`}
         </Dialog>
       )}
-      <Dialog open={message !== null} onClose={() => setMessage(null)} title="File not found" width={420} footer={<Button look="primary" onClick={() => setMessage(null)}>OK</Button>}>
+      <Dialog open={message !== null} onClose={() => setMessage(null)} title={message && message === LINK_WORDS.missingFolder ? "Folder not found" : "File not found"} width={420} footer={<Button look="primary" onClick={() => setMessage(null)}>OK</Button>}>
         {message}
       </Dialog>
       {renaming && <RenameDialog task={renaming} onClose={() => setRenaming(null)} />}
       <RemoveDialog tasks={removing} onClose={() => setRemoving(null)} />
+      <Dialog
+        open={speedFor !== null && speedTasks.length > 0}
+        onClose={() => setSpeedFor(null)}
+        title={speedTasks.length > 1 ? `Speed limit · ${speedTasks.length} downloads` : "Speed limit"}
+        width={340}
+        footer={
+          <Button look="primary" onClick={() => setSpeedFor(null)}>
+            Done
+          </Button>
+        }
+      >
+        {speedFor && <RowSpeed key={speedFor.join()} tasks={speedTasks} />}
+      </Dialog>
       <Dialog
         open={clearing !== null}
         onClose={() => setClearing(null)}
@@ -600,10 +632,12 @@ function RowMenu({
   openWindow,
   onDelete,
   onRename,
+  onSpeed,
   onClose,
 }: {
   task: Task;
   tasks: Task[];
+  onSpeed: (t: Task[]) => void;
   x: number;
   y: number;
   queues: Queue[];
@@ -646,13 +680,19 @@ function RowMenu({
       )}
       {(canResume || canStop) && <MenuDivider />}
       {canResume && (
-        <MenuItem icon={<I.Play />} onClick={run(() => tasks.filter((t) => t.status === "paused" || t.status === "failed").forEach((t) => api.resume(t.id)))}>
+        <MenuItem icon={<I.Play />} secondaryContent={canStop ? undefined : "Space"} onClick={run(() => tasks.filter((t) => t.status === "paused" || t.status === "failed").forEach((t) => api.resume(t.id)))}>
           Resume
         </MenuItem>
       )}
       {canStop && (
-        <MenuItem icon={<I.Pause />} onClick={run(() => tasks.filter((t) => t.status === "downloading" || t.status === "queued").forEach((t) => api.pause(t.id)))}>
+        <MenuItem icon={<I.Pause />} secondaryContent="Space" onClick={run(() => tasks.filter((t) => t.status === "downloading" || t.status === "queued").forEach((t) => api.pause(t.id)))}>
           Stop
+        </MenuItem>
+      )}
+      {/* 2.08 (owner, 2026-12-27): Speed limit with the Speed box's choices, in a small dialog (not for torrents). */}
+      {tasks.some((t) => t.kind !== "torrent" && t.status !== "completed") && (
+        <MenuItem icon={<I.Speed />} onClick={run(() => onSpeed(tasks.filter((t) => t.kind !== "torrent" && t.status !== "completed")))}>
+          Speed limit…
         </MenuItem>
       )}
       <MenuDivider />
@@ -694,7 +734,8 @@ function RowMenu({
           icon={<I.Refresh />}
           onClick={run(() =>
             task.kind === "file"
-              ? api.addTask({ url: task.url, start: true })
+              ? // The name it had (S-2: without it the link's own name was used, `getfile.php` for a server-named file).
+                api.addTask({ url: task.url, fileName: task.fileName, start: true })
               : api.addMedia({ kind: task.kind, url: task.url, quality: task.quality ?? "best", title: task.fileName, thumbnail: task.thumbnail ?? undefined, source: task.source ?? undefined, start: true }),
           )}
         >
@@ -741,7 +782,8 @@ function RenameDialog({ task, onClose }: { task: Task; onClose: () => void }) {
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            save();
+            // Like the Rename button: nothing to do with an empty name (fix 2.07).
+            if (name.trim()) save();
           }
         }}
       />

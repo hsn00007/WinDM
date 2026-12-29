@@ -9,6 +9,8 @@
 //!   Later) shows at every start until WinDM is updated, and once while WinDM runs when the daily check finds one.
 //! - Off: no window; the new version only shows in Settings › General.
 //!
+//! Linux (AppImage): Tauri's updater replaces the AppImage (`latest.json`'s `linux-x86_64` entry), see `launch`.
+//!
 //! Installing runs WinDM's own setup window (owner: "like our current installation view") with `--update`, and with
 //! `--no-start` when WinDM is quitting anyway.
 use std::path::PathBuf;
@@ -220,7 +222,13 @@ fn pc_online() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: what NetworkManager says (the desktop's network icon); without it, online.
+#[cfg(target_os = "linux")]
+fn pc_online() -> bool {
+    crate::sys::linux::pc_online()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn pc_online() -> bool {
     true
 }
@@ -262,7 +270,7 @@ pub async fn download(app: AppHandle) {
     let saved = result.map_err(|e| e.to_string()).and_then(|bytes| {
         let dir = update_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("WinDM-Setup-{version}.exe"));
+        let path = dir.join(if cfg!(windows) { format!("WinDM-Setup-{version}.exe") } else { format!("WinDM-{version}.AppImage") });
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         Ok(path)
     });
@@ -303,7 +311,43 @@ pub fn install_now(app: AppHandle) {
     });
 }
 
+/// Linux: Tauri's updater puts the downloaded AppImage (its signature was checked by `download`) in place of the one
+/// that runs (`$APPIMAGE`), then WinDM starts again from it, unless it is quitting anyway.
+#[cfg(target_os = "linux")]
+fn launch(app: &AppHandle, quitting: bool) {
+    let u = app.state::<AppUpdate>();
+    let Some(path) = u.ready.lock().unwrap().clone() else { return };
+    let Some(update) = u.found.lock().unwrap().clone() else { return };
+    if u.launched.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let installed = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| update.install(bytes).map_err(|e| e.to_string()));
+    if let Err(e) = installed {
+        u.launched.store(false, Ordering::SeqCst);
+        crate::errors::report(app, "Updates", "WinDM", &format!("Couldn't install the WinDM update: {e}"), false);
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    if quitting {
+        return;
+    }
+    app.state::<Shared>().pause_all();
+    // The new copy starts a moment after this one has quit, so it doesn't meet this one and hand over to it.
+    if let Some(exe) = crate::sys::linux::launch_path() {
+        let _ = std::process::Command::new("sh").arg("-c").arg("sleep 2; exec \"$0\"").arg(exe).stdin(std::process::Stdio::null()).spawn();
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        app.exit(0);
+    });
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn launch(_app: &AppHandle, _quitting: bool) {}
+
 /// Runs the downloaded setup and quits WinDM. `quitting` = WinDM is closing anyway (don't start it again).
+#[cfg(windows)]
 fn launch(app: &AppHandle, quitting: bool) {
     use std::os::windows::process::CommandExt;
     let u = app.state::<AppUpdate>();

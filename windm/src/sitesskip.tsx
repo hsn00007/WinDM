@@ -24,8 +24,28 @@ const useStyles = makeStyles({
 export function siteNames(text: string) {
   return text
     .split(/[\s,;]+/)
-    .map((x) => x.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#]/)[0].replace(/^\*?\./, ""))
+    // 6.09: no user name or port (links are matched by host name only), the same as WinDM's clean_sites.
+    .map((x) => x.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#]/)[0].replace(/^.*@/, "").replace(/^(\[[^\]]*\]|[^:]*).*$/, "$1").replace(/^\*?\./, ""))
     .filter(Boolean);
+}
+
+/** A cleaned name that can be a site: a host with a dot ("example.com", "bücher.de"), localhost, an IPv4 address or an
+ *  [IPv6] one. Full test N-5: "!!!" and "hello" were added as sites. */
+export function isSiteName(n: string) {
+  return /^(localhost|\[[0-9a-f:.]+\]|\d{1,3}(\.\d{1,3}){3}|([\p{L}\p{N}]([\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+[\p{L}\p{N}-]{2,63})$/u.test(n);
+}
+
+/** The typed text split into sites WinDM takes and words it leaves in the box (not a site). */
+export function splitSites(text: string) {
+  const words = text.split(/[\s,;]+/).filter(Boolean);
+  const ok: string[] = [];
+  const left: string[] = [];
+  for (const w of words) {
+    const n = siteNames(w)[0];
+    if (n && isSiteName(n)) ok.push(n);
+    else left.push(w);
+  }
+  return { ok, left };
 }
 
 export function SitesToSkip({ sites, onChange }: { sites: string[]; onChange: (sites: string[]) => void }) {
@@ -37,10 +57,12 @@ export function SiteList({ id, note, label, sites, onChange }: { id: string; not
   const s = useStyles();
   const [text, setText] = useState("");
   const add = () => {
+    const { ok, left } = splitSites(text);
     const next = [...sites];
-    for (const n of siteNames(text)) if (!next.includes(n)) next.push(n);
+    for (const n of ok) if (!next.includes(n)) next.push(n);
     onChange(next);
-    setText("");
+    // What isn't a site stays in the box, so it can be corrected (N-5).
+    setText(left.join(" "));
   };
   return (
     <Group>
@@ -48,7 +70,7 @@ export function SiteList({ id, note, label, sites, onChange }: { id: string; not
         <span className={s.note}>{note}</span>
         <div className={s.add}>
           <Field className={s.grow} placeholder="Type a site, or paste many" aria-label={label} value={text} onChange={(_, d) => setText(d.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
-          <Button disabled={!siteNames(text).length} onClick={add}>
+          <Button disabled={!splitSites(text).ok.length} onClick={add}>
             Add
           </Button>
         </div>
@@ -65,6 +87,44 @@ export function SiteList({ id, note, label, sites, onChange }: { id: string; not
         <div className={s.foot}>
           <span>{sites.length === 1 ? "1 site" : `${sites.length} sites`}</span>
           {sites.length > 0 && <Button onClick={() => onChange([])}>Remove all</Button>}
+        </div>
+      </div>
+    </Group>
+  );
+}
+
+/** A remembered limit as text: whole MB/s from 1 MB/s up (one decimal when needed), else KB/s. */
+export function limitText(kbps: number) {
+  if (kbps < 1024) return `${kbps} KB/s`;
+  const mb = kbps / 1024;
+  return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB/s`;
+}
+
+/** Q-2 (owner, 2026-12-28): Settings › Speed lists the speed limits remembered for sites (a download's Speed menu,
+ *  "Remember for <site>"), so they can be seen and removed. New downloads from a site start with its limit; one
+ *  already running keeps its own. */
+export function SiteLimits({ limits, onChange }: { limits: Record<string, number>; onChange: (limits: Record<string, number>) => void }) {
+  const s = useStyles();
+  const sites = Object.keys(limits).sort();
+  const without = (x: string) => Object.fromEntries(Object.entries(limits).filter(([k]) => k !== x));
+  return (
+    <Group>
+      <div className={s.box} data-setting="siteLimits">
+        <span className={s.note}>New downloads from these sites start with this limit. Set one in a download's Speed menu with "Remember for".</span>
+        {sites.length > 0 && (
+          <div className={s.list} role="list" aria-label="Sites with their own speed limit">
+            {sites.map((x) => (
+              <div key={x} className={s.item} role="listitem">
+                <span className={s.name}>{x}</span>
+                <span style={{ color: c.text2, fontSize: 12 }}>{limitText(limits[x])}</span>
+                <Button look="icon" label={`Remove ${x}`} icon={<I.Close size={14} />} onClick={() => onChange(without(x))} />
+              </div>
+            ))}
+          </div>
+        )}
+        <div className={s.foot}>
+          <span>{sites.length === 0 ? "No sites yet" : sites.length === 1 ? "1 site" : `${sites.length} sites`}</span>
+          {sites.length > 0 && <Button onClick={() => onChange({})}>Remove all</Button>}
         </div>
       </div>
     </Group>

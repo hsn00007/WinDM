@@ -165,6 +165,46 @@ fn source(src: &str) -> Result<AddTorrent<'static>, String> {
     }
 }
 
+/// The picked files' size and how much of them is there, as (done, total) (fix 4.12: librqbit counts whole pieces, so
+/// a picked 59.2 KB file whose pieces it shares with other files showed as 191.9 KB). `files`: each file's length and
+/// whether it's picked; `have`: the bytes of each file that are there. `None` until the file list is known.
+fn picked_bytes(files: &[(u64, bool)], have: &[u64]) -> Option<(u64, u64)> {
+    if files.is_empty() || have.len() != files.len() {
+        return None;
+    }
+    let picked = || files.iter().zip(have).filter(|((_, on), _)| *on);
+    Some((picked().map(|((len, _), h)| (*h).min(*len)).sum(), picked().map(|((len, _), _)| len).sum()))
+}
+
+/// What the Add torrent dialog says about a link it can't read (fix 4.08: it showed the system's or librqbit's own
+/// text, such as "error decoding torrent: invalid value"). A plain first line for the dialog; the technical text
+/// under it goes to the Error log only (#162). Anything else stays as it was.
+fn plain_link_error(src: &str, technical: &str) -> String {
+    let s = src.trim().to_ascii_lowercase();
+    let web = s.starts_with("http://") || s.starts_with("https://");
+    let plain = if technical.starts_with("Couldn't read ") {
+        "This isn't a magnet link, a link to a .torrent file or a .torrent file on this PC."
+    } else if technical.contains("not a valid magnet URL") {
+        "This magnet link isn't complete or isn't right. Copy the whole link again."
+    } else if technical.contains("didn't contain a BTv1 infohash") {
+        "WinDM can't read this magnet link: it has no BitTorrent v1 info hash."
+    } else if technical.contains("error downloading torrent metadata") || (web && technical.contains("GET ")) {
+        "Couldn't get the .torrent file from this link."
+    } else if technical.contains("error decoding torrent") {
+        if web { "This link doesn't lead to a .torrent file." } else { "This file isn't a .torrent file, or it's damaged." }
+    } else {
+        return technical.to_string();
+    };
+    format!("{plain}\n{technical}")
+}
+
+/// Check a torrent's files when it starts instead of trusting librqbit's saved piece list. librqbit 9.1.0 writes that
+/// list only every 16 MB, when a torrent finishes, or when its state is dropped; pausing doesn't write it, and a closed
+/// or crashed WinDM never drops it. So a restart lost every piece since the last write, showed 0 % and downloaded
+/// everything again (full test N-7 on Windows, 88 % and 38 % lost; Linux had this switched off already). Costs a file
+/// check at start; nothing is downloaded twice.
+const FASTRESUME: bool = false;
+
 impl Torrents {
     pub fn new() -> Arc<Self> {
         Arc::new(Self { api: OnceCell::new(), init_error: std::sync::Mutex::new(None), last_limits: std::sync::Mutex::new(None), port_note: std::sync::Mutex::new(None) })
@@ -189,12 +229,18 @@ impl Torrents {
                 } else {
                     HashSet::new()
                 };
+                // Linux PCs with IPv6 switched off can't open an IPv6 socket: listen and look for peers on IPv4.
+                #[cfg(target_os = "linux")]
+                let v4 = crate::sys::linux::ipv6_off();
+                #[cfg(not(target_os = "linux"))]
+                let v4 = false;
                 let opts = |port: u16| SessionOptions {
-                    fastresume: true,
+                    fastresume: FASTRESUME,
                     persistence: Some(SessionPersistenceConfig::Json { folder: Some(data_dir()) }),
                     listen: Some(ListenerOptions {
                         mode: if net.utp { ListenerMode::TcpAndUtp } else { ListenerMode::TcpOnly },
                         listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+                        ipv4_only: v4,
                         enable_upnp_port_forwarding: net.upnp,
                         ..Default::default()
                     }),
@@ -207,6 +253,7 @@ impl Torrents {
                     peer_limit: Some(net.peer_limit),
                     trackers: trackers.clone(),
                     ratelimits: limits(down_bps, up_bps),
+                    ipv4_only: v4,
                     ..Default::default()
                 };
                 let start = |port: u16| Session::new_with_opts(default_dir.clone(), opts(port));
@@ -278,7 +325,8 @@ impl Torrents {
     pub async fn inspect(&self, src: &str) -> Result<TorrentInfo, String> {
         let api = self.need()?;
         let opts = AddTorrentOptions { list_only: true, ..Default::default() };
-        let r = api.api_add_torrent(source(src)?, Some(opts)).await.map_err(|e| format!("{e:#}"))?;
+        let add = source(src).map_err(|e| plain_link_error(src, &e))?;
+        let r = api.api_add_torrent(add, Some(opts)).await.map_err(|e| plain_link_error(src, &format!("{e:#}")))?;
         let files: Vec<TorrentFile> = r
             .details
             .files
@@ -366,11 +414,19 @@ impl Torrents {
             .collect())
     }
 
+    /// The size of the picked files, known once the torrent is added (fix 4.13).
+    pub fn picked_total(&self, hash: &str) -> Option<u64> {
+        Some(self.files(hash).ok()?.iter().filter(|f| f.included).map(|f| f.length).sum())
+    }
+
     pub fn live(&self, hash: &str) -> Option<Live> {
         let api = self.ready()?;
         let i = id(hash).ok()?;
         let handle = api.session().get(i)?;
         let s = handle.stats();
+        let details = api.api_torrent_details(i).ok();
+        let files: Vec<(u64, bool)> = details.as_ref().and_then(|d| d.files.as_ref()).map(|f| f.iter().map(|f| (f.length, f.included)).collect()).unwrap_or_default();
+        let (done, total) = picked_bytes(&files, &s.file_progress).unwrap_or((s.progress_bytes, s.total_bytes));
         let agg = s.live.as_ref().map(|l| &l.snapshot.peer_stats);
         let seeds = agg.map(|a| a.live_seeders).unwrap_or(0);
         let peers = agg.map(|a| a.live.saturating_sub(a.live_seeders)).unwrap_or(0);
@@ -384,8 +440,8 @@ impl Torrents {
             state: s.state.to_string(),
             finished: s.finished,
             error: s.error.clone(),
-            done: s.progress_bytes,
-            total: s.total_bytes,
+            done,
+            total,
             uploaded: s.uploaded_bytes,
             down_bps,
             up_bps,
@@ -393,7 +449,7 @@ impl Torrents {
             seeds,
             peers_seen,
             name: handle.name(),
-            folder: api.api_torrent_details(i).map(|d| PathBuf::from(d.output_folder)).unwrap_or_default(),
+            folder: details.map(|d| PathBuf::from(d.output_folder)).unwrap_or_default(),
         })
     }
 }
@@ -527,13 +583,17 @@ impl Torrents {
             })
             .unwrap_or_default();
 
+        let files = self.files(hash).unwrap_or_default();
+        let picked: Vec<(u64, bool)> = files.iter().map(|f| (f.length, f.included)).collect();
+        // While its files are checked there's no progress per file yet: librqbit's checked bytes are shown then.
+        let (downloaded, total) = picked_bytes(&picked, &s.file_progress).unwrap_or((s.progress_bytes, s.total_bytes));
         Ok(Details {
             info_hash: hash.to_string(),
             save_path: api.api_torrent_details(i).map(|d| d.output_folder).unwrap_or_default(),
             state: s.state.to_string(),
             error: s.error.clone(),
-            total: s.total_bytes,
-            downloaded: s.progress_bytes,
+            total,
+            downloaded,
             uploaded: s.uploaded_bytes,
             down_bps,
             up_bps,
@@ -551,13 +611,50 @@ impl Torrents {
             creation_date,
             trackers,
             peer_list,
-            files: self.files(hash).unwrap_or_default(),
+            files,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    // Full test N-7: a restart must not lose the pieces of a stopped torrent (both systems check the files at start).
+    #[test]
+    fn n7_torrents_check_their_files_at_start() {
+        assert!(!super::FASTRESUME);
+    }
+
+    /// 4.12: 59.2 KB picked showed as 191.9 KB in the list (whole pieces counted).
+    #[test]
+    fn fix_4_12_the_size_is_what_was_picked() {
+        // Three files sharing 64 KB pieces; only the 59.2 KB one is picked.
+        let files = [(60_621, true), (120_000, false), (16_000, false)];
+        assert_eq!(super::picked_bytes(&files, &[0, 0, 0]), Some((0, 60_621)));
+        // Its pieces are all there, and parts of the others came with them: only the picked file counts.
+        assert_eq!(super::picked_bytes(&files, &[60_621, 5_000, 3_000]), Some((60_621, 60_621)));
+        // Not known yet (no file list, or no progress per file): librqbit's own numbers are used.
+        assert_eq!(super::picked_bytes(&[], &[]), None);
+        assert_eq!(super::picked_bytes(&files, &[]), None);
+    }
+
+    /// 4.08 (Windows S-35): a wrong link showed technical texts in the Add torrent dialog.
+    #[test]
+    fn fix_4_08_a_wrong_link_gets_a_plain_message() {
+        let first = |src: &str, technical: &str| super::plain_link_error(src, technical).lines().next().unwrap().to_string();
+        let missing = super::source("abc").err().expect("abc isn't a file");
+        assert_eq!(first("abc", &missing), "This isn't a magnet link, a link to a .torrent file or a .torrent file on this PC.");
+        let bad_file = "error adding torrent: error decoding torrent: invalid value";
+        assert_eq!(first(r"C:\x\notes.torrent", bad_file), "This file isn't a .torrent file, or it's damaged.");
+        assert_eq!(first("https://example.com/page", bad_file), "This link doesn't lead to a .torrent file.");
+        let bad_magnet = "error adding torrent: provided path is not a valid magnet URL: expected a hex string of length 40 or 32";
+        assert_eq!(first("magnet:?xt=urn:btih:12", bad_magnet), "This magnet link isn't complete or isn't right. Copy the whole link again.");
+        assert_eq!(first("https://example.com/x.torrent", "error adding torrent: GET https://example.com/x.torrent returned 404 Not Found"), "Couldn't get the .torrent file from this link.");
+        // The technical text stays under it, for the Error log.
+        assert!(super::plain_link_error("magnet:?xt=urn:btih:12", bad_magnet).ends_with(&format!("\n{bad_magnet}")));
+        // Something else is left as it was.
+        assert_eq!(super::plain_link_error("magnet:?x", "The torrent engine is still starting"), "The torrent engine is still starting");
+    }
+
     #[test]
     fn parses_tracker_lists() {
         let text = "udp://tracker.example.org:1337/announce\n\nhttps://t.example.com:443/announce\nnot a url\nudp://tracker.example.org:1337/announce\nwss://w.example.net/announce";

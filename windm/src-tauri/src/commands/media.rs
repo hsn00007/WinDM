@@ -37,9 +37,18 @@ pub async fn analyze_video(engine: State<'_, Shared>, url: String) -> Result<med
     engine.ensure_tools(&engine::Engine::video_tools(&url, false), None).await?;
     let text = engine.yt_cookies_for(&url);
     let cookies = text.as_deref().and_then(|t| media::CookieFile::new(t, &url));
-    media::analyze_video_cached(&url, cookies.as_ref().map(|c| c.path())).await.map_err(|e| {
-        if e.starts_with(media::BOT_CHECK) { engine.bot_check_text(text.is_some(), true) } else { e }
-    })
+    let mut result = media::analyze_video_cached(&url, cookies.as_ref().map(|c| c.path())).await;
+    let mut used = text.is_some();
+    // T-1: the bot check without cookies while the add-on is fetching them for this link: once more with them (the
+    // add-on's own lookup with them is joined when it is still running, `analyze_video_cached`).
+    if !used && media::is_youtube(&url) && matches!(&result, Err(e) if e.starts_with(media::BOT_CHECK)) {
+        if let Some(t) = engine.wait_yt_cookies(&url).await {
+            let file = media::CookieFile::new(&t, &url);
+            result = media::analyze_video_cached(&url, file.as_ref().map(|c| c.path())).await;
+            used = true;
+        }
+    }
+    result.map_err(|e| if e.starts_with(media::BOT_CHECK) { engine.bot_check_text(used, true) } else { e })
 }
 
 #[tauri::command]
@@ -71,12 +80,12 @@ pub async fn analyze_playlist(engine: State<'_, Shared>, url: String) -> Result<
 /// Download (or re-download, to update) the video and social tools.
 #[tauri::command]
 pub async fn install_tools(engine: State<'_, Shared>, force: bool) -> Result<tools::ToolsStatus, String> {
-    if force && cfg!(windows) {
-        for name in ["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe"] {
-            let _ = std::fs::remove_file(tools::dir().join(name));
-        }
+    let get = engine.ensure_tools(&[tools::Tool::YtDlp, tools::Tool::Ffmpeg, tools::Tool::Deno], None);
+    if force && tools::MANAGED {
+        tools::reinstall(&tools::dir(), &["yt-dlp", "ffmpeg", "ffprobe", "deno"], get).await?;
+    } else {
+        get.await?;
     }
-    engine.ensure_tools(&[tools::Tool::YtDlp, tools::Tool::Ffmpeg, tools::Tool::Deno], None).await?;
     Ok(tools::status())
 }
 
@@ -108,9 +117,16 @@ pub async fn analyze_url(engine: State<'_, Shared>, url: String, confirm_id: Opt
         return Ok(LinkInfo { category: engine::category_of(&file_name).to_string(), url, file_name, size: None, resumable: true });
     }
     // A browser download waiting in "Download file": ask with the browser's session.
+    let from_browser = confirm_id.is_some();
     let session = confirm_id.and_then(|c| engine.pending_sessions.locked().get(&c).cloned());
     let resolved = links::resolve(&url).await?;
     let url = links::drive_direct(&resolved.url).unwrap_or(resolved.url);
+    // The owner's link rule: a torrent link here gets its own words (and Open in Torrents), not "isn't a web address".
+    if links::route_by_name(&url) == Some(links::Route::Torrent) {
+        return Err(links::IS_TORRENT.into());
+    }
+    // Fix 3.08: "abc" said "network error"; now it says it isn't a link (after a wrapped link or arXiv code is read).
+    links::check_file_link(&url)?;
     if session.is_none() && links::needs_browser_sign_in(&url).await {
         return Err(format!("{}{}", links::NEEDS_BROWSER, url));
     }
@@ -120,6 +136,12 @@ pub async fn analyze_url(engine: State<'_, Shared>, url: String, confirm_id: Opt
         Err(windm_core::WindmError::BadStatus(s, _)) if s.as_u16() == 401 => windm_core::TargetInfo { total_size: None, supports_range: false, etag: None, last_modified: None, file_name: None, is_html: false },
         r => r.map_err(|e| engine::runners::plain_error(&e, std::time::Duration::ZERO).lines().next().unwrap_or_default().to_string())?,
     };
+    // The owner's link rule: a link typed or pasted in WinDM whose server answers with a web page (no file name, a
+    // link without a file's name) is for the Site grabber. Not for a browser download (the browser decided it's a
+    // file), and not when the link names a file: some servers label real files text/html.
+    if !from_browser && info.is_html && info.file_name.is_none() && links::route_by_name(&url).is_none() {
+        return Err(links::IS_WEB_PAGE.into());
+    }
     // The browser's own file name wins over what the link alone says (owner §20).
     // A browser name without an extension ("download") is a placeholder: the server's own name is better (FEEDBACK #34).
     let file_name = file_name
@@ -169,25 +191,53 @@ pub async fn resolve_link(url: String) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "url": r.url, "fileName": r.file_name }))
 }
 
-/// What a copied link points to (owner §4: a website opens in Site grabber, a file in Download file).
-/// Returns the server's content type ("text/html", "application/zip"…), or "" when it can't tell.
+/// Which page a link belongs to (the owner's link rule, `links::Route`): from the link's own text, else from the
+/// server's answer (content type, a named file). `link: false` when the text isn't a web or FTP link at all; `route:
+/// None` when it can't be told (no answer, an error page). Never an error, so asking never writes the Error log.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRoute {
+    route: Option<links::Route>,
+    /// The link's text decided it (not the server's answer).
+    by_name: bool,
+    link: bool,
+}
+
 #[tauri::command]
-pub async fn link_type(url: String) -> Result<String, String> {
-    let client = engine::client();
-    let ct = |r: &reqwest::Response| {
-        r.headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-            .unwrap_or_default()
+pub async fn link_route(url: String) -> LinkRoute {
+    // A wrapped link can hide any link (a magnet, a video page…): look at the real one.
+    let url = match links::resolve(&url).await {
+        Ok(r) if links::arxiv(&url).is_none() => r.url,
+        Ok(_) => url,
+        Err(_) => return LinkRoute { route: None, by_name: false, link: true },
     };
+    if let Some(r) = links::route_by_name(&url) {
+        return LinkRoute { route: Some(r), by_name: true, link: true };
+    }
+    if links::check_file_link(&url).is_err() {
+        return LinkRoute { route: None, by_name: false, link: false };
+    }
+    let client = engine::client();
+    let answer = |r: &reqwest::Response| {
+        let h = r.headers();
+        let ct = h.get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|v| v.split(';').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+        let named = h.get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("filename"));
+        links::route_by_answer(&ct, named)
+    };
+    let mut route = None;
     if let Ok(r) = client.head(&url).send().await {
         if r.status().is_success() {
-            return Ok(ct(&r));
+            route = answer(&r);
         }
     }
-    // Some servers refuse HEAD: ask for the first byte only; the body is never read.
-    let r = client.get(&url).header(reqwest::header::RANGE, "bytes=0-0").send().await.map_err(|e| e.to_string())?;
-    // An error page isn't the link's real type: let the Download file window show the error.
-    Ok(if r.status().is_success() { ct(&r) } else { String::new() })
+    if route.is_none() {
+        // Some servers refuse HEAD: ask for the first byte only; the body is never read. An error page isn't the
+        // link's real type: None, and the page does what it did before.
+        if let Ok(r) = client.get(&url).header(reqwest::header::RANGE, "bytes=0-0").send().await {
+            if r.status().is_success() {
+                route = answer(&r);
+            }
+        }
+    }
+    LinkRoute { route, by_name: false, link: true }
 }

@@ -113,11 +113,18 @@ export function Pane({ title, onClose, nav, listName = "pages", look, children }
       aria-label={title}
       tabIndex={-1}
       onKeyDown={(e) => {
-        if (e.key !== "Escape") return;
+        // 6.05 / 7.07: an open pop-up inside (drop-down, time picker, question) already closed itself on this Esc
+        // (Radix marks the key handled, preventDefault): only it closes, not the whole pane.
+        if (e.key !== "Escape" || e.defaultPrevented) return;
         if (navOpen) {
           e.stopPropagation();
           setNavOpen(false);
-        } else onClose();
+        } else {
+          // Leave the field being typed in first, as a click on X does, so its save on leaving runs (7.06: a typed queue
+          // name was lost; this close came before App.tsx's own Esc, which leaves the field too late).
+          (document.activeElement as HTMLElement | null)?.blur?.();
+          onClose();
+        }
       }}
       initial={{ opacity: 0, scale: 0.98 }}
       animate={{ opacity: 1, scale: 1 }}

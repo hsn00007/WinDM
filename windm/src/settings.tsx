@@ -5,7 +5,7 @@
 // Every row's words live in ROWS below, so the page and the search can't say different things.
 // Built in rounds (docs/plans/settings-build-plan.md): a row shows up only in the round that makes it work.
 import { c } from "./theme";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Slider } from "@fluentui/react-components";
 import { getVersion } from "@tauri-apps/api/app";
 import { Spinner } from "./ui/Spinner";
@@ -14,20 +14,23 @@ import { api, AppState, Settings, type AppUpdateState, type ToolCheck } from "./
 import { UpdateCard } from "./appupdate";
 import { listen } from "@tauri-apps/api/event";
 import { pickFolder } from "./pages";
-import { ColorField, Field, NumberField, Option, Select, TimeField } from "./ui/Field";
+import { ColorField, Field, NumberField, numberText, Option, Select, TimeField } from "./ui/Field";
 import { I, iconsAnimate, setIconsAnimate } from "./icons";
 import { SideDivider, SideItem, SideNav } from "./sidebar";
+import { Switcher } from "./ui/Switcher";
 import { Button } from "./ui/Button";
 import { Group, PageTitle, Pane, Row, Sub } from "./ui/Pane";
 import { setSound, setSoundGroup, SOUND_GROUPS, soundGroupOn, soundOn, type SoundGroup } from "./sound";
 import { setTitleButtonShown, titleButtonShown } from "./titlebar";
 import { ShortcutsPage } from "./shortcutspage";
 import { FontPage } from "./fontpage";
-import { SiteList, SitesToSkip } from "./sitesskip";
+import { SiteLimits, SiteList, SitesToSkip } from "./sitesskip";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { ask } from "./ui/Toast";
 import { keysOf, SHORTCUTS, type ShortcutId } from "./shortcuts";
 import { useNarrower } from "./page";
+import { bySystem, IS_LINUX } from "./platform";
+import { notify } from "./ui/Toast";
 
 type PageId = "general" | "appearance" | "notifications" | "shortcuts" | "downloads" | "speed" | "torrents" | "video" | "browser" | "advanced" | "about";
 type SubId = "font" | "notifications" | "sounds" | "tools";
@@ -64,7 +67,7 @@ const ROWS = {
   folder: { page: "general", title: "Download folder", desc: "Where your downloads are saved" },
   exists: { page: "general", title: "If a file already exists", desc: "A file with the same name is already there" },
   clipboard: { page: "general", title: "Offer to download copied links", desc: "Copy a download link anywhere. WinDM asks if you want it" },
-  autostart: { page: "general", title: "Start with Windows", desc: "Opens in the tray when you turn on your PC", words: "startup boot login" },
+  autostart: { page: "general", title: bySystem("Start with Windows", "Start at login"), desc: "Opens in the tray when you turn on your PC", words: "startup boot login" },
   closeAction: { page: "general", title: "When you close the window", desc: "WinDM can keep downloading in the tray", words: "exit quit tray" },
   // Appearance
   theme: { page: "appearance", title: "Theme", desc: "Dark, Light, or your own colors", words: "colour mode custom" },
@@ -77,7 +80,7 @@ const ROWS = {
   font: { page: "appearance", title: "Font", desc: "Used in every window", words: "typeface letters" },
   size: { page: "appearance", title: "Size", desc: "Makes text and buttons bigger", words: "zoom scale large" },
   // Notifications & sounds
-  notifyWindows: { page: "notifications", title: "Windows notifications", desc: "Show up in the corner when WinDM is in the tray", words: "toast alert" },
+  notifyWindows: { page: "notifications", title: bySystem("Windows notifications", "Desktop notifications"), desc: "Show up in the corner when WinDM is in the tray", words: "toast alert" },
   chooseNotify: { page: "notifications", title: "Choose notifications", desc: "Finished, failed and more" },
   notifyFinished: { page: "notifications", sub: "notifications", title: "Download finished" },
   notifyFailed: { page: "notifications", sub: "notifications", title: "Download failed" },
@@ -97,7 +100,7 @@ const ROWS = {
   showComplete: { page: "downloads", title: "Show “Download complete”", desc: "When a download finishes" },
   retry: { page: "downloads", title: "Keep trying for", desc: "Then the download pauses" },
   serverWait: { page: "downloads", title: "Wait for a server", desc: "Then try again", words: "timeout" },
-  unzip: { page: "downloads", title: "Unzip archives", desc: "Puts zip, 7z and rar files into a folder", words: "extract" },
+  unzip: { page: "downloads", title: "Unzip archives", desc: bySystem("Puts zip, 7z and rar files into a folder", "Puts zip files into a folder"), words: "extract" },
   removeFinished: { page: "downloads", title: "Remove from the list", desc: "The file stays on your PC", words: "clean finished" },
   allDone: { page: "downloads", title: "When all downloads finish", words: "shut down sleep close" },
   keepAwake: { page: "downloads", title: "Keep the PC awake", desc: "Your PC won't sleep while downloading", words: "sleep" },
@@ -109,6 +112,7 @@ const ROWS = {
   altUp: { page: "speed", title: "Slower upload" },
   altSchedule: { page: "speed", title: "On a schedule", desc: "Use the slower speed at set times" },
   altTimes: { page: "speed", title: "Days and times" },
+  siteLimits: { page: "speed", title: "Sites with their own limit", desc: "Speed limits remembered for a site", words: "site limit remember speed host" },
   // Torrents
   seedAfter: { page: "torrents", title: "Then", desc: "Sharing helps others download it", words: "seeding seed torrent finishes" },
   seedRatio: { page: "torrents", title: "Stop sharing at ratio", desc: "1 = you shared as much as you got" },
@@ -120,7 +124,7 @@ const ROWS = {
   lsd: { page: "torrents", title: "Local peers", desc: "Finds people on your own network · after a restart", words: "lsd local network lan" },
   peerLimit: { page: "torrents", title: "Connections per torrent", desc: "How many people one torrent talks to at once · after a restart", words: "peers connections limit" },
   trackers: { page: "torrents", title: "Public tracker lists", desc: "Finds more people to download from", words: "peers seeds" },
-  magnet: { page: "torrents", title: "Open magnet links with WinDM", desc: "Pick WinDM in Windows settings" },
+  magnet: { page: "torrents", title: "Open magnet links with WinDM", desc: bySystem("Pick WinDM in Windows settings", "Makes WinDM the default for magnet links and .torrent files") },
   // Video & music
   botCheck: { page: "video", title: "Pass YouTube's bot check", desc: "Only when YouTube blocks a video. Uses your browser's YouTube cookies once" },
   fastList: { page: "video", title: "Fast quality list", desc: "Reads a caught stream's qualities directly. Turn off if a site's downloads fail" },
@@ -129,7 +133,7 @@ const ROWS = {
   playlistFolder: { page: "video", title: "Playlist folder", desc: "Each playlist or album gets its own folder" },
   coverTags: { page: "video", title: "Cover and tags", desc: "Adds the cover, title and artist", words: "metadata" },
   // Browser
-  addon: { page: "browser", title: "Browser add-on", desc: "For Edge and Chrome: Load unpacked → this folder", words: "extension edge chrome" },
+  addon: { page: "browser", title: "Browser add-on", desc: bySystem("For Edge and Chrome: Load unpacked → this folder", "For Chrome, Chromium, Edge and Brave: Load unpacked → this folder"), words: "extension edge chrome" },
   firefoxAddon: { page: "browser", title: "Firefox add-on", desc: "Opens Firefox, which asks to add it", words: "extension firefox mozilla" },
   takeover: { page: "browser", title: "Send browser downloads to WinDM", desc: "Files you download in Edge, Chrome or Firefox open here", words: "take over catch" },
   askFirst: { page: "browser", title: "Ask before downloading", desc: "Show the download window first" },
@@ -142,7 +146,7 @@ const ROWS = {
   clipboardIgnore: { page: "general", title: "Copied links to ignore", desc: "Links from these sites are never offered", words: "clipboard skip block" },
   proxy: { page: "advanced", title: "Proxy", desc: "Most people don't need one", words: "socks http network" },
   proxyUser: { page: "advanced", title: "Proxy user name", desc: "Only if your proxy asks for a login", words: "proxy login password" },
-  proxyPassword: { page: "advanced", title: "Proxy password", desc: "Kept in Windows' password store, not in WinDM's files", words: "proxy login" },
+  proxyPassword: { page: "advanced", title: "Proxy password", desc: bySystem("Kept in Windows' password store, not in WinDM's files", "Kept in your system's keyring, not in WinDM's files"), words: "proxy login" },
   userAgent: { page: "advanced", title: "Browser name", desc: "What WinDM tells servers it is. Downloads from your browser keep its own", words: "user agent ua edge chrome firefox" },
   rpc: { page: "advanced", title: "Let other apps send downloads", desc: "For apps and add-ons made for aria2. Only apps on this PC can", words: "aria2 rpc api json ariang" },
   rpcPort: { page: "advanced", title: "Port", desc: "aria2's own port is 6800", words: "aria2 rpc" },
@@ -154,31 +158,34 @@ const ROWS = {
   toolsTest: { page: "advanced", sub: "tools", title: "Check tools", desc: "Starts each tool to see that it works and shows its version", words: "test version" },
   toolsAuto: { page: "advanced", sub: "tools", title: "Update automatically", desc: "Every day, and when YouTube stops working. The old copy is kept in case a new one fails", words: "yt-dlp deno" },
   toolsCheck: { page: "advanced", sub: "tools", title: "Check now", desc: "Gets the newest yt-dlp, FFmpeg and Deno" },
-  logFile: { page: "advanced", title: "Log file", desc: "Helps find problems. Only site names are saved", words: "debug log" },
+  logFile: { page: "advanced", title: "Log file", desc: 'Helps find problems. Links are saved without a login or anything after "?"', words: "debug log" },
   exportSettings: { page: "advanced", title: "Export settings", desc: "Save your settings to a file", words: "backup" },
   importSettings: { page: "advanced", title: "Import settings", desc: "Load settings from a file", words: "backup restore" },
   resetSettings: { page: "advanced", title: "Reset all settings", desc: "Your downloads stay", words: "default" },
   // About & privacy
-  about: { page: "about", title: "WinDM", desc: "A download manager for Windows 11" },
+  about: { page: "about", title: "WinDM", desc: bySystem("A download manager for Windows 11", "A download manager for Linux") },
   appUpdates: { page: "about", title: "Tell me about updates", desc: "A window shows what's new when a new version is out. Off: it only shows in General", words: "update upgrade new version automatically" },
   tour: { page: "about", title: "Welcome tour", desc: "See what WinDM can do · comes in a later version" },
   accounts: { page: "about", title: "No accounts", desc: "WinDM never asks you to sign in" },
   cookies: { page: "about", title: "Browser cookies", desc: "Used only to finish that one download" },
 } as Record<string, RowText>;
 
-/** The window's own choices kept on this PC (sounds, animated icons, top bar buttons, shortcuts, speed units): every
- *  "windm-" key in localStorage. Export puts them in the file; Import and Reset put them back / clear them. */
+/** The window's own choices kept on this PC (sounds, animated icons, top bar buttons, shortcuts, speed units, and the
+ *  side bar, panels and column widths): these "windm-" keys in localStorage. Export puts them in the file; Import and
+ *  Reset put them back / clear them. Not the rest (6.04): copied links seen, files taken off saved sites, and what a
+ *  download or start window remembers for itself. */
+const CHOICE = /^windm-(sound|sound-off|animated-icons|show-[a-z]+-button|shortcuts|speed-unit-.+|sidebar|panels|widths-.+|group-.+|info-collapsed|info-height|speed-period)$/;
 function localChoices() {
   const out: Record<string, string> = {};
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (k?.startsWith("windm-")) out[k] = localStorage.getItem(k) ?? "";
+    if (k && CHOICE.test(k)) out[k] = localStorage.getItem(k) ?? "";
   }
   return out;
 }
 function putLocalChoices(local: Record<string, string> | null) {
   for (const k of Object.keys(localChoices())) localStorage.removeItem(k);
-  for (const [k, v] of Object.entries(local ?? {})) if (k.startsWith("windm-") && typeof v === "string") localStorage.setItem(k, v);
+  for (const [k, v] of Object.entries(local ?? {})) if (CHOICE.test(k) && typeof v === "string") localStorage.setItem(k, v);
 }
 
 /** A row from ROWS (its words), with the control on its right. */
@@ -193,7 +200,7 @@ function R({ id, desc, title, children, onClick, icon, dim }: { id: string; desc
 // Owner (v1.9.9 test): these names in this order; Frosted removed (owner, 2026-12-20).
 const themes: Record<Settings["theme"], string> = { system: "System Preference", dark: "Dark", light: "Light", custom: "Custom" };
 const existsLabels: Record<Settings["onFileExists"], string> = { ask: "Ask me", rename: "Rename the new file", overwrite: "Replace the old file", skip: "Skip the download" };
-const proxyLabels: Record<Settings["proxyMode"], string> = { system: "Use Windows setting", none: "No proxy", custom: "My own proxy" };
+const proxyLabels: Record<Settings["proxyMode"], string> = { system: bySystem("Use Windows setting", "Use system setting"), none: "No proxy", custom: "My own proxy" };
 /** aria2's secret code: made here so the page shows it at once (32 random hex characters). */
 const newCode = () => crypto.randomUUID().replace(/-/g, "");
 const uaLabels = { windm: "WinDM", edge: "Microsoft Edge", chrome: "Google Chrome", firefox: "Firefox", custom: "My own" };
@@ -226,7 +233,16 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
     getVersion().then(setVersion, () => {});
   }, []);
   const [dir, setDir] = useState(st.downloadDir);
+  // 6.03: a folder WinDM can't save in (or an empty box) isn't saved; the row says why (WinDM's own check, which also
+  // keeps the old folder when saving).
+  const [dirNote, setDirNote] = useState("");
+  const takeDir = async (d: string) => {
+    const why = await api.downloadDirProblem(d.trim()).catch(() => null);
+    setDirNote(why ?? "");
+    if (!why) set({ downloadDir: d.trim() });
+  };
   const [proxy, setProxy] = useState(st.proxyUrl);
+  const [proxyNote, setProxyNote] = useState("");
   // Round H: proxy login (Windows' password store; the password is never read back), browser name, aria2.
   const [proxyUser, setProxyUser] = useState("");
   const [proxyPass, setProxyPass] = useState("");
@@ -277,15 +293,25 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
   const content = useRef<HTMLDivElement>(null);
   const [addon, setAddon] = useState<[string, number] | null>(null);
   const [firefoxNote, setFirefoxNote] = useState("");
+  // The add-on row's own note (6.07: it shared Video tools' note, so a Check now error showed under Browser add-on).
+  const [addonNote, setAddonNote] = useState("");
   useEffect(() => {
     if (page === "browser") api.addonStatus().then(setAddon, () => setAddon(null));
   }, [page]);
   const [backupNote, setBackupNote] = useState("");
+  const [importNote, setImportNote] = useState(""); // 6.11: a refused file is said under Import, not Export
   // Narrow window: the ☰ list covers the page, so the search box sits above the page there (results stay visible).
   const narrow = useNarrower(640);
   const tools = state.tools;
   const set = (change: Partial<Settings>) => save({ ...st, ...change });
 
+  // Another page opens at its top (S-19: the shared scrolling box kept the last page's place, so the first rows could be
+  // hidden). Before the paint, and before a picked search result scrolls to its row (below).
+  useLayoutEffect(() => {
+    let box = content.current?.parentElement;
+    while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+    if (box) box.scrollTop = 0;
+  }, [page, sub, query]);
   // After a search result is picked: scroll its row into view and light it up briefly.
   useEffect(() => {
     if (!jumpTo) return;
@@ -318,7 +344,9 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         max={max}
         step={step}
         onChange={(_, d) => {
-          const v = d.value ?? Number(d.displayValue);
+          const typed = d.value ?? numberText(d.displayValue);
+          // Whole-number fields round (fix 17): only fields with a decimal step keep decimals.
+          const v = Number.isInteger(step) ? Math.round(typed) : typed;
           if (Number.isFinite(v)) set(change(Math.min(max, Math.max(min, v))));
         }}
       />
@@ -390,15 +418,15 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         </Group>
         <Sub card>Downloads</Sub>
         <Group>
-          <R id="folder">
-            <Field style={{ width: 240 }} value={dir} onChange={(_, d) => setDir(d.value)} onBlur={() => dir.trim() && set({ downloadDir: dir.trim() })} />
+          <R id="folder" desc={dirNote || undefined}>
+            <Field style={{ width: 240 }} value={dir} onChange={(_, d) => setDir(d.value)} onBlur={() => (dir.trim() !== st.downloadDir || dirNote) && takeDir(dir)} />
             <Button
               icon={<I.Folder size={16} />}
               onClick={async () => {
                 const d = await pickFolder(dir);
                 if (d) {
                   setDir(d);
-                  set({ downloadDir: d });
+                  takeDir(d);
                 }
               }}
             >
@@ -447,7 +475,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <Sub card>Text</Sub>
         <Group>
           <R id="font" onClick={() => setSub("font")}>
-            {opens(st.fontFamily || "Segoe UI", "font", ROWS.font.title)}
+            {opens(st.fontFamily || bySystem("Segoe UI", "System font"), "font", ROWS.font.title)}
           </R>
           <R id="size">{select(sizeLabels, String(st.uiSize ?? 100) as keyof typeof sizeLabels, (v) => ({ uiSize: Number(v) }), 140)}</R>
         </Group>
@@ -549,6 +577,8 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
             </R>
           )}
         </Group>
+        <Sub card>Sites with their own limit</Sub>
+        <SiteLimits limits={st.siteLimits ?? {}} onChange={(v) => set({ siteLimits: v })} />
       </>
     ),
     torrents: (
@@ -583,7 +613,16 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <Sub card>Magnet links</Sub>
         <Group>
           <R id="magnet">
-            <Button onClick={() => api.openDefaultApps()}>Default apps</Button>
+            <Button
+              onClick={() =>
+                api.openDefaultApps().then(
+                  () => IS_LINUX && notify.success("WinDM opens magnet links and .torrent files now"),
+                  (e) => notify.error("Couldn't make WinDM the default", String(e)),
+                )
+              }
+            >
+              {bySystem("Default apps", "Make default")}
+            </Button>
           </R>
         </Group>
       </>
@@ -610,8 +649,8 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <PageTitle>Browser</PageTitle>
         <Group>
           {/* "Connected in Edge" once the add-on asked for its settings in the last 10 minutes (it asks when pages load). */}
-          <R id="addon" desc={toolNote || (addon && addon[1] < 600 && addon[0] !== "Firefox" ? `Connected in ${addon[0]}` : undefined)}>
-            <Button onClick={() => api.openExtensionFolder().catch((e) => setToolNote(String(e)))}>Open folder</Button>
+          <R id="addon" desc={addonNote || (addon && addon[1] < 600 && addon[0] !== "Firefox" ? `Connected in ${addon[0]}` : undefined)}>
+            <Button onClick={() => api.openExtensionFolder().catch((e) => setAddonNote(String(e)))}>Open folder</Button>
           </R>
           <R id="firefoxAddon" desc={firefoxNote || (addon && addon[1] < 600 && addon[0] === "Firefox" ? "Connected in Firefox" : undefined)}>
             <Button onClick={() => api.installFirefoxAddon().catch((e) => setFirefoxNote(String(e)))}>Add to Firefox</Button>
@@ -644,8 +683,21 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
       <>
         <PageTitle>Advanced</PageTitle>
         <Group>
-          <R id="proxy" desc={st.proxyMode === "custom" ? "Like http://127.0.0.1:8080 or socks5://127.0.0.1:1080" : undefined}>
-            {st.proxyMode === "custom" && <Field style={{ width: 200 }} value={proxy} placeholder="http://host:port" onChange={(_, d) => setProxy(d.value)} onBlur={() => set({ proxyUrl: proxy.trim() })} />}
+          <R id="proxy" desc={st.proxyMode === "custom" ? proxyNote || "Like http://127.0.0.1:8080 or socks5://127.0.0.1:1080" : undefined}>
+            {st.proxyMode === "custom" && (
+              <Field
+                style={{ width: 200 }}
+                value={proxy}
+                placeholder="http://host:port"
+                onChange={(_, d) => setProxy(d.value)}
+                onBlur={async () => {
+                  // Fix 14 / A-3: the engine's own check (it also refuses to save a wrong one); the row says why.
+                  const why = await api.proxyProblem(proxy).catch(() => "");
+                  setProxyNote(why);
+                  if (!why) set({ proxyUrl: proxy.trim() });
+                }}
+              />
+            )}
             {select(proxyLabels, st.proxyMode, (v) => ({ proxyMode: v }), 190)}
           </R>
           {st.proxyMode === "custom" && (
@@ -700,7 +752,11 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
           <R id="exportSettings" desc={backupNote || undefined}>
             <Button
               onClick={async () => {
-                const path = await saveDialog({ defaultPath: "WinDM settings.json", filters: [{ name: "WinDM settings", extensions: ["json"] }] });
+                // Fix 29: on Linux a name alone opens the save window in WinDM's own folder (read-only inside the
+                // AppImage): start in the download folder there. Windows keeps the name alone.
+                const name = "WinDM settings.json";
+                const defaultPath = IS_LINUX && st.downloadDir ? `${st.downloadDir.replace(/\/+$/, "")}/${name}` : name;
+                const path = await saveDialog({ defaultPath, filters: [{ name: "WinDM settings", extensions: ["json"] }] });
                 if (!path) return;
                 api.exportSettings(path, localChoices()).then(() => setBackupNote("Saved"), (e) => setBackupNote(String(e)));
               }}
@@ -708,7 +764,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
               Export
             </Button>
           </R>
-          <R id="importSettings">
+          <R id="importSettings" desc={importNote || undefined}>
             <Button
               onClick={async () => {
                 const path = await openDialog({ multiple: false, filters: [{ name: "WinDM settings", extensions: ["json"] }] });
@@ -718,7 +774,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
                   putLocalChoices(local);
                   location.reload(); // sounds, icons and shortcuts are read when the window starts
                 } catch (e) {
-                  setBackupNote(String(e));
+                  setImportNote(String(e));
                 }
               }}
             >
@@ -824,7 +880,7 @@ export function SettingsPopup({ state, save, refresh, onClose, initialPage }: { 
         <Sub card>Updates</Sub>
         <Group>
           <R id="toolsAuto">{sw(st.toolsAutoUpdate ?? true, (v) => ({ toolsAutoUpdate: v }))}</R>
-          <R id="toolsCheck" desc={toolNote || (st.ytdlpUpdated ? `yt-dlp last updated ${st.ytdlpUpdated}` : undefined)}>
+          <R id="toolsCheck" desc={toolNote || (tools.ytDlpDate ? `yt-dlp last updated ${tools.ytDlpDate}` : undefined)}>
             <Button
               disabled={busy}
               icon={busy ? <Spinner size="extra-tiny" /> : undefined}
@@ -923,7 +979,11 @@ const unitKey = (id: string) => `windm-speed-unit-${id}`;
  *  shows is remembered on this PC. One box (owner's pick, design B: docs/plans/speed-unit-b-dark.png): the number with
  *  its arrows, a thin line, then the unit drop-down with ONE plain down arrow (owner, 2026-11-29: never up/down arrows).
  *  `data-speedbox` in global.css draws the light-mode field line around the whole box instead of around each part. */
-function SpeedField({ id, kbps, min, onChange }: { id: string; kbps: number; min: number; onChange: (kbps: number) => void }) {
+/** Shared with the download window's Speed flyout (3.03); `max` is the flyout's.
+ *  T-9 (owner, 2026-12-29): `unitButtons` shows KB/s | MB/s as two buttons side by side (the app's Switcher) instead
+ *  of the drop-down: the Speed flyout is a small window of its own, so a list can't hang outside it (fixes 3.03 and
+ *  phase C grew the window for the list, which left an empty band). Used in every Speed box (flyouts, row menu). */
+export function SpeedField({ id, kbps, min, max, onChange, unitButtons }: { id: string; kbps: number; min: number; max?: number; onChange: (kbps: number) => void; unitButtons?: boolean }) {
   const [unit, setUnitState] = useState<SpeedUnit>(() => {
     try {
       return localStorage.getItem(unitKey(id)) === "mb" ? "mb" : "kb";
@@ -939,25 +999,37 @@ function SpeedField({ id, kbps, min, onChange }: { id: string; kbps: number; min
       /* only a convenience */
     }
   };
-  const MAX = 10_000_000;
+  const MAX = max ?? 10_000_000;
   const mb = unit === "mb";
   const shown = mb ? Math.round((kbps / 1024) * 100) / 100 : kbps;
+  const number = (
+    <NumberField
+      style={{ width: 84, backgroundColor: "transparent" }}
+      aria-label={mb ? "MB/s" : "KB/s"}
+      value={shown}
+      min={mb ? min / 1024 : min}
+      max={mb ? MAX / 1024 : MAX}
+      step={mb ? 0.1 : 1}
+      precision={mb ? 2 : 0}
+      onChange={(_, d) => {
+        const v = d.value ?? numberText(d.displayValue);
+        if (!Number.isFinite(v)) return;
+        onChange(Math.min(MAX, Math.max(min, Math.round(mb ? v * 1024 : v))));
+      }}
+    />
+  );
+  if (unitButtons)
+    return (
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+        <span data-speedbox="" style={{ display: "inline-flex", alignItems: "center", height: 28, borderRadius: 8, backgroundColor: c.field, boxSizing: "border-box" }}>
+          {number}
+        </span>
+        <Switcher<SpeedUnit> label="Unit" items={[{ value: "kb", label: "KB/s" }, { value: "mb", label: "MB/s" }]} value={unit} onChange={setUnit} />
+      </span>
+    );
   return (
     <span data-speedbox="" style={{ display: "inline-flex", alignItems: "center", height: 28, borderRadius: 8, backgroundColor: c.field, boxSizing: "border-box" }}>
-      <NumberField
-        style={{ width: 84, backgroundColor: "transparent" }}
-        aria-label={mb ? "MB/s" : "KB/s"}
-        value={shown}
-        min={mb ? min / 1024 : min}
-        max={mb ? MAX / 1024 : MAX}
-        step={mb ? 0.1 : 1}
-        precision={mb ? 2 : 0}
-        onChange={(_, d) => {
-          const v = d.value ?? Number(d.displayValue);
-          if (!Number.isFinite(v)) return;
-          onChange(Math.min(MAX, Math.max(min, Math.round(mb ? v * 1024 : v))));
-        }}
-      />
+      {number}
       <Select
         chevron="down"
         aria-label="Unit"

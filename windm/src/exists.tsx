@@ -3,6 +3,7 @@
 // Settings → "When a file already exists". Asked in the start window when you press Start download or Download later,
 // or in a window of its own for a browser download that starts with no window (kind "exists").
 import { useState } from "react";
+import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { makeStyles } from "@fluentui/react-components";
 import { api, Existing, Settings } from "./api";
@@ -43,7 +44,7 @@ export function ExistsView({ found, settings, onAnswer, many }: { found: Existin
   return (
     <WindowBody role="dialog" aria-label="File already exists">
       <div className={s.head}>
-        <NameIcon name={found.name} category="other" size={32} />
+        <NameIcon name={found.name} category={found.category ?? "other"} size={32} />
         <span className={s.text}>
           <span className={s.name} title={several ? undefined : found.name}>
             {several ? `${many.count} of ${many.total} files are already there` : found.name}
@@ -98,6 +99,8 @@ export function useExistsCheck(settings: Settings) {
   const decide = async (found: Existing | null | undefined): Promise<ExistsChoice | null> => {
     if (!found) return "rename"; // the name is free: nothing to decide
     const saved = settings.onFileExists;
+    // 6.15: Settings says Skip, so the window closes without a question: the main window says why.
+    if (saved === "skip") emit("windm-skipped", found.name).catch(() => {});
     if (saved === "rename" || saved === "overwrite" || saved === "skip") return saved;
     return new Promise((answer) => setAsking({ found, answer }));
   };
@@ -121,13 +124,22 @@ export function useExistsCheck(settings: Settings) {
  *  is followed without asking. */
 export function useExistsMany(settings?: Settings) {
   const [asking, setAsking] = useState<{ found: Existing[]; total: number; settings: Settings; answer: (c: ExistsChoice | null) => void } | null>(null);
-  const decide = async (found: Existing[], total: number): Promise<ExistsChoice | null> => {
+  const ask = async (found: Existing[], total: number): Promise<ExistsChoice | null> => {
     if (found.length === 0) return "rename";
     // Pages without the settings at hand (SVG grabber) read them now.
     const st = settings ?? (await api.getState()).settings;
     const saved = st.onFileExists;
     if (saved === "rename" || saved === "overwrite" || saved === "skip") return saved;
     return new Promise((answer) => setAsking({ found, total, settings: st, answer }));
+  };
+  const decide = async (found: Existing[], total: number): Promise<ExistsChoice | null> => {
+    const choice = await ask(found, total);
+    // 5.17: every file is already there and is skipped: nothing happens, so the main window says why (6.15's words).
+    if (choice === "skip" && found.length > 0 && found.length >= total) {
+      if (total === 1) emit("windm-skipped", found[0].name).catch(() => {});
+      else emit("windm-skipped-many", total).catch(() => {});
+    }
+    return choice;
   };
   const question = asking && (
     <ExistsView

@@ -1,6 +1,8 @@
 //! Round M2: DASH streams in WinDM's own engine, against a local server. A numbered-template track, a timeline track
 //! and a single-file track are each downloaded and checked byte for byte.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,8 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use windm_core::dash::{download_dash, Want};
-use windm_core::hls::pieces_dir;
-use windm_core::{DownloadOptions, DownloadOutcome, DownloadState};
+use windm_core::{DownloadOptions, DownloadOutcome};
 
 fn bytes(tag: u8, n: usize) -> Vec<u8> {
     (0..n).map(|i| tag.wrapping_add((i % 251) as u8)).collect()
@@ -67,9 +68,13 @@ fn files() -> (HashMap<String, Vec<u8>>, HashMap<&'static str, Vec<u8>>) {
 }
 
 async fn server() -> String {
+    serve(files().0).await
+}
+
+async fn serve(files: HashMap<String, Vec<u8>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let files = Arc::new(files().0);
+    let files = Arc::new(files);
     tokio::spawn(async move {
         loop {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -127,14 +132,11 @@ async fn server() -> String {
     format!("http://{addr}/s/manifest.mpd")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-dash-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-dash-{name}"));
     let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    let _ = std::fs::remove_dir_all(pieces_dir(&p));
-    let _ = std::fs::remove_file(DownloadState::state_path_for(&p));
-    p
+    (dir, p)
 }
 
 #[tokio::test]
@@ -150,7 +152,7 @@ async fn downloads_template_timeline_and_single_file_tracks() {
         ("whole", Want { id: Some("whole".into()), ..Default::default() }),
     ];
     for (id, w) in cases {
-        let out = out_path(&format!("{id}.stream"));
+        let (_dir, out) = out_path(&format!("{id}.stream"));
         let r = download_dash(&reqwest::Client::new(), &url, &w, &out, &opts, CancellationToken::new(), None).await;
         assert_eq!(r.unwrap(), DownloadOutcome::Completed, "{id}");
         assert!(std::fs::read(&out).unwrap() == want[id], "{id}: joined track differs");
@@ -160,7 +162,7 @@ async fn downloads_template_timeline_and_single_file_tracks() {
 #[tokio::test]
 async fn a_redirected_playlist_resolves_pieces_where_it_landed() {
     let url = server().await.replace("/s/", "/r/");
-    let out = out_path("redirected.stream");
+    let (_dir, out) = out_path("redirected.stream");
     let w = Want { id: Some("v360".into()), ..Default::default() };
     let r = download_dash(&reqwest::Client::new(), &url, &w, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
@@ -171,6 +173,46 @@ async fn a_redirected_playlist_resolves_pieces_where_it_landed() {
 async fn a_missing_playlist_is_an_error() {
     let url = server().await;
     let missing = url.replace("manifest.mpd", "missing.mpd");
-    let r = download_dash(&reqwest::Client::new(), &missing, &Want::default(), &out_path("x.stream"), &DownloadOptions::default(), CancellationToken::new(), None).await;
+    let (_dir, out) = out_path("x.stream");
+    let r = download_dash(&reqwest::Client::new(), &missing, &Want::default(), &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert!(r.is_err());
+}
+
+/// An MP4 box: 4-byte length, name, body.
+fn mp4_box(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(name);
+    b.extend_from_slice(body);
+    b
+}
+
+/// A fake BMP picture of `n` bytes ("BM", its size, then pixels).
+fn bmp(n: usize) -> Vec<u8> {
+    let mut b = b"BM".to_vec();
+    b.extend((n as u32).to_le_bytes());
+    b.extend((6..n).map(|i| (i % 200) as u8));
+    b
+}
+
+/// T-15 gap (session 4): a DASH stream whose init and media pieces each hide behind a fake picture (like the HLS case
+/// of T-15) comes out as only the media, piece after piece, the same as a clean stream.
+#[tokio::test]
+async fn t15_dash_pieces_behind_fake_pictures_keep_only_the_media() {
+    let mut f = HashMap::new();
+    f.insert("/s/manifest.mpd".to_string(), MPD.as_bytes().to_vec());
+    let mut clean = mp4_box(b"ftyp", b"iso6avc1");
+    clean.extend(mp4_box(b"moov", &bytes(3, 900)));
+    f.insert("/s/v/v360/init.mp4".into(), [bmp(4000), clean.clone()].concat());
+    for n in 1..=5u8 {
+        let mut piece = mp4_box(b"moof", &bytes(n, 300));
+        piece.extend(mp4_box(b"mdat", &bytes(n + 50, 40_000)));
+        f.insert(format!("/s/v/v360/{n:03}.m4s"), [bmp(2000 + n as usize * 10), piece.clone()].concat());
+        clean.extend(piece);
+    }
+    let url = serve(f).await;
+    let (_dir, out) = out_path("covered.stream");
+    let w = Want { id: Some("v360".into()), ..Default::default() };
+    let r = download_dash(&reqwest::Client::new(), &url, &w, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
+    assert_eq!(r.unwrap(), DownloadOutcome::Completed);
+    assert!(std::fs::read(&out).unwrap() == clean, "only the media is kept");
 }

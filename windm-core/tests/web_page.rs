@@ -1,6 +1,8 @@
 //! FEEDBACK #172 / #175: a server (Google Drive) that answers with a web page where the file should be. The page is
 //! never written into the file, and a download under way keeps its bytes instead of starting over.
 
+mod common;
+
 use windm_core::state::part_path_for;
 use windm_core::{download, DownloadOptions, DownloadState, WindmError, Segment};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,17 +46,17 @@ async fn server(head_page: bool) -> String {
     format!("http://{addr}/film.mkv")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-page-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-page-{name}"));
+    let p = dir.join(name);
+    (dir, p)
 }
 
 #[tokio::test]
 async fn a_page_is_never_written_into_the_file() {
     let url = server(false).await;
-    let out = out_path("film.mkv");
+    let (_dir, out) = out_path("film.mkv");
     let r = download(&reqwest::Client::new(), &url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert!(matches!(r, Err(WindmError::WebPage)), "{r:?}");
     let part = std::fs::read(part_path_for(&out)).unwrap_or_default();
@@ -64,7 +66,7 @@ async fn a_page_is_never_written_into_the_file() {
 #[tokio::test]
 async fn a_download_under_way_keeps_its_bytes_when_a_page_comes() {
     let url = server(true).await;
-    let out = out_path("half.mkv");
+    let (_dir, out) = out_path("half.mkv");
     let half = SIZE / 2;
     windm_core::state::make_work_dir(&out).unwrap();
     let mut data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();

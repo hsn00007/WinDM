@@ -20,9 +20,13 @@ mod net;
 mod queues;
 pub(crate) mod runners;
 mod sessions;
-mod torrents;
+pub(crate) mod torrents;
 
 pub use net::*;
+pub use queues::{QUEUE_NAME_TAKEN, SAME_TIMES};
+/// Rename's answers to what was typed (not errors: not in the Error log, `commands::tasks::engine_words`).
+pub const NO_FILE_NAME: &str = "Type a file name";
+pub const NAME_TAKEN: &str = "A file with that name already exists";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +144,13 @@ pub struct Task {
     /// finished. Until then it downloads under the free "name (1)" and the old file stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<PathBuf>,
+    /// NEXT_CHANGES 22: the video's English transcript is saved next to it as "<name>.txt" when it's done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript: bool,
+    /// T-3 (owner, 2026-12-27 and 2026-12-29): a file of the Site grabber's Download all / Download picked. It never
+    /// shows on the Downloader page (list, counts, filters); its progress and retry are on the Site grabber page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grabber: bool,
 }
 
 /// One connection's piece of a file download, for the download window.
@@ -166,7 +177,9 @@ pub struct Segments {
 #[serde(rename_all = "camelCase")]
 pub struct TaskOptions {
     pub speed_limit_kbps: u64,
-    pub remember_for_site: bool,
+    /// Missing = "Remember for this site" wasn't touched: the site's remembered limit stays (fix 18).
+    #[serde(default)]
+    pub remember_for_site: Option<bool>,
     pub open_when_done: bool,
     pub reveal_when_done: bool,
     pub shutdown_when_done: bool,
@@ -219,6 +232,11 @@ impl Default for Queue {
 }
 
 pub const MAIN_QUEUE: &str = "main";
+
+/// A settings file without `welcomeDone` was written before the welcome card: WinDM was already in use (Q-9).
+fn welcome_done_before() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -337,6 +355,8 @@ pub struct Settings {
     pub music_format: String,
     pub playlist_folder: bool,
     pub cover_tags: bool,
+    /// NEXT_CHANGES 22: the Download video / playlist window's "Also download the transcript", remembered (owner, 2026-12-28).
+    pub video_transcript: bool,
     /// Browser › Send browser downloads to WinDM, Video button on web pages, Sites to skip (synced to the add-on).
     pub browser_takeover: bool,
     pub video_button: bool,
@@ -371,6 +391,11 @@ pub struct Settings {
     /// About › Update automatically (owner, 2026-11-30): new WinDM versions download in the background (on by
     /// default); off = WinDM only says a new version is out (`appupdate.rs`).
     pub app_auto_update: bool,
+    /// Q-9 (owner, 2026-12-28): the welcome card on the empty Downloader page was finished or dismissed. Only a new
+    /// install starts with it off (`Default`); a settings file written before it has none and counts as done, so
+    /// people who already use WinDM never see the card.
+    #[serde(default = "welcome_done_before")]
+    pub welcome_done: bool,
     /// Settings format version for one-time default changes (0 in files
     /// written before v0.8, so the migration below runs once).
     #[serde(default)]
@@ -449,6 +474,7 @@ impl Default for Settings {
             music_format: "mp3".into(),
             playlist_folder: true,
             cover_tags: true,
+            video_transcript: false,
             browser_takeover: true,
             video_button: true,
             skip_sites: Vec::new(),
@@ -470,6 +496,7 @@ impl Default for Settings {
             torrent_peer_limit: 500,
             tools_auto_update: true,
             app_auto_update: true,
+            welcome_done: false,
         }
     }
 }
@@ -491,6 +518,9 @@ pub struct Engine {
     /// an exe being replaced) without waiting for a first-time fetch of another tool under `tools_lock`.
     update_lock: tokio::sync::Mutex<()>,
     queues: Mutex<Vec<Queue>>,
+    /// Names of repeating queues that started again by themselves after the restart, until the main window takes
+    /// them for its toast (row 19).
+    resumed: Mutex<Vec<String>>,
     /// Last minute each queue's start/stop fired ("<queue>:<start|stop>" → "YYYY-MM-DD HH:MM").
     fired: Mutex<HashMap<String, String>>,
     /// Each running file download's own limiter (its download-window limit).
@@ -502,12 +532,15 @@ pub struct Engine {
     /// video link. In memory only, for that video, dropped after 2 hours or
     /// when its download ends.
     yt_cookies: Mutex<HashMap<String, (String, Instant)>>,
+    /// T-1: links whose add-on lookup hit the bot check and was answered NeedsCookies: the add-on is fetching
+    /// youtube.com's cookies for them and asks again with them (`wait_yt_cookies`).
+    yt_cookies_asked: Mutex<HashMap<String, Instant>>,
     /// Browser sessions waiting in a "Download file" window, by its id (not saved).
     pub pending_sessions: Mutex<HashMap<String, windm_core::ipc::BrowserSession>>,
     /// What each small window shows (Download file / Download video), by its id.
     pub window_payloads: Mutex<HashMap<String, serde_json::Value>>,
-    /// Set by "Cancel" on the shut-down / sleep / close countdown.
-    action_cancelled: AtomicBool,
+    /// The shut-down / sleep / close countdowns (Cancel, or a download that starts, stops them).
+    countdowns: queues::Countdowns,
     pub torrents: Arc<crate::torrent::Torrents>,
     /// Browser downloads waiting in the "Download file info" window:
     /// confirm id → (task id, started now) or None when cancelled.
@@ -535,6 +568,14 @@ fn default_true() -> bool {
 /// When "Remove from the list: Right away" was picked (ms); 0 = it was already on when WinDM started.
 static REMOVE_NOW_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where "Right away" counts from: when it was picked, else when WinDM started (fix 6: 0 used to take every finished
+/// download in the list at the next start). The first call, from `Engine::new`, marks the start.
+fn remove_now_since() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = REMOVE_NOW_SINCE.compare_exchange(0, now_ms(), Relaxed, Relaxed);
+    REMOVE_NOW_SINCE.load(Relaxed)
+}
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("WinDM")
 }
@@ -542,6 +583,11 @@ pub fn data_dir() -> PathBuf {
 /// Why a finished file isn't really the download, if it isn't.
 /// Shown while a file starts over because the server has another file now (FEEDBACK #46).
 const CHANGED: &str = "The file changed on the server: starting over";
+
+/// "Waiting for the network… trying again in N s" (FEEDBACK #45).
+fn retry_words(secs: u64) -> String {
+    format!("Waiting for the network… trying again in {secs} s")
+}
 
 /// "Waiting for the network… trying again in N s" (FEEDBACK #45).
 fn is_waiting(stage: &str) -> bool {
@@ -559,12 +605,19 @@ fn remove_part(path: &Path) {
 
 /// A video's work folder: `<folder>\.windm\<id>` (hidden; FEEDBACK #43). A folder from v1.7 (`.windm-<id>`) moves in.
 fn video_work_dir(folder: &Path, id: &str) -> std::io::Result<PathBuf> {
-    let work = windm_core::state::work_dir_in(folder).map_err(std::io::Error::other)?.join(id);
+    let work = windm_core::state::work_dir_for(&folder.join(id)).join(id);
     let old = folder.join(format!(".windm-{id}"));
-    if old.is_dir() && !work.exists() {
-        std::fs::rename(&old, &work)?;
-    }
-    std::fs::create_dir_all(&work)?;
+    // The first thing in the shared hidden folder (I-10: another download may remove it while it's empty).
+    windm_core::state::in_work_dir(&folder.join(id), || {
+        if old.is_dir() && !work.exists() {
+            std::fs::rename(&old, &work)?;
+        }
+        std::fs::create_dir_all(&work)
+    })
+    .map_err(|e| match e {
+        windm_core::WindmError::Io(e) => e, // the file system's own error, as before
+        e => std::io::Error::other(e),
+    })?;
     Ok(work)
 }
 
@@ -572,7 +625,17 @@ fn video_work_dir(folder: &Path, id: &str) -> std::io::Result<PathBuf> {
 fn remove_video_work(folder: &Path, id: &str) {
     let _ = std::fs::remove_dir_all(folder.join(".windm").join(id));
     let _ = std::fs::remove_dir_all(folder.join(format!(".windm-{id}")));
-    let _ = std::fs::remove_dir(folder.join(".windm"));
+    windm_core::state::remove_work_dir_if_empty(&folder.join(id)); // never while another download makes it (I-10)
+}
+
+/// `not_a_file`, for a download that just finished: an empty file is also taken off the disk, so a failed download
+/// leaves nothing behind that counts as saved (5.12; nothing is lost, it has no bytes).
+fn failed_file_check(path: &Path) -> Option<String> {
+    let why = not_a_file(path)?;
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+    Some(why)
 }
 
 fn not_a_file(path: &Path) -> Option<String> {
@@ -695,6 +758,11 @@ pub fn category_of(name: &str) -> &'static str {
 pub const SITE_GRABBER: &str = "Site grabber";
 pub const GIFS_FOLDER: &str = "GIFs & stickers";
 
+/// `WinDM\<type>` for a new download (owner, 2026-12-28: `WinDM\Video`, not `WinDM\Downloader\Video`).
+fn type_dir(root: &Path, category_dir: &str) -> PathBuf {
+    root.join(category_dir)
+}
+
 fn category_folder(category: &str) -> &'static str {
     match category {
         "compressed" => "Compressed",
@@ -750,6 +818,10 @@ impl Engine {
 pub fn open_path(path: &Path, reveal: bool) {
     let path = existing_path(path);
     let path = path.as_path();
+    // Full test N-2: nothing of it is there (folder removed, drive gone): File Explorer would open Documents.
+    if !path.exists() && !path.parent().is_some_and(|d| d.is_dir()) {
+        return;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -767,9 +839,15 @@ pub fn open_path(path: &Path, reveal: bool) {
     }
     #[cfg(not(windows))]
     {
-        let target = if reveal || !path.exists() { path.parent().unwrap_or(path) } else { path };
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(xdg_target(path, reveal)).spawn();
     }
+}
+
+/// What `xdg-open` gets: a file manager can't select a file, so Show in folder opens the file's folder. Fix 4.01: a
+/// folder (a torrent with several files) opens itself, as on Windows, not the folder above it.
+#[cfg(not(windows))]
+fn xdg_target(path: &Path, reveal: bool) -> &Path {
+    if path.is_dir() || (!reveal && path.exists()) { path } else { path.parent().unwrap_or(path) }
 }
 
 impl Engine {
@@ -784,6 +862,7 @@ impl Engine {
         for f in ["history.json", "history.json.bak"] {
             let _ = std::fs::remove_file(data_dir().join(f));
         }
+        remove_now_since(); // "Right away" counts from this start (fix 6)
         let mut settings: Settings = read_json("settings.json").unwrap_or_default();
         // The Frosted theme is gone (owner, 2026-12-20): it becomes Dark.
         if settings.theme == "glass" {
@@ -804,9 +883,11 @@ impl Engine {
             }
             write_json("settings.json", &settings);
         }
-        let settings_for_queues = settings.clone();
+        let (queues, resume_queues) = Self::load_queues(&settings);
         set_proxy(&settings);
         let mut tasks: Vec<Task> = read_json("tasks.json").unwrap_or_default();
+        // 4.09 (owner, 2026-12-28): a link that never showed its files isn't added; rows of the earlier build go.
+        tasks.retain(|t| !torrents::is_old_unshared_row(t));
         // A download started behind a Download file / video window that was never answered (WinDM quit first):
         // nobody confirmed it, so it goes, with its part file.
         tasks.retain(|t| {
@@ -819,10 +900,13 @@ impl Engine {
             }
             !t.hidden
         });
+        drop_finished_grabber_files(&mut tasks);
         for t in &mut tasks {
             t.speed = 0.0;
             t.up_speed = 0.0;
             if t.kind == Kind::Torrent {
+                // Nothing is connected yet after a restart (fix 4.06).
+                torrent_at_rest(t);
                 // Same rule as files: unfinished downloads come back paused;
                 // seeding continues until the user stops it.
                 if matches!(t.status, Status::Downloading | Status::Queued) {
@@ -856,13 +940,15 @@ impl Engine {
             tools_lock: tokio::sync::Mutex::new(()),
             tool_waiters: Mutex::new(Vec::new()),
             update_lock: tokio::sync::Mutex::new(()),
-            queues: Mutex::new(Self::load_queues(&settings_for_queues)),
+            queues: Mutex::new(queues),
+            resumed: Mutex::new(Vec::new()),
             fired: Mutex::new(HashMap::new()),
-            action_cancelled: AtomicBool::new(false),
+            countdowns: queues::Countdowns::default(),
             task_limiters: Mutex::new(HashMap::new()),
             logins: Mutex::new(HashMap::new()),
             video_shares: Mutex::new(HashMap::new()),
             yt_cookies: Mutex::new(HashMap::new()),
+            yt_cookies_asked: Mutex::new(HashMap::new()),
             pending_sessions: Mutex::new(HashMap::new()),
             window_payloads: Mutex::new(HashMap::new()),
             confirms: Mutex::new(HashMap::new()),
@@ -875,6 +961,7 @@ impl Engine {
         tauri::async_runtime::spawn(async move { tor.torrent_loop().await });
         engine.apply_limits();
         engine.ensure_folders();
+        engine.resume_queues(resume_queues);
         let sched = engine.clone();
         tauri::async_runtime::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -892,7 +979,7 @@ impl Engine {
                 // Missing tools are fetched in the background right after install, so the first video doesn't wait
                 // for ~260 MB (owner, 2026-12-01: "C: fetch after install"). A failed fetch is tried again next hour
                 // or by the first video; it continues where it stopped (`tools::fetch`).
-                if cfg!(windows) {
+                if crate::tools::MANAGED {
                     let all = [crate::tools::Tool::YtDlp, crate::tools::Tool::Deno, crate::tools::Tool::Ffmpeg];
                     if let Err(e) = updater.ensure_tools(&all, None).await {
                         tracing::warn!("background video tools fetch: {e}");
@@ -900,7 +987,7 @@ impl Engine {
                 }
                 let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                 let s = updater.settings();
-                if !cfg!(windows) || !s.tools_auto_update {
+                if !crate::tools::MANAGED || !s.tools_auto_update {
                     continue;
                 }
                 // Not while a video downloads: Windows can't replace a running yt-dlp.exe / deno.exe, and a failed
@@ -924,6 +1011,9 @@ impl Engine {
             let mut half = false;
             // What the windows already have, so each tick sends only the rows that changed (launch review M6).
             let mut sent: Vec<(String, serde_json::Value)> = Vec::new();
+            // Each download's "downloaded" count at the last second (S-18: data used counts bytes, not speeds). What
+            // the list already has when WinDM starts was counted before.
+            let mut seen_bytes: Option<HashMap<String, u64>> = None;
             loop {
                 interval.tick().await;
                 half = !half;
@@ -931,7 +1021,21 @@ impl Engine {
                     // once a second: the speed panel's numbers
                     ticker.apply_limits();
                     let (down, up) = ticker.total_speed();
-                    let save = ticker.stats.locked().tick(now_ms(), down, up);
+                    // Torrents keep counting by their speed: their count can jump when a torrent's files are checked
+                    // again (S-34). Upload is a torrent's only.
+                    let (files, torrent_down): (Vec<(String, u64)>, f64) = {
+                        let tasks = ticker.tasks.locked();
+                        let files = tasks.iter().filter(|t| t.kind != Kind::Torrent).map(|t| (t.id.clone(), t.downloaded)).collect();
+                        (files, tasks.iter().filter(|t| t.kind == Kind::Torrent && t.status == Status::Downloading).map(|t| t.speed).sum())
+                    };
+                    let got = match seen_bytes.as_mut() {
+                        Some(seen) => crate::stats::new_bytes(seen, files),
+                        None => {
+                            seen_bytes = Some(files.into_iter().collect());
+                            0
+                        }
+                    };
+                    let save = ticker.stats.locked().tick(now_ms(), down, up, (got as f64 + torrent_down, up));
                     if save {
                         ticker.stats.locked().save(&data_dir().join("stats.json"));
                     }
@@ -960,11 +1064,25 @@ impl Engine {
     /// Where the Site grabber saves, created (owner, 2026-11-28): WinDM\Site grabber\<site> for page links, pages and
     /// SVGs; WinDM\Site grabber\GIFs & stickers\<site> for GIFs and stickers.
     pub fn grab_folder(&self, kind: &str, site: &str) -> PathBuf {
+        self.grab_page_folder(kind, site, None)
+    }
+
+    /// T-4 (owner, 2026-12-29): one folder per grabbed page, WinDM\Site grabber\<site>\<page> (`site::page_folder`),
+    /// so a second page of a site never meets the first one's files. `page` is the page's address or a page folder's
+    /// name; None (or GIFs,
+    /// which come from the add-on, not a page) = the site's folder as before.
+    pub fn grab_page_folder(&self, kind: &str, site: &str, page: Option<&str>) -> PathBuf {
         let site: String = site.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
         let site = site.trim().trim_start_matches("www.").to_string();
         let site = if site.is_empty() { "other".to_string() } else { site };
         let base = self.windm_root().join(SITE_GRABBER);
-        let dir = if matches!(kind, "GIFs" | "GIFs & Stickers") { base.join(GIFS_FOLDER).join(site) } else { base.join(site) };
+        let dir = match page.filter(|p| !p.trim().is_empty()) {
+            _ if matches!(kind, "GIFs" | "GIFs & Stickers") => base.join(GIFS_FOLDER).join(site),
+            // A page's address, or the name of a page folder already there (a saved page's own view).
+            Some(page) if page.contains("://") => base.join(site).join(crate::site::page_folder(page)),
+            Some(page) => base.join(site).join(crate::site::page_name(page)),
+            None => base.join(site),
+        };
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -994,6 +1112,7 @@ impl Engine {
             })
             .sum();
         let dir = self.settings().download_dir;
+        out.limit_kbps = Self::limits_kbps(&self.settings()).0;
         out.free_space = crate::stats::free_space(&dir);
         out.download_dir = dir.display().to_string();
         out
@@ -1076,6 +1195,8 @@ impl Engine {
     }
 
     pub fn set_settings(self: &Arc<Self>, mut s: Settings) {
+        s.proxy_url = keep_good_proxy_url(&self.settings().proxy_url, std::mem::take(&mut s.proxy_url)); // fix 14
+        s.download_dir = keep_good_download_dir(&self.settings().download_dir, std::mem::take(&mut s.download_dir)); // 6.03
         s.connections = s.connections.clamp(1, 32);
         s.connections_per_server = s.connections_per_server.clamp(1, 64);
         self.servers.set_default(s.connections_per_server);
@@ -1120,7 +1241,7 @@ impl Engine {
             "week" => 7 * 24 * 3600 * 1000,
             _ => return,
         };
-        let since = if mode == "now" { REMOVE_NOW_SINCE.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        let since = if mode == "now" { remove_now_since() } else { 0 };
         let now = now_ms();
         let old: Vec<String> = self
             .tasks()
@@ -1190,12 +1311,13 @@ impl Engine {
     }
 
     /// The owner's folder layout, made at start and whenever the download folder changes, and kept even when empty:
-    /// WinDM\Downloader\{Video, Music, Documents, Compressed, Programs, Images, Other}, WinDM\Torrents,
-    /// WinDM\Site grabber (+ GIFs & stickers).
+    /// WinDM\{Video, Music, Compressed, Programs, Documents, Images, Other}, WinDM\Torrents, WinDM\Site grabber
+    /// (+ GIFs & stickers). No Downloader level since 2026-12-28 (owner); files already in WinDM\Downloader\… stay
+    /// there and keep working (each download keeps its own path), and that folder isn't made any more.
     pub fn ensure_folders(&self) {
         let root = self.windm_root();
-        for c in ["Video", "Music", "Documents", "Compressed", "Programs", "Images", "Other"] {
-            let _ = std::fs::create_dir_all(root.join("Downloader").join(c));
+        for c in ["Video", "Music", "Compressed", "Programs", "Documents", "Images", "Other"] {
+            let _ = std::fs::create_dir_all(root.join(c));
         }
         let _ = std::fs::create_dir_all(root.join("Torrents"));
         let _ = std::fs::create_dir_all(root.join(SITE_GRABBER).join(GIFS_FOLDER));
@@ -1239,11 +1361,10 @@ impl Engine {
     /// added if the name is already taken on disk or by another task.
     /// The default folder for a new download: the download folder, plus a
     /// subfolder by type, site or date when Settings says so.
-    /// Always by type since 2026-11-28 (owner: the "Sort into folders" setting is gone): WinDM\Downloader\<type>,
-    /// torrents in WinDM\Torrents.
+    /// Always by type since 2026-11-28 (owner: the "Sort into folders" setting is gone): WinDM\<type> (owner,
+    /// 2026-12-28: no Downloader level), torrents in WinDM\Torrents.
     pub fn sorted_dir(&self, category_dir: &str, _url: &str) -> PathBuf {
-        let root = self.windm_root();
-        if category_dir == "Torrents" { root.join("Torrents") } else { root.join("Downloader").join(category_dir) }
+        type_dir(&self.windm_root(), category_dir)
     }
 
     /// A new file download's name already in its folder (pop-ups plan part 4): (that file, the free "name (1)" one).
@@ -1258,7 +1379,7 @@ impl Engine {
         let (url, file_name) = crate::site::gif_version(url, file_name);
         let name = windm_core::ipc::clean_file_name(&file_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| windm_core::guess_filename(&url)));
         let dir = directory.clone().unwrap_or_else(|| self.sorted_dir(category_folder(category_of(&name)), &url));
-        let exact = dir.join(&name);
+        let exact = dir.join(windm_core::ipc::fit_name(&dir, &name, 0));
         let busy = self.tasks.locked().iter().any(|t| t.path == exact && (t.status != Status::Completed || Some(t.id.as_str()) == except));
         if !exact.is_file() || busy {
             return None;
@@ -1286,22 +1407,18 @@ impl Engine {
         let tasks = self.tasks.locked();
         let own = |p: &Path| except.is_some_and(|id| tasks.iter().any(|t| t.id == id && t.path == p));
         let taken = |p: &Path| !own(p) && (p.exists() || tasks.iter().any(|t| t.path == p));
-        let mut path = dir.join(file_name);
-        let (stem, ext) = {
-            let p = Path::new(file_name);
-            (
-                p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file_name.to_string()),
-                p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default(),
-            )
-        };
+        // T-16 (b): a name too long for the folder on Windows is shortened (its ending kept), " (n)" fits after it.
+        let mut path = dir.join(windm_core::ipc::fit_name(&dir, file_name, 0));
         let mut n = 1;
         while taken(&path) {
-            path = dir.join(format!("{stem} ({n}){ext}"));
+            let room = format!(" ({n})").len();
+            path = dir.join(windm_core::ipc::numbered_name(&windm_core::ipc::fit_name(&dir, file_name, room), n));
             n += 1;
         }
         path
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         self: &Arc<Self>,
         url: String,
@@ -1311,6 +1428,22 @@ impl Engine {
         start: bool,
         queue: Option<String>,
         checksum: Option<String>,
+    ) -> Task {
+        self.add_marked(url, file_name, directory, connections, start, queue, checksum, false)
+    }
+
+    /// `add`, with T-3's Site grabber mark (`grabber`): set before the download is scheduled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_marked(
+        self: &Arc<Self>,
+        url: String,
+        file_name: Option<String>,
+        directory: Option<PathBuf>,
+        connections: Option<usize>,
+        start: bool,
+        queue: Option<String>,
+        checksum: Option<String>,
+        grabber: bool,
     ) -> Task {
         // A Giphy WebP is saved as its GIF version, whichever way it arrives (GIF button, browser download, pasted
         // link), so Copy pastes a moving GIF in chat apps (v1.8 test #78, FEEDBACK #99).
@@ -1363,6 +1496,8 @@ impl Engine {
             song: None,
             video_name: None,
             replaces: None,
+            transcript: false,
+            grabber,
         };
         if let Some(login) = link_login {
             self.logins.locked().insert(task.id.clone(), login);
@@ -1371,6 +1506,7 @@ impl Engine {
         self.save();
         self.schedule();
         if start {
+            self.download_started();
             self.limit_check(&task.id);
         }
         task
@@ -1473,12 +1609,15 @@ impl Engine {
             song: extras.song,
             video_name,
             replaces,
+            transcript: extras.transcript,
+            grabber: false,
         };
         self.keep_page_session(&task);
         self.tasks.locked().push(task.clone());
         self.save();
         self.schedule();
         if start {
+            self.download_started();
             self.limit_check(&task.id);
         }
         task
@@ -1496,12 +1635,37 @@ impl Engine {
     }
 
     /// Shows "Waiting for the network… trying again in N s" while a dropped connection is retried (FEEDBACK #45).
+    /// Q-4 (owner, 2026-12-28): N counts down once a second until the next try; it stops as soon as the row says
+    /// anything else (the download went on, was paused, or a newer wait began).
     fn wait_hook(self: &Arc<Self>, id: &str) -> windm_core::OnWait {
         let (engine, id) = (self.clone(), id.to_string());
         windm_core::OnWait(Arc::new(move |d: Duration| {
+            let start = std::time::Instant::now();
+            let mut shown = retry_words(d.as_secs().max(1));
             engine.update(&id, |t| {
                 t.speed = 0.0;
-                t.stage = Some(format!("Waiting for the network… trying again in {} s", d.as_secs().max(1)));
+                t.stage = Some(shown.clone());
+            });
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let left = d.saturating_sub(start.elapsed()).as_secs_f64().ceil() as u64;
+                if left == 0 {
+                    break;
+                }
+                let next = retry_words(left);
+                let still = engine.tasks.locked().iter().any(|t| t.id == id && t.stage.as_deref() == Some(shown.as_str()));
+                if !still {
+                    break;
+                }
+                if next != shown {
+                    engine.update(&id, |t| {
+                        if t.stage.as_deref() == Some(shown.as_str()) {
+                            t.stage = Some(next.clone());
+                        }
+                    });
+                    shown = next;
+                }
             });
         }))
     }
@@ -1523,7 +1687,7 @@ impl Engine {
         let s = self.settings();
         // Another video still running holds yt-dlp.exe, so it can't be replaced now: the last of them to fail updates
         // (the day is only used up by an update that ran, review v1.9.19).
-        if !cfg!(windows) || !s.tools_auto_update || s.ytdlp_fix_updated == today || crate::tools::exe(crate::tools::Tool::YtDlp).is_none() || self.videos_running(Some(id)) {
+        if !crate::tools::MANAGED || !s.tools_auto_update || s.ytdlp_fix_updated == today || crate::tools::exe(crate::tools::Tool::YtDlp).is_none() || self.videos_running(Some(id)) {
             return false;
         }
         let ok = crate::media::update_ytdlp().await.is_ok();
@@ -1631,6 +1795,7 @@ impl Engine {
                     t.status = Status::Queued;
                     t.error = None;
                 });
+                self.download_started();
                 self.save();
                 self.schedule();
                 return;
@@ -1641,6 +1806,7 @@ impl Engine {
                     t.status = status;
                     t.error = None;
                 });
+                self.download_started();
                 self.save();
                 if status == Status::Downloading {
                     let engine = self.clone();
@@ -1650,13 +1816,19 @@ impl Engine {
             return;
         }
         let mut tasks = self.tasks.locked();
+        let mut resumed = false;
         if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
             if matches!(t.status, Status::Paused | Status::Failed) {
+                runners::note_failed_join(t);
                 t.status = Status::Queued;
                 t.error = None;
+                resumed = true;
             }
         }
         drop(tasks);
+        if resumed {
+            self.download_started();
+        }
         self.save();
         self.schedule();
     }
@@ -1665,7 +1837,7 @@ impl Engine {
     pub fn rename_task(&self, id: &str, name: &str) -> Result<(), String> {
         let clean: String = name.trim().chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
         if clean.is_empty() || clean == "." || clean == ".." {
-            return Err("Type a file name".into());
+            return Err(NO_FILE_NAME.into());
         }
         let t = self.task(id).ok_or("Download not found")?;
         if t.status != Status::Completed {
@@ -1673,7 +1845,7 @@ impl Engine {
         }
         let to = t.path.parent().ok_or("No folder")?.join(&clean);
         if to.exists() {
-            return Err("A file with that name already exists".into());
+            return Err(NAME_TAKEN.into());
         }
         std::fs::rename(&t.path, &to).map_err(|e| e.to_string())?;
         self.update(id, |t| {
@@ -1694,8 +1866,7 @@ impl Engine {
             };
             self.update(id, |t| {
                 t.status = new;
-                t.speed = 0.0;
-                t.up_speed = 0.0;
+                torrent_at_rest(t);
                 t.stage = None; // "Finding peers" stayed on a stopped torrent
             });
             self.save();
@@ -1799,13 +1970,29 @@ impl Engine {
 
     // ------------------------------------------------------------ queues
 
+    /// NEXT_CHANGES 22: the Download video window's "Also download the transcript" for a video that already started
+    /// hidden at the page's pick. One that has finished meanwhile gets its transcript now.
+    pub fn set_transcript(self: &Arc<Self>, id: &str, on: bool) {
+        self.update(id, |t| t.transcript = on);
+        if let Some(t) = self.task(id).filter(|t| on && t.kind == Kind::Video && t.status == Status::Completed) {
+            let engine = self.clone();
+            let id = id.to_string();
+            tauri::async_runtime::spawn(async move {
+                let cookies = engine.yt_cookies_for(&t.url).or_else(|| engine.restore_page_session(&t));
+                engine.save_transcript_for(&id, cookies.as_deref(), &CancellationToken::new()).await;
+            });
+        }
+    }
+
     /// Give a stopped download a new address (an expired or moved link). The
     /// downloaded part is kept when the server still has the same file.
     pub fn set_url(&self, id: &str, url: &str) -> Result<(), String> {
         let task = self.task(id).ok_or("Download not found")?;
         if matches!(task.status, Status::Downloading | Status::Queued) {
-            return Err("Pause the download first".into());
+            return Err("Stop the download first".into());
         }
+        // Fix 3.07: "x" was saved and Resume then failed with "network error".
+        crate::links::check_file_link(url)?;
         if let Ok(Some(mut state)) = DownloadState::load(&task.path) {
             state.url = url.to_string();
             state.save().map_err(|e| e.to_string())?;
@@ -1840,15 +2027,265 @@ fn saved_progress(path: &std::path::Path) -> Option<(u64, Option<u64>)> {
     DownloadState::load(path).ok().flatten().map(|s| (s.total_downloaded(), s.total_size))
 }
 
+/// Settings sent by a window (fix 17): a decimal in a whole-number field rounds, and a value that still can't be used
+/// keeps the old one; the other settings save either way (before, one decimal made every save fail).
+pub fn settings_from_json(v: serde_json::Value, current: &Settings) -> Settings {
+    if let Ok(s) = serde_json::from_value::<Settings>(v.clone()) {
+        return s;
+    }
+    let (Some(sent), Ok(mut base)) = (v.as_object(), serde_json::to_value(current)) else {
+        return current.clone();
+    };
+    for (key, value) in sent {
+        let rounded = value.as_f64().filter(|f| f.fract() != 0.0).map(|f| {
+            let f = f.round();
+            if f >= 0.0 { serde_json::json!(f as u64) } else { serde_json::json!(f as i64) }
+        });
+        for candidate in std::iter::once(value.clone()).chain(rounded) {
+            let mut next = base.clone();
+            next[key.as_str()] = candidate;
+            if serde_json::from_value::<Settings>(next.clone()).is_ok() {
+                base = next;
+                break;
+            }
+        }
+    }
+    serde_json::from_value(base).unwrap_or_else(|_| current.clone())
+}
+
+/// Why WinDM can't save downloads in `dir`, or None (6.03).
+/// It makes WinDM's own folder in it (as saving it does) and writes a small file there, then removes the file.
+pub fn download_dir_problem(dir: &Path) -> Option<String> {
+    if dir.as_os_str().to_string_lossy().trim().is_empty() {
+        return Some("Type a folder, or pick one with Browse.".into());
+    }
+    if !dir.is_absolute() {
+        return Some("Type the folder's whole path, or pick one with Browse.".into());
+    }
+    folder_problem(&dir.join("WinDM"))
+}
+
+/// Why WinDM can't save files in `dir` (a whole path), or None: it makes the folder and writes a small file there,
+/// then removes the file (6.03; also the Site grabber's Save to, 5.13).
+pub fn folder_problem(dir: &Path) -> Option<String> {
+    let probe = dir.join(".windm-write-check");
+    let tried = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&probe, b""));
+    let _ = std::fs::remove_file(&probe);
+    tried.err().map(|e| format!("WinDM can't save files in this folder: {e}"))
+}
+
+/// A torrent that isn't running has no speeds and no peers. Stop, an error and a restart clear them (fix 4.06: the
+/// list kept a stopped torrent's last Seeds and Peers, also after a restart, while its panel said 0).
+pub(super) fn torrent_at_rest(t: &mut Task) {
+    t.speed = 0.0;
+    t.up_speed = 0.0;
+    t.peers = None;
+    t.seeds = None;
+    t.peers_seen = None;
+}
+
+/// The download folder to save: a changed one only when WinDM can save files there (6.03, like the proxy in fix 14).
+fn keep_good_download_dir(old: &Path, new: PathBuf) -> PathBuf {
+    if new != old && download_dir_problem(&new).is_some() { old.to_path_buf() } else { new }
+}
+
+/// T-3: the Site grabber's finished files leave WinDM's list at the next start (nothing shows them any more); the files
+/// stay on the PC. Unfinished and failed ones stay, so they can still be resumed or retried on the Site grabber page.
+fn drop_finished_grabber_files(tasks: &mut Vec<Task>) {
+    tasks.retain(|t| !(t.grabber && t.status == Status::Completed));
+}
+
+#[cfg(test)]
+mod grabber_mark_tests {
+    use super::*;
+
+    fn row(id: &str, status: &str, grabber: Option<bool>) -> serde_json::Value {
+        let mut v = serde_json::json!({ "id": id, "url": "https://example.com/a.png", "fileName": "a.png", "path": "a.png", "category": "images",
+            "status": status, "downloaded": 0, "total": null, "error": null, "connections": 1, "addedAt": 1, "completedAt": null });
+        if let Some(g) = grabber {
+            v["grabber"] = g.into();
+        }
+        v
+    }
+
+    /// T-3: the Site grabber's mark is kept across restarts; downloads saved before it existed are no grabber files.
+    #[test]
+    fn t_3_the_grabber_mark_is_kept_and_old_rows_have_none() {
+        let old: Task = serde_json::from_value(row("old", "paused", None)).unwrap();
+        assert!(!old.grabber);
+        assert!(serde_json::to_value(&old).unwrap().get("grabber").is_none(), "nothing new written for normal downloads");
+        let marked: Task = serde_json::from_value(row("g", "paused", Some(true))).unwrap();
+        let again: Task = serde_json::from_value(serde_json::to_value(&marked).unwrap()).unwrap();
+        assert!(again.grabber);
+    }
+
+    /// T-3: at the next start finished grabber files leave the list; unfinished / failed ones and every normal download stay.
+    #[test]
+    fn t_3_finished_grabber_files_leave_the_list_at_start() {
+        let mut tasks: Vec<Task> = [("a", "completed", Some(true)), ("b", "failed", Some(true)), ("c", "paused", Some(true)), ("d", "completed", None)]
+            .into_iter()
+            .map(|(id, st, g)| serde_json::from_value(row(id, st, g)).unwrap())
+            .collect();
+        drop_finished_grabber_files(&mut tasks);
+        assert_eq!(tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["b", "c", "d"]);
+    }
+}
+
+#[cfg(test)]
+mod empty_file_tests {
+    use super::failed_file_check;
+
+    /// 5.12: a site that sends an empty (0-byte) file: the download fails, and the empty file stayed in the folder,
+    /// where the Site grabber counted it as saved.
+    #[tokio::test]
+    async fn fix_5_12_a_failed_empty_file_is_not_left_in_the_folder() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/empty.png", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut s = s;
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let dir = crate::test_dir::TempDir::new("windm-5-12");
+        let path = dir.join("empty.png");
+        let client = reqwest::Client::new();
+        let opts = windm_core::DownloadOptions::default();
+        let done = windm_core::download(&client, &url, &path, &opts, tokio_util::sync::CancellationToken::new(), None).await.unwrap();
+        assert!(matches!(done, windm_core::DownloadOutcome::Completed));
+        assert!(path.is_file(), "the download core wrote the empty file");
+        assert!(failed_file_check(&path).is_some_and(|w| w.contains("empty file")), "an empty file still fails");
+        assert!(!path.exists(), "the failed empty file stayed in the folder");
+        // A file with bytes that fails (a web page) is left as it is.
+        let page = dir.join("page.zip");
+        std::fs::write(&page, "<html><body>sign in</body></html>").unwrap();
+        assert!(failed_file_check(&page).is_some());
+        assert!(page.is_file());
+        // A good file passes and stays.
+        let good = dir.join("good.bin");
+        std::fs::write(&good, [1u8, 2, 3]).unwrap();
+        assert_eq!(failed_file_check(&good), None);
+        assert!(good.is_file());
+    }
+}
+
+#[cfg(test)]
+mod download_dir_tests {
+    use super::{download_dir_problem, keep_good_download_dir};
+    use std::path::{Path, PathBuf};
+
+    /// 6.03: an empty folder, one that isn't a whole path, or one WinDM can't write to was taken without a word, and
+    /// every download then failed.
+    #[test]
+    fn fix_6_03_a_folder_windm_cant_save_in_is_refused() {
+        let dir = crate::test_dir::TempDir::new("windm-6-03");
+        let base = dir.to_path_buf();
+        let file = base.join("a file, not a folder");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(download_dir_problem(Path::new("")).is_some(), "empty");
+        assert!(download_dir_problem(Path::new("no such <>|")).is_some(), "not a whole path");
+        assert!(download_dir_problem(&file.join("below")).is_some(), "can't be made: a file is in the way");
+        // A good folder, also one that is made now, is fine; nothing of the check is left in it.
+        let new = base.join("new folder");
+        assert_eq!(download_dir_problem(&new), None);
+        assert_eq!(std::fs::read_dir(new.join("WinDM")).unwrap().count(), 0);
+        // Saving: a changed bad folder keeps the old one; a good or unchanged one is taken.
+        assert_eq!(keep_good_download_dir(&base, PathBuf::new()), base);
+        assert_eq!(keep_good_download_dir(&base, file.join("below")), base);
+        assert_eq!(keep_good_download_dir(&base, new.clone()), new);
+    }
+}
+
+#[cfg(test)]
+mod settings_json_tests {
+    use super::{settings_from_json, Settings};
+
+    fn sent(change: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        for (k, x) in change.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    /// Q-9: a new install shows the welcome card; a settings file from before the card (no `welcomeDone`) doesn't.
+    #[test]
+    fn q9_welcome_card_only_on_a_new_install() {
+        assert!(!Settings::default().welcome_done, "new install");
+        let old: Settings = serde_json::from_value(serde_json::json!({ "connections": 8 })).unwrap();
+        assert!(old.welcome_done, "settings written before the card");
+        let saved: Settings = serde_json::from_value(serde_json::json!({ "welcomeDone": false })).unwrap();
+        assert!(!saved.welcome_done, "a new install's own file keeps it off until the card is done");
+    }
+
+    /// Fix 17: a decimal in a whole-number field (here 3.5 downloads at once) rounds, and the rest still saves.
+    #[test]
+    fn fix_17_a_decimal_rounds_and_the_other_settings_still_save() {
+        let s = settings_from_json(sent(serde_json::json!({ "maxConcurrent": 3.5, "retryMinutes": 2.4, "theme": "light" })), &Settings::default());
+        assert_eq!(s.theme, "light", "one decimal stopped every other setting from saving");
+        assert_eq!(s.max_concurrent, 4);
+        assert_eq!(s.retry_minutes, 2);
+    }
+
+    /// Fix 17: a value that can't be used at all keeps the old one; the others save.
+    #[test]
+    fn fix_17_one_bad_setting_never_blocks_the_others() {
+        let old = Settings::default();
+        let s = settings_from_json(sent(serde_json::json!({ "connections": "lots", "torrentPort": -5, "rpcPort": 70000.2, "speedLimitKbps": 512 })), &old);
+        assert_eq!(s.speed_limit_kbps, 512);
+        assert_eq!(s.connections, old.connections);
+        assert_eq!(s.torrent_port, old.torrent_port);
+        assert_eq!(s.rpc_port, old.rpc_port);
+    }
+
+    /// Decimals stay where a setting has them (seed ratio).
+    #[test]
+    fn fix_17_decimal_settings_keep_their_decimals() {
+        let s = settings_from_json(sent(serde_json::json!({ "seedRatio": 1.5 })), &Settings::default());
+        assert_eq!(s.seed_ratio, 1.5);
+    }
+}
+
+#[cfg(test)]
+mod torrent_rest_tests {
+    /// 4.06: a stopped torrent kept its last Seeds and Peers in the list (63, 2 (1280)), also after a restart.
+    #[test]
+    fn fix_4_06_a_stopped_torrent_has_no_seeds_or_peers() {
+        let mut t: super::Task = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "torrent", "url": "magnet:?xt=urn:btih:00", "fileName": "x", "path": "x", "category": "torrent",
+            "status": "paused", "downloaded": 1, "speed": 5.0, "upSpeed": 3.0, "error": null, "connections": 0, "addedAt": 0,
+            "peers": 2, "seeds": 63, "peersSeen": 1280, "replaces": null
+        }))
+        .unwrap();
+        super::torrent_at_rest(&mut t);
+        assert_eq!((t.seeds, t.peers, t.peers_seen), (None, None, None));
+        assert_eq!((t.speed, t.up_speed), (0.0, 0.0));
+        assert_eq!(t.downloaded, 1, "progress stays");
+    }
+}
+
+#[cfg(test)]
+mod remove_now_tests {
+    /// Fix 6: with "Remove from the list: Right away" already on, a restart must not empty the finished list:
+    /// "Right away" counts from when WinDM started.
+    #[test]
+    fn fix_6_right_away_counts_from_the_start_not_from_ever() {
+        let before = super::now_ms();
+        let since = super::remove_now_since();
+        assert!(since >= before, "downloads that finished before this start would leave the list (since = {since})");
+        assert_eq!(super::remove_now_since(), since, "the start moment stays the same");
+    }
+}
+
 #[cfg(test)]
 mod save_tests {
     use super::{read_json_in, write_bytes_in};
 
-    fn dir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("windm-save-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn dir(name: &str) -> crate::test_dir::TempDir {
+        crate::test_dir::TempDir::new(&format!("windm-save-{name}"))
     }
 
     #[test]
@@ -1887,9 +2324,7 @@ mod reopen_tests {
 
     #[test]
     fn an_unfinished_download_shows_its_saved_bytes_after_a_crash() {
-        let d = std::env::temp_dir().join(format!("windm-reopen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::test_dir::TempDir::new("windm-reopen");
         let path = d.join("big.bin");
         assert_eq!(saved_progress(&path), None); // no checkpoint: nothing to show
         let seg = |index, start, end, downloaded| Segment { index, start, end, downloaded, finished: false };
@@ -1906,5 +2341,41 @@ mod reopen_tests {
         .save()
         .unwrap();
         assert_eq!(saved_progress(&path), Some((750, Some(2000))));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod xdg_open_tests {
+    use super::xdg_target;
+
+    /// Fix 4.01: Show in folder / Open folder on a download that is a folder (a torrent with several files) opens that
+    /// folder, not its parent; on a file, its folder; Open on a file, the file. Only the decision: nothing opens.
+    #[test]
+    fn fix_4_01_a_folder_opens_itself() {
+        let d = crate::test_dir::TempDir::new("windm-fix401");
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let file = out.join("a.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(xdg_target(&out, true), out.as_path(), "Show in folder on a folder");
+        assert_eq!(xdg_target(&out, false), out.as_path(), "Open on a folder");
+        assert_eq!(xdg_target(&file, true), out.as_path(), "Show in folder on a file");
+        assert_eq!(xdg_target(&file, false), file.as_path(), "Open on a file");
+        assert_eq!(xdg_target(&out.join("gone.bin"), false), out.as_path(), "a file that isn't there: its folder");
+    }
+}
+
+#[cfg(test)]
+mod folder_layout_tests {
+    /// Owner, 2026-12-28: new downloads go to WinDM\<type>, no Downloader level (same on Windows and Linux).
+    #[test]
+    fn new_downloads_go_to_windm_type_without_a_downloader_level() {
+        let root = std::path::Path::new("D").join("WinDM");
+        for c in ["Video", "Music", "Compressed", "Programs", "Documents", "Images", "Other", "Torrents"] {
+            assert_eq!(super::type_dir(&root, c), root.join(c));
+        }
+        assert_eq!(super::type_dir(&root, super::category_folder("video")), root.join("Video"));
+        assert_eq!(super::type_dir(&root, super::category_folder("nothing known")), root.join("Other"));
+        assert!(!super::type_dir(&root, "Video").to_string_lossy().contains("Downloader"));
     }
 }

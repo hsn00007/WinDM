@@ -1,6 +1,8 @@
 //! Round M1: HLS streams in WinDM's own engine, against a local stream server. Pieces (some AES-128 encrypted, one
 //! with a byte range) are joined in order; a paused download continues with only the pieces it doesn't have.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -116,19 +118,17 @@ fn expected() -> Vec<u8> {
     (0..PIECES).flat_map(plain).collect()
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-hls-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-hls-{name}"));
     let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    let _ = std::fs::remove_dir_all(pieces_dir(&p));
-    p
+    (dir, p)
 }
 
 #[tokio::test]
 async fn downloads_decrypts_and_joins_a_stream_from_its_master_list() {
     let (base, _) = server().await;
-    let out = out_path("master.ts");
+    let (_dir, out) = out_path("master.ts");
     let opts = DownloadOptions { max_connections: 4, ..Default::default() };
     let r = download_hls(&reqwest::Client::new(), &format!("{base}/master.m3u8"), &out, &opts, CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
@@ -139,7 +139,7 @@ async fn downloads_decrypts_and_joins_a_stream_from_its_master_list() {
 #[tokio::test]
 async fn a_paused_stream_continues_with_the_pieces_it_lacks() {
     let (base, gets) = server().await;
-    let out = out_path("resume.ts");
+    let (_dir, out) = out_path("resume.ts");
     let url = format!("{base}/v/index.m3u8");
     let opts = DownloadOptions { max_connections: 2, ..Default::default() };
     let cancel = CancellationToken::new();

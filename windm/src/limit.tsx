@@ -1,8 +1,10 @@
 // "Download limit reached" (owner, 2026-11-28, docs/plans/limit-dialog.md; the owner's final mock-up, in the File
 // already exists style): a download was added while "Downloads at the same time" is full. It waits in the list and
 // starts by itself when one finishes; this window only says so. Cancel closes it; Change download limit opens Settings
-// at Speed. The list of what is running is live.
+// at Speed. The list of what is running is live, and the window closes by itself once a place frees up (6.17 / 7.12,
+// owner 2026-12-27: it stayed open saying "0 downloads are already running").
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEffect } from "react";
 import { makeStyles } from "@fluentui/react-components";
 import { api, AppState, Task } from "./api";
 import { FileIcon } from "./fileicon";
@@ -23,11 +25,19 @@ const useStyles = makeStyles({
   where: { flexShrink: 0, color: c.text2, fontVariantNumeric: "tabular-nums" },
 });
 
+/** Whether the window has nothing left to say: a place is free under the limit, or the waiting download started,
+ *  finished or was removed (the engine starts it as soon as a place frees up). */
+export function placeFreed(state: AppState, taskId: string): boolean {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task || task.status === "downloading" || task.status === "completed") return true;
+  return runningOutsideQueues(state).length < Math.max(1, state.settings.maxConcurrent);
+}
+
 /** What "Downloads at the same time" counts: running downloads that aren't in a running queue (engine
- *  `busy_outside_queues`). */
+ *  `busy_outside_queues`), never the Site grabber's files (T-5: they have no limit). */
 export function runningOutsideQueues(state: AppState): Task[] {
   const running = new Set(state.queues.filter((q) => q.running).map((q) => q.id));
-  return state.tasks.filter((t) => t.status === "downloading" && !(t.queue && running.has(t.queue)));
+  return state.tasks.filter((t) => t.status === "downloading" && !t.grabber && !(t.queue && running.has(t.queue)));
 }
 
 export function LimitWindow({ taskId, state }: { taskId: string; state: AppState }) {
@@ -37,6 +47,10 @@ export function LimitWindow({ taskId, state }: { taskId: string; state: AppState
   const running = runningOutsideQueues(state);
   const limit = state.settings.maxConcurrent;
   const close = () => getCurrentWindow().destroy();
+  const freed = placeFreed(state, taskId);
+  useEffect(() => {
+    if (freed) close();
+  }, [freed]);
   return (
     <WindowBody role="dialog" aria-label="Download limit reached">
       <div className={s.head}>
@@ -74,7 +88,8 @@ export function LimitWindow({ taskId, state }: { taskId: string; state: AppState
         <Button
           look="primary"
           onClick={async () => {
-            await api.openSettingsPage("speed").catch(() => {});
+            // Downloads at once is on the Downloads page (6.01: Speed has only speed limits).
+            await api.openSettingsPage("downloads").catch(() => {});
             close();
           }}
         >

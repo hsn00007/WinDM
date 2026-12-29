@@ -1,5 +1,6 @@
 //! Settings › Advanced › Log file (owner, 2026-11-29): a plain text file of what WinDM did, for finding problems.
-//! The same lines as the Activity and Error lists, with only site names (never full links). At most 5 files of 5 MB:
+//! The same lines as the Activity and Error lists. Links keep their path but never a login or anything after "?"
+//! (row 15, owner: the full link; `errors::clean_links`). At most 5 files of 5 MB:
 //! `windm.log` and older `windm.1.log` … `windm.4.log`. Folder: %APPDATA%\WinDM\logs.
 use std::io::Write;
 use std::path::PathBuf;

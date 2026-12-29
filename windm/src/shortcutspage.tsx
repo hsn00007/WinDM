@@ -38,6 +38,8 @@ export function ShortcutsPage() {
   useShortcuts();
   const [editing, setEditing] = useState<ShortcutId | null>(null);
   const [clash, setClash] = useState<string | null>(null);
+  // Reset refused because another shortcut has those keys now (7.03: both ended up on Ctrl+N, one unreachable).
+  const [resetRefused, setResetRefused] = useState<ShortcutId | null>(null);
 
   // While editing, the next key press is the new shortcut; Esc cancels, Backspace removes. Caught before everything
   // else, so Esc doesn't close Settings and the key doesn't run its old shortcut.
@@ -77,6 +79,7 @@ export function ShortcutsPage() {
               .filter((x) => x.group === g)
               .map((x) => {
                 const keys = keysOf(x.id);
+                const resetClash = resetRefused === x.id && isChanged(x.id) ? usedBy(x.id, x.keys) : undefined;
                 return (
                   <Row key={x.id} id={`shortcut-${x.id}`} title={x.title}>
                     {editing === x.id ? (
@@ -89,9 +92,18 @@ export function ShortcutsPage() {
                       </span>
                     ) : (
                       <span className={s.right}>
+                        {resetClash && <span className={mergeClasses(s.hint, s.clash)}>{`${x.keys} is used by ${resetClash.title}`}</span>}
                         {keys ? <Keys keys={keys} /> : <span className={s.none}>None</span>}
-                        {isChanged(x.id) && <Button look="icon" label={`Reset to ${x.keys}`} icon={<I.Refresh size={16} />} onClick={() => setKeys(x.id, undefined)} />}
-                        {!x.fixed && <Button look="icon" label={`Change ${x.title}`} icon={<I.Rename size={16} />} onClick={() => (setClash(null), setEditing(x.id))} />}
+                        {isChanged(x.id) && (
+                          <Button
+                            look="icon"
+                            label={`Reset to ${x.keys}`}
+                            icon={<I.Refresh size={16} />}
+                            // Its own keys taken by another shortcut: refused by name, as when changing a shortcut (7.03).
+                            onClick={() => (usedBy(x.id, x.keys) ? setResetRefused(x.id) : (setResetRefused(null), setKeys(x.id, undefined)))}
+                          />
+                        )}
+                        {!x.fixed && <Button look="icon" label={`Change ${x.title}`} icon={<I.Rename size={16} />} onClick={() => (setClash(null), setResetRefused(null), setEditing(x.id))} />}
                       </span>
                     )}
                   </Row>

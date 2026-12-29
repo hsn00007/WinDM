@@ -7,6 +7,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { BrandVariants, createDarkTheme, createLightTheme, Theme, tokens } from "@fluentui/react-components";
 // WCAG contrast from colorjs.io (https://colorjs.io/docs/contrast), its tree-shakable functions (owner, FEEDBACK #104).
 import { ColorSpace, contrastWCAG21, sRGB, XYZ_D65 } from "colorjs.io/fn";
+import { IS_LINUX } from "./platform";
+
+/** Linux's default accent: Firefox's orange (owner, 2026-12-21). */
+const LINUX_ACCENT = "#FF7139";
 
 ColorSpace.register(XYZ_D65);
 ColorSpace.register(sRGB);
@@ -436,6 +440,9 @@ export function resolveTheme(s: { theme: string; customAccent?: string; customBa
     return { mode: t.mode, palette: t.palette, custom: t };
   }
   const mode: Mode = s?.theme === "light" ? "light" : s?.theme === "system" ? (systemDark ? "dark" : "light") : "dark";
+  // Linux has no system accent palette: Firefox's orange (owner, 2026-12-21), its 7 shades made the Custom theme's way
+  // (only the background's lightness matters there: it picks the dark or light set of shades).
+  if (IS_LINUX && !accent) return { mode, palette: customTheme(LINUX_ACCENT, mode === "light" ? "#FFFFFF" : "#000000", 30).palette, custom: null as CustomTheme | null };
   return { mode, palette: accent, custom: null as CustomTheme | null };
 }
 

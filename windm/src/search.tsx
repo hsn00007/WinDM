@@ -81,7 +81,7 @@ export function Highlight({ text, q }: { text: string; q: string }) {
 export interface SearchItem {
   key: string;
   name: string;
-  sub?: string;
+  sub?: ReactNode;
   icon?: ReactNode;
 }
 export interface SearchGroup {
@@ -263,16 +263,17 @@ export function revealRow(id: string) {
   window.dispatchEvent(new Event(EVENT));
 }
 
-/** Pages with a table: `pick(id)` selects the row; this then scrolls it into view. */
-export function useReveal(pick: (id: string) => void) {
+/** Pages with a table: `pick(id)` selects the row; this then scrolls it into view. `pick` returns false when the row
+ *  isn't on its page: the note then waits for the page that has it (1.01: the page being left took it first). */
+export function useReveal(pick: (id: string) => boolean) {
   const ref = useRef(pick);
   ref.current = pick;
   useEffect(() => {
     const take = () => {
       if (!pending) return;
       const id = pending;
+      if (!ref.current(id)) return;
       pending = null;
-      ref.current(id);
       setTimeout(() => document.querySelector(`[data-row-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 80);
     };
     take();

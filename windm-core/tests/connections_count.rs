@@ -2,6 +2,8 @@
 //! goes above the connections asked for, while finished connections take halves of other pieces (so pieces outnumber
 //! connections).
 
+mod common;
+
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,11 +75,8 @@ async fn server() -> String {
 #[tokio::test]
 async fn saved_connection_count_never_exceeds_the_connections_asked_for() {
     let base = server().await;
-    let dir = std::env::temp_dir().join(format!("windm-conn-count-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("windm-conn-count");
     let out = dir.join("count.bin");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(DownloadState::state_path_for(&out));
 
     let opts = DownloadOptions { max_connections: 8, ..Default::default() };
     let watch = out.clone();

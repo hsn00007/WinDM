@@ -3,18 +3,21 @@
 // own: Close / Cancel close only the window, the download stays in the list (owner, FEEDBACK #8).
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { emit, listen } from "@tauri-apps/api/event";
 import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { Checkbox, Switch } from "./ui/Toggles";
 import { api, closeFlyoutsOnPress, formatBytes, hostOf, normalizeUrl, onFlyoutHidden, Segments, Settings, Task, TaskOptions, timeLeft, TorrentFile } from "./api";
 import { I } from "./icons";
 import { Button } from "./ui/Button";
-import { Field, NumberField } from "./ui/Field";
+import { Field } from "./ui/Field";
+import { SpeedField } from "./settings";
 import { Grow } from "./ui/Card";
 import { DetailRow, DetailsCard, useQuiet, WindowBody, WindowFooter } from "./ui/Window";
 import { Shine } from "@animate-ui/react/primitives/effects/shine";
 import { NameIcon } from "./fileicon";
 import { c, uiZoom } from "./theme";
-import { PreSpeed, readPreSpeed, writePreSpeed } from "./startfooter";
+import { PreSpeed, readPreSpeed, SPEED_WIDTH, writePreSpeed } from "./startfooter";
+import { bySystem } from "./platform";
 
 const useStyles = makeStyles({
   progress: { display: "flex", flexDirection: "column", gap: "8px" },
@@ -25,8 +28,12 @@ const useStyles = makeStyles({
   fill: { position: "absolute", top: 0, bottom: 0, left: 0 },
   amount: { display: "flex", gap: "8px", fontSize: "13px", lineHeight: "18px", color: c.text3, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
   flyout: { borderRadius: "10px" },
-  speed: { width: "280px", boxSizing: "border-box", padding: "12px 14px", display: "flex", flexDirection: "column", gap: "10px", fontSize: "13px", lineHeight: "18px" },
+  speed: { width: `${SPEED_WIDTH}px`, boxSizing: "border-box", padding: "12px 14px", display: "flex", flexDirection: "column", gap: "10px", fontSize: "13px", lineHeight: "18px" },
   flyRow: { display: "flex", alignItems: "center", gap: "8px" },
+  // T-8 (owner, 2026-12-29): in the row menu's Speed limit dialog the dialog's own padding is the box's edge: every row
+  // starts at the title's left edge, the checkbox lines up with the labels, and nothing adds a band above Done.
+  speedDialog: { width: "100%", padding: 0, gap: "12px" },
+  dialogCheck: { alignSelf: "flex-start", color: c.text2 },
   when: { width: "270px", boxSizing: "border-box", padding: "4px", display: "flex", flexDirection: "column" },
   whenHead: { padding: "6px 10px 4px", fontSize: "12px", lineHeight: "16px", color: c.text3 },
   option: { height: "30px", paddingInline: "10px", borderRadius: "8px", display: "flex", alignItems: "center", ":hover": { backgroundColor: c.hover } },
@@ -49,7 +56,8 @@ const useStyles = makeStyles({
   fileSize: { width: "64px", textAlign: "right", color: c.text3, flexShrink: 0, fontVariantNumeric: "tabular-nums" },
 });
 
-const SPEED_WIDTH = 280; // Figma Speed flyout
+const SPEED_MIN = 8; // KB/s, the box's own limits
+const SPEED_MAX = 1024 * 1024;
 
 /** The Speed flyout's content (Figma 175012-4758): limit switch, maximum, the app limit (#56), remember for the site.
  * Shown in a window of its own under the Speed button (smallwindow.tsx, kind "speed"; "prespeed" before the download
@@ -63,7 +71,9 @@ function SpeedControls({
   onOn,
   onLimit,
   onRemember,
+  inDialog,
 }: {
+  inDialog?: boolean;
   on: boolean;
   limit: number;
   remember: boolean;
@@ -74,16 +84,19 @@ function SpeedControls({
   onRemember: (v: boolean) => void;
 }) {
   const s = useStyles();
+  // T-9: KB/s | MB/s are two buttons in the row, so nothing hangs under the box and the flyout never grows (the
+  // 3.03 / phase C growing for a drop-down list is gone).
   return (
-    <div className={s.speed}>
+    <div className={mergeClasses(s.speed, inDialog && s.speedDialog)}>
       <div className={s.flyRow}>
         <span style={{ flex: 1 }}>Limit this download</span>
         <Switch checked={on} onChange={(_, d) => onOn(!!d.checked)} aria-label="Limit this download" />
       </div>
       <div className={s.flyRow}>
         <span style={{ flex: 1, color: c.text3 }}>Maximum</span>
-        <NumberField style={{ width: 90 }} value={limit} min={8} max={1024 * 1024} step={64} onChange={(_, d) => onLimit(d.value ?? (Number(d.displayValue) || limit))} />
-        <span style={{ color: c.text3 }}>KB/s</span>
+        {/* 3.03 (owner, 2026-12-27): the KB/s or MB/s box of Settings › Speed (its unit is remembered for the flyout);
+            a typed number keeps to the limits (fix 3.01) and a comma is a decimal point (6.10). */}
+        <SpeedField id="flyout" kbps={limit} min={SPEED_MIN} max={SPEED_MAX} onChange={onLimit} unitButtons />
       </div>
       {/* The app limit covers all downloads together, so the lower one is used (owner, v1.8 test #56). */}
       {appLimitKbps > 0 && (
@@ -91,30 +104,46 @@ function SpeedControls({
           App limit: {appLimitKbps} KB/s.{on && limit > appLimitKbps ? " The lower one is used." : ""}
         </span>
       )}
-      <Checkbox
-        className={s.option}
-        style={{ height: "auto", padding: 0 }}
-        indicator={{ className: s.checkIndicator }}
-        label={{ className: s.checkLabel, style: { paddingInlineStart: 8, color: c.text2 }, children: `Remember for ${host}` }}
-        checked={remember}
-        onChange={(_, d) => onRemember(!!d.checked)}
-      />
+      {/* No site yet (an empty Add window): nothing to remember it for (S-14: it said "Remember for" alone). */}
+      {host && inDialog && (
+        <Checkbox className={s.dialogCheck} label={`Remember for ${host}`} checked={remember} onChange={(_, d) => onRemember(!!d.checked)} />
+      )}
+      {host && !inDialog && (
+        <Checkbox
+          className={s.option}
+          style={{ height: "auto", padding: 0 }}
+          indicator={{ className: s.checkIndicator }}
+          label={{ className: s.checkLabel, style: { paddingInlineStart: 8, color: c.text2 }, children: `Remember for ${host}` }}
+          checked={remember}
+          onChange={(_, d) => onRemember(!!d.checked)}
+        />
+      )}
     </div>
   );
 }
 
-export function SpeedFlyout({ task, appLimitKbps }: { task: Task; appLimitKbps: number }) {
+export function SpeedFlyout({ task, appLimitKbps, siteLimits }: { task: Task; appLimitKbps: number; siteLimits?: Record<string, number> }) {
   const [limit, setLimit] = useState(task.speedLimitKbps || 512);
-  const [remember, setRemember] = useState(false);
-  const options = (change: Partial<TaskOptions>) =>
-    api.setTaskOptions(task.id, {
+  // Ticked when the site's limit is already remembered (fix 18); the key is the engine's `host_of` (lowercase host).
+  const [remember, setRemember] = useState(() => {
+    try {
+      return !!siteLimits?.[new URL(task.url).hostname.toLowerCase()];
+    } catch {
+      return false;
+    }
+  });
+  const options = (change: Partial<TaskOptions>) => {
+    const o: TaskOptions = {
       speedLimitKbps: task.speedLimitKbps,
-      rememberForSite: remember,
       openWhenDone: task.openWhenDone,
       revealWhenDone: task.revealWhenDone,
       shutdownWhenDone: task.shutdownWhenDone,
       ...change,
-    });
+    };
+    // Fix 18: a ticked box saves the new limit; only unticking it forgets the site's limit, nothing else does.
+    if (o.rememberForSite === undefined && remember && o.speedLimitKbps > 0) o.rememberForSite = true;
+    return api.setTaskOptions(task.id, o);
+  };
   return (
     <SpeedControls
       on={!!task.speedLimitKbps}
@@ -130,6 +159,53 @@ export function SpeedFlyout({ task, appLimitKbps }: { task: Task; appLimitKbps: 
       onRemember={(v) => {
         setRemember(v);
         options({ rememberForSite: v });
+      }}
+    />
+  );
+}
+
+/** 2.08 (owner, 2026-12-27): the row menu's Speed limit, with the Speed box's choices (Limit this download, Maximum in
+ *  KB/s or MB/s, Remember for the site), for one or several selected downloads (torrents left out: their engine limits
+ *  all torrents together). `tasks` are the live rows, so the box follows what the engine saved. */
+export function RowSpeed({ tasks }: { tasks: Task[] }) {
+  const [app, setApp] = useState<{ limit: number; sites: Record<string, number> }>({ limit: 0, sites: {} });
+  useEffect(() => {
+    api
+      .getState()
+      .then((st) => setApp({ limit: st.settings.speedLimitKbps, sites: st.settings.siteLimits ?? {} }))
+      .catch(() => {});
+  }, []);
+  const files = tasks.filter((t) => t.kind !== "torrent");
+  const hosts = [...new Set(files.map((t) => hostOf(t.url) ?? ""))];
+  const host = hosts.length === 1 ? hosts[0] : ""; // one site: it can be remembered for it
+  const on = files.length > 0 && files.every((t) => t.speedLimitKbps > 0);
+  const [limit, setLimit] = useState(() => files.find((t) => t.speedLimitKbps)?.speedLimitKbps || 512);
+  const [remember, setRemember] = useState(() => !!host && !!app.sites[host.toLowerCase()]);
+  useEffect(() => {
+    if (host && app.sites[host.toLowerCase()]) setRemember(true);
+  }, [host, app.sites]);
+  const set = (change: Partial<TaskOptions>) =>
+    files.forEach((t) => {
+      const o: TaskOptions = { speedLimitKbps: t.speedLimitKbps, openWhenDone: t.openWhenDone, revealWhenDone: t.revealWhenDone, shutdownWhenDone: t.shutdownWhenDone, ...change };
+      if (o.rememberForSite === undefined && remember && host && o.speedLimitKbps > 0) o.rememberForSite = true;
+      api.setTaskOptions(t.id, o).catch(() => {});
+    });
+  return (
+    <SpeedControls
+      inDialog
+      on={on}
+      limit={limit}
+      remember={remember}
+      host={host}
+      appLimitKbps={app.limit}
+      onOn={(v) => set({ speedLimitKbps: v ? limit : 0 })}
+      onLimit={(v) => {
+        setLimit(v);
+        if (on) set({ speedLimitKbps: v });
+      }}
+      onRemember={(v) => {
+        setRemember(v);
+        set({ rememberForSite: v });
       }}
     />
   );
@@ -169,13 +245,37 @@ const WHEN_WIDTH = 270;
 const WHEN_HEIGHT = 4 + 26 + 4 * 30 + 4; // heading + four options
 /** "Close this window" is the download window's own choice; the flyout (another window) sets it here. */
 const closeKey = (id: string) => `windm-close-when-done-${id}`;
+/** Fix I-4 (part B): the flyout also says it with an event. Its localStorage write reached the download window only
+ *  after the flyout hid: with When done left open, a finished torrent showed Download complete instead of closing. */
+const CLOSE_EVENT = "windm-close-when-done";
+const closeNow = new Map<string, boolean>();
 const readClose = (id: string) => {
+  const said = closeNow.get(id);
+  if (said !== undefined) return said;
   try {
     return localStorage.getItem(closeKey(id)) === "1";
   } catch {
     return false;
   }
 };
+/** "Close this window" as the flyout sets it, followed live (storage and the flyout's event). */
+function useCloseWhenDone(id: string) {
+  const [on, setOn] = useState(() => readClose(id));
+  useEffect(() => {
+    const sync = (e: StorageEvent) => e.key === closeKey(id) && setOn(e.newValue === "1");
+    window.addEventListener("storage", sync);
+    const un = listen<{ id: string; on: boolean }>(CLOSE_EVENT, (e) => {
+      if (e.payload.id !== id) return;
+      closeNow.set(id, e.payload.on);
+      setOn(e.payload.on);
+    });
+    return () => {
+      window.removeEventListener("storage", sync);
+      un.then((f) => f());
+    };
+  }, [id]);
+  return on;
+}
 
 /** The When done flyout's content (Figma "When done"), in a window of its own under its button like Speed
  * (owner, v1.9.2, FEEDBACK #102: it sat inside the window). */
@@ -185,7 +285,6 @@ export function WhenDoneFlyout({ task }: { task: Task }) {
   const options = (change: Partial<TaskOptions>) =>
     api.setTaskOptions(task.id, {
       speedLimitKbps: task.speedLimitKbps,
-      rememberForSite: false,
       openWhenDone: task.openWhenDone,
       revealWhenDone: task.revealWhenDone,
       shutdownWhenDone: task.shutdownWhenDone,
@@ -198,6 +297,7 @@ export function WhenDoneFlyout({ task }: { task: Task }) {
     } catch {
       /* this window only */
     }
+    emit(CLOSE_EVENT, { id: task.id, on: v }).catch(() => {});
   };
   return (
     <div className={s.when}>
@@ -205,7 +305,7 @@ export function WhenDoneFlyout({ task }: { task: Task }) {
       {(
         [
           ["Open the file", task.openWhenDone, (v: boolean) => options({ openWhenDone: v })],
-          ["Show it in File Explorer", task.revealWhenDone, (v: boolean) => options({ revealWhenDone: v })],
+          [bySystem("Show it in File Explorer", "Show it in the file manager"), task.revealWhenDone, (v: boolean) => options({ revealWhenDone: v })],
           ["Close this window", closeWhenDone, setClose],
           ["Shut down the PC (60 s to cancel)", task.shutdownWhenDone, (v: boolean) => options({ shutdownWhenDone: v })],
         ] as const
@@ -215,6 +315,11 @@ export function WhenDoneFlyout({ task }: { task: Task }) {
     </div>
   );
 }
+
+/** Fix 4.02: the folder a torrent is saved in. Its path is `<that folder>\<torrent name>`, but the torrent library writes
+ *  a torrent of several files straight into the folder (no folder of the torrent's name), so the path itself may not
+ *  exist; the torrent panel's "Save path" is this same folder. */
+const torrentFolder = (t: Task) => t.path.replace(/[\\/][^\\/]*$/, "");
 
 const pctOf = (t: Task) => (t.status === "completed" ? 1 : t.total ? Math.min(1, t.downloaded / t.total) : 0);
 
@@ -228,7 +333,9 @@ function stateText(t: Task, connections: number) {
     case "queued":
       return "Waiting in the queue";
     case "paused":
-      return `Paused${conn}`;
+      // Fix 3.16: no connection works while it's stopped; the resume file still holds the count from before Stop
+      // (`DownloadState.active`, "only shown while downloading").
+      return "Paused";
     case "failed":
       return `Failed: ${t.error ?? "unknown error"}`;
     default:
@@ -309,7 +416,7 @@ function Done({ task, settings, onClose }: { task: Task; settings?: Settings; on
         <DetailRow label="Address" value={task.url}>
           <CardButton label="Copy address" icon={<I.Copy size={16} />} onClick={() => navigator.clipboard.writeText(task.url).catch(() => {})} />
         </DetailRow>
-        <DetailRow label="Saved to" value={task.path}>
+        <DetailRow label="Saved to" value={task.kind === "torrent" ? torrentFolder(task) : task.path}>
           <CardButton label="Open folder" icon={<I.Folder size={16} />} onClick={() => api.open(task.id, true)} />
         </DetailRow>
       </DetailsCard>
@@ -349,7 +456,7 @@ function TorrentWindow({ task, onClose }: { task: Task; onClose: () => void }) {
   const when = useWhenFlyout(task, onClose);
   useEffect(() => {
     let alive = true;
-    const load = () => api.torrentFiles(task.id).then((f) => alive && setFiles(f ?? [])).catch(() => {});
+    const load = () => api.torrentFiles(task.id).then((f) => alive && f && setFiles(f)).catch(() => {});
     load();
     const timer = setInterval(load, 2000);
     return () => {
@@ -393,7 +500,7 @@ function TorrentWindow({ task, onClose }: { task: Task; onClose: () => void }) {
         <DetailsCard>
           <DetailRow label="Status" value={failed ? `Failed: ${task.error ?? "unknown error"}` : stateText(task, 0)} color={failed ? c.critical : undefined} />
           <DetailRow label="Peers" value={peers} />
-          <DetailRow label="Save to" value={task.path}>
+          <DetailRow label="Save to" value={torrentFolder(task)}>
             <CardButton label="Open folder" icon={<I.Folder size={16} />} onClick={() => api.open(task.id, true)} />
           </DetailRow>
           {shown.length > 0 && (
@@ -445,16 +552,8 @@ function useWhenFlyout(task: Task, onClose: () => void) {
   const s = useStyles();
   const btn = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const [closeWhenDone, setCloseWhenDone] = useState(() => readClose(task.id));
-  useEffect(() => {
-    const sync = (e: StorageEvent) => e.key === closeKey(task.id) && setCloseWhenDone(e.newValue === "1");
-    window.addEventListener("storage", sync);
-    const un = onFlyoutHidden(task.id, () => setOpen(false));
-    return () => {
-      window.removeEventListener("storage", sync);
-      un();
-    };
-  }, [task.id]);
+  const closeWhenDone = useCloseWhenDone(task.id);
+  useEffect(() => onFlyoutHidden(task.id, () => setOpen(false)), [task.id]);
   useEffect(() => (open ? closeFlyoutsOnPress(task.id) : undefined), [open, task.id]);
   const done = task.status === "completed" || task.status === "seeding";
   useEffect(() => {
@@ -498,11 +597,19 @@ export function DownloadWindow({ task, settings, onClose }: { task: Task; settin
   const done = finished(task);
   // Decided once, when it finishes: ticking "Don't show this again" in Download complete must not close it at once.
   const endChoice = useRef<boolean | null>(null);
-  if (done && endChoice.current === null) endChoice.current = sawRunning.current && settings?.showCompleteWindow === false;
+  // When done › Close this window counts here too: the file and torrent windows are gone by then (fix I-4). Followed
+  // here, so the flyout's word arrives even while it is still open (part B).
+  const closeTicked = useCloseWhenDone(task.id);
+  if (done && endChoice.current === null) endChoice.current = sawRunning.current && (settings?.showCompleteWindow === false || closeTicked || readClose(task.id));
   const closeAtEnd = done && !!endChoice.current;
   useEffect(() => {
     if (closeAtEnd) onClose();
   }, [closeAtEnd]);
+  // Part B (I-4, 18): its Speed and When done flyouts belong to the download, not to Download complete: they stayed
+  // on screen next to it.
+  useEffect(() => {
+    if (done) api.hideFlyouts(task.id).catch(() => {});
+  }, [done, task.id]);
   if (done) return closeAtEnd ? <></> : <Done task={task} settings={settings} onClose={onClose} />;
   if (task.kind === "torrent") return <TorrentWindow task={task} onClose={onClose} />;
   return <FileWindow task={task} appLimitKbps={settings?.speedLimitKbps ?? 0} onClose={onClose} />;
@@ -513,15 +620,20 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
   const quiet = useQuiet();
   const [collapsed, setCollapsed] = useState(false);
   const [segments, setSegments] = useState<Segments | null>(null);
-  const [closeWhenDone, setCloseWhenDone] = useState(() => readClose(task.id));
   // The When done flyout (another window) changes it.
-  useEffect(() => {
-    const sync = (e: StorageEvent) => e.key === closeKey(task.id) && setCloseWhenDone(e.newValue === "1");
-    window.addEventListener("storage", sync);
-    return () => window.removeEventListener("storage", sync);
-  }, [task.id]);
+  const closeWhenDone = useCloseWhenDone(task.id);
   const [editing, setEditing] = useState(false);
   const [newUrl, setNewUrl] = useState(task.url);
+  const saveUrl = () =>
+    api
+      .setTaskUrl(task.id, normalizeUrl(newUrl))
+      .then(() => {
+        setEditing(false);
+        setUrlError("");
+        // 3.10 (owner, 2026-12-27): a failed download starts again with its new address by itself.
+        if (task.status === "failed") api.resume(task.id);
+      })
+      .catch((e) => setUrlError(String(e)));
   const [urlError, setUrlError] = useState("");
   const speedBtn = useRef<HTMLButtonElement>(null);
   const whenBtn = useRef<HTMLButtonElement>(null);
@@ -578,6 +690,13 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
   const right = task.status === "downloading" ? [`${formatBytes(task.speed)}/s`, timeLeft(task)].filter(Boolean).join(" · ") : failed ? "Failed" : task.status === "paused" ? "Paused" : "Waiting";
   const resumable = task.kind !== "file" ? "Supported" : segments ? (segments.supportsRange ? "Supported" : "Not supported") : "—";
   const canChange = task.kind === "file" && !running;
+  // T-17 (2026-12-29): the add-on's transcript is one small text file read in a moment: no speed limit and no "when
+  // done" to set (its window opens only once it ended, T-10).
+  const transcript = task.kind === "video" && task.quality === "transcript";
+  const stopEditing = () => {
+    setEditing(false);
+    setUrlError("");
+  };
   const chevron = (on: boolean) => (on ? <I.ChevronUp size={12} /> : <I.ChevronDown size={12} />);
 
   return (
@@ -603,19 +722,35 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
         <DetailsCard>
           <DetailRow label="Status" value={stateText(task, segments?.active ?? 0)} color={failed ? c.critical : undefined} />
           {editing ? (
-            <DetailRow label="Address" value={<Field style={{ width: "100%" }} value={newUrl} onChange={(_, d) => setNewUrl(d.value)} autoFocus />}>
+            <DetailRow
+              label="Address"
+              value={
+                <Field
+                  style={{ width: "100%" }}
+                  value={newUrl}
+                  onChange={(_, d) => setNewUrl(d.value)}
+                  autoFocus
+                  onKeyDown={(e) => {
+                    // 3.14 (owner, 2026-12-27): Esc goes back like Cancel, it doesn't close the window.
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      stopEditing();
+                    } else if (e.key === "Enter" && newUrl.trim()) {
+                      // 3.10 (owner's mouse check, 2026-12-28): Enter saves, like the Save button.
+                      e.preventDefault();
+                      saveUrl();
+                    }
+                  }}
+                />
+              }
+            >
+              <Button className={s.change} look="subtle" onClick={stopEditing}>
+                Cancel
+              </Button>
               <Button
                 className={s.change}
                 disabled={!newUrl.trim()}
-                onClick={() =>
-                  api
-                    .setTaskUrl(task.id, normalizeUrl(newUrl))
-                    .then(() => {
-                      setEditing(false);
-                      setUrlError("");
-                    })
-                    .catch((e) => setUrlError(String(e)))
-                }
+                onClick={saveUrl}
               >
                 Save
               </Button>
@@ -660,13 +795,17 @@ function FileWindow({ task, appLimitKbps = 0, onClose }: { task: Task; appLimitK
         </Button>
         {/* Owner (v1.8 test #55): the Speed flyout opens under the button as a window of its own, so it can reach past
             the window's edges (Figma 175012-4758). */}
-        <Button ref={speedBtn} className={mergeClasses(flyout === "speed" && s.open)} icon={<I.Speed size={14} />} data-flyout-button="" onClick={() => openFlyout("speed")}>
-          Speed{chevron(flyout === "speed")}
-        </Button>
+        {!transcript && (
+          <Button ref={speedBtn} className={mergeClasses(flyout === "speed" && s.open)} icon={<I.Speed size={14} />} data-flyout-button="" onClick={() => openFlyout("speed")}>
+            Speed{chevron(flyout === "speed")}
+          </Button>
+        )}
         {/* Owner (v1.9.2 #102): When done opens like Speed, under its button, as a window of its own. */}
-        <Button ref={whenBtn} className={mergeClasses(flyout === "when" && s.open)} icon={<I.Alarm size={14} />} data-flyout-button="" onClick={() => openFlyout("when")}>
-          When done{chevron(flyout === "when")}
-        </Button>
+        {!transcript && (
+          <Button ref={whenBtn} className={mergeClasses(flyout === "when" && s.open)} icon={<I.Alarm size={14} />} data-flyout-button="" onClick={() => openFlyout("when")}>
+            When done{chevron(flyout === "when")}
+          </Button>
+        )}
         <MainButton task={task} running={running} />
       </WindowFooter>
     </WindowBody>

@@ -60,7 +60,12 @@ input, textarea, [contenteditable="true"], .selectable { -webkit-user-select: te
 
 /* No keyboard focus box (owner, v1.9.8 test: a white box showed after a click + Ctrl / Tab, e.g. on the Error log
    tabs). Covers Fluent's focus outline and Animate UI's (Tailwind) focus ring; shadows that aren't the ring stay. */
-*:focus-visible { outline: none !important; --tw-ring-shadow: 0 0 #0000 !important; --tw-ring-offset-shadow: 0 0 #0000 !important; }
+*:focus-visible { outline: none !important; }
+/* 3.17 (owner, 2026-12-27): the exception: after Tab (main.tsx sets html[data-keyboard]), a switch, check box, round
+   choice or drop-down shows Animate UI's own focus ring (focus-visible:ring-3 ring-ring/50, as shipped). */
+*:focus-visible:not(:is(html[data-keyboard] :is([data-slot="switch"], [data-slot="checkbox"], [data-slot="radio-group-item"], [data-slot="select-trigger"]))) {
+  --tw-ring-shadow: 0 0 #0000 !important; --tw-ring-offset-shadow: 0 0 #0000 !important;
+}
 [data-fui-focus-visible] { outline: none !important; }
 [data-fui-focus-visible]::after, [data-fui-focus-within]::after { border-color: transparent !important; outline: none !important; }
 

@@ -2,8 +2,8 @@
 // value rows. White 3 % surface with a divider on top.
 import { makeStyles, tokens } from "@fluentui/react-components";
 import { motion, useMotionValue, useSpring } from "motion/react";
-import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { c } from "../theme";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { c, uiZoom } from "../theme";
 import { I } from "../icons";
 import { Button } from "./Button";
 
@@ -56,16 +56,26 @@ const useStyles = makeStyles({
     lineHeight: "18px",
   },
   // Figma "Info panel" (175033-8418): heading row gap 10, 20 px icon, 14 px semibold name, pill, buttons on the right
-  head: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0 },
+  // 1.05 (narrow window): when name + buttons don't fit on one row, the buttons go to a second row (right-aligned)
+  // instead of pushing the name out and the last buttons past the window's edge; a wide window looks as before.
+  head: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0, flexWrap: "wrap", rowGap: "8px" },
+  headMain: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0, flex: "1 1 200px" },
   title: { fontSize: "14px", lineHeight: "20px", fontWeight: tokens.fontWeightSemibold, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
-  actions: { marginLeft: "auto", display: "flex", gap: "10px", flexShrink: 0 },
-  // three groups, 300 px each, 40 px apart; label column 84 px
+  actions: { marginLeft: "auto", display: "flex", gap: "10px", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end", rowGap: "8px", maxWidth: "100%" },
+  // T-7 (owner, 2026-12-29: the split from what each group needs). Measured in the app (2026-12-29, 1536 px wide
+  // window, 1264 px for the groups): the first two groups need at most ~245 px (label + gap + widest value: torrent
+  // Peers "↓ 12.3 MB/s · ↑ 1.23 MB/s" 96 + 8 + 140; Downloader Progress 84 + 8 + 110; several picked: Size 84 + 8 +
+  // 146), the third far more (info hash 96 + 8 + 272 = 376, then the save path, 540-630 px, which wraps). So the
+  // groups share the row 25 % / 25 % / 50 % (40 px apart), the first two at least 250 px so they never get tight, the
+  // third at least 380 px; when they don't fit side by side they go onto more rows (a narrow window stacks them).
   groups: { display: "flex", flexWrap: "wrap", columnGap: "40px", rowGap: "12px" },
-  group: { display: "flex", flexDirection: "column", gap: "4px", flex: "0 1 300px", minWidth: "200px" },
+  group: { display: "flex", flexDirection: "column", gap: "4px", flex: "1 1 0", minWidth: "min(250px, 100%)", ":last-child": { flexGrow: 2, minWidth: "min(380px, 100%)" } },
   groupTitle: { fontWeight: tokens.fontWeightSemibold, fontSize: "12px", lineHeight: "16px", color: c.text2 },
   row: { display: "flex", gap: "8px", minWidth: 0 },
   label: { width: "84px", flexShrink: 0, color: c.text3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  value: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
+  // 2.06 (owner, 2026-12-27): a long value wraps onto more lines (a path or link without spaces breaks anywhere)
+  // instead of ending in "…" at the group's edge.
+  value: { flex: 1, minWidth: 0, whiteSpace: "normal", overflowWrap: "anywhere" },
   inner: { display: "flex", flexDirection: "column", gap: "12px", minWidth: 0, minHeight: 0, flex: 1 },
   // What's under the heading scrolls inside the fixed height.
   scroll: { display: "flex", flexDirection: "column", gap: "12px", minHeight: 0, flex: 1, overflowY: "auto", overflowX: "hidden" },
@@ -96,6 +106,11 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
   const s = useStyles();
   // Owner (FEEDBACK #25): a chevron folds the panel to its heading row; remembered.
   const [folded, setFoldedState] = useState(readCollapsed);
+  // Heights are kept in Normal-size pixels. 8.03 (owner, 2026-12-27): at Settings › Size Larger / Large the page is
+  // zoomed (WebView2), so the panel is drawn `k` times as tall in page pixels: it keeps its share of the window and its
+  // bigger text scrolls inside, instead of the panel growing and leaving the list one row.
+  const k = 1 / uiZoom();
+  const P = PANEL_HEIGHT * k, minH = MIN_H * k, maxH = MAX_H * k, foldAt = FOLD_AT * k;
   const [height, setHeight] = useState(readHeight);
   const setFolded = (f: boolean) => {
     setFoldedState(f);
@@ -109,7 +124,7 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
   const emptyRef = useRef<HTMLSpanElement>(null);
   const foldedHeight = () => (headRef.current?.offsetHeight ?? emptyRef.current?.offsetHeight ?? 32) + PAD;
   // `target` is where the panel should be; `shown` springs after it (what's drawn).
-  const target = useMotionValue(folded ? 59 : height);
+  const target = useMotionValue(folded ? 59 : height * k);
   const shown = useSpring(target, SPRING);
   // The real folded height is known once the heading is drawn; a folded panel starts there without animating.
   useLayoutEffect(() => {
@@ -118,8 +133,12 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
       shown.jump(foldedHeight());
     }
   }, []);
+  // The Size setting changed while the panel is open: it takes its new height.
+  useEffect(() => {
+    if (!folded) target.set(height * k);
+  }, [k]);
   const fold = () => {
-    target.set(folded ? height : foldedHeight());
+    target.set(folded ? height * k : foldedHeight());
     setFolded(!folded);
   };
   const drag = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -137,25 +156,25 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
     const move = (ev: PointerEvent) => {
       raw = start + (startY - ev.clientY);
       let v = raw;
-      if (Math.abs(raw - PANEL_HEIGHT) <= DETENT) v = PANEL_HEIGHT + (raw - PANEL_HEIGHT) * 0.25; // soft stop
-      else if (raw > MAX_H) v = MAX_H + Math.min(24, (raw - MAX_H) * 0.25); // gives a little past the top limit
-      else if (raw < MIN_H && raw >= FOLD_AT) v = MIN_H - (MIN_H - raw) * 0.4; // resists before it folds
-      else if (raw < FOLD_AT) v = Math.max(low, raw); // folding: follows the pointer down to the heading row
+      if (Math.abs(raw - P) <= DETENT) v = P + (raw - P) * 0.25; // soft stop
+      else if (raw > maxH) v = maxH + Math.min(24, (raw - maxH) * 0.25); // gives a little past the top limit
+      else if (raw < minH && raw >= foldAt) v = minH - (minH - raw) * 0.4; // resists before it folds
+      else if (raw < foldAt) v = Math.max(low, raw); // folding: follows the pointer down to the heading row
       target.set(v);
-      setFoldedState(raw < FOLD_AT);
+      setFoldedState(raw < foldAt);
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
-      const f = raw < FOLD_AT;
-      const h = Math.abs(raw - PANEL_HEIGHT) <= DETENT ? PANEL_HEIGHT : Math.min(MAX_H, Math.max(MIN_H, Math.round(raw)));
+      const f = raw < foldAt;
+      const h = Math.abs(raw - P) <= DETENT ? P : Math.min(maxH, Math.max(minH, Math.round(raw)));
       setFolded(f);
       target.set(f ? low : h); // settles on the stop / the limit with the spring
       if (f) return;
-      setHeight(h);
+      setHeight(h / k);
       try {
-        localStorage.setItem(HEIGHT_KEY, String(h));
+        localStorage.setItem(HEIGHT_KEY, String(Math.round(h / k)));
       } catch {
         /* not kept */
       }
@@ -167,7 +186,7 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
   const reset = () => {
     setHeight(PANEL_HEIGHT);
     setFolded(false);
-    target.set(PANEL_HEIGHT);
+    target.set(P);
     try {
       localStorage.removeItem(HEIGHT_KEY);
     } catch {
@@ -182,9 +201,11 @@ export function InfoPanel({ icon, title, status, actions, groups, body, labelWid
       {groups || body ? (
         <motion.div key={motionKey} className={s.inner} initial={{ opacity: 0, y: 3 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18, ease: "easeOut" }}>
           <div ref={headRef} className={s.head}>
-            {icon}
-            <span className={s.title}>{title}</span>
-            {status}
+            <div className={s.headMain}>
+              {icon}
+              <span className={s.title}>{title}</span>
+              {status}
+            </div>
             <div className={s.actions}>
               {actions}
               {!noFold && <Button look="icon" label={folded ? "Show details" : "Hide details"} aria-expanded={!folded} icon={folded ? <I.ChevronUp size={16} /> : <I.ChevronDown size={16} />} onClick={fold} />}

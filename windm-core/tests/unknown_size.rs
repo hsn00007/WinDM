@@ -2,6 +2,8 @@
 //! runs "until the server ends the stream", so its length is unknown. Before the fix the length wrapped to 0 and a
 //! paused half file counted as complete on resume.
 
+mod common;
+
 use windm_core::state::part_path_for;
 use windm_core::{download, DownloadOptions, DownloadOutcome, DownloadState, Segment};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,11 +45,11 @@ async fn server() -> String {
     format!("http://{addr}/stream.bin")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-unknown-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-unknown-{name}"));
+    let p = dir.join(name);
+    (dir, p)
 }
 
 #[test]
@@ -62,7 +64,7 @@ fn a_size_unknown_segment_is_done_only_when_the_stream_ended() {
 #[tokio::test]
 async fn a_size_unknown_download_completes() {
     let url = server().await;
-    let out = out_path("fresh.bin");
+    let (_dir, out) = out_path("fresh.bin");
     let r = download(&reqwest::Client::new(), &url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
     assert_eq!(std::fs::read(&out).unwrap(), body());
@@ -71,7 +73,7 @@ async fn a_size_unknown_download_completes() {
 #[tokio::test]
 async fn a_paused_size_unknown_download_is_not_called_complete_on_resume() {
     let url = server().await;
-    let out = out_path("paused.bin");
+    let (_dir, out) = out_path("paused.bin");
     // An earlier run paused halfway (a state saved before the fix, so no `finished` field).
     windm_core::state::make_work_dir(&out).unwrap();
     std::fs::write(part_path_for(&out), &body()[..SIZE / 2]).unwrap();

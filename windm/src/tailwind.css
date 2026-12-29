@@ -87,7 +87,9 @@ body {
 }
 .dark {
   --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  /* 3.17 (owner, 2026-12-27: focus ring like Windows Settings): the text color, as in light mode (WinUI's focus stroke
+     is the text-strength white / black); shadcn's grey (oklch 0.556) at 50 % was hard to see on the dark page. */
+  --ring: var(--v2-text);
   --sidebar-ring: oklch(0.556 0 0);
 }
 
@@ -137,7 +139,12 @@ body:has([data-page-footer]) [data-slot="toast-viewport"] {
   bottom: 72px;
 }
 
-/* Toasts (owner, 2026-12-20, "like Claude's"): solid, not see-through, with a deep shadow so they stand out over the
+/* Fix 9: toasts stand above an open dialog (both were z-50 and the dialog, added later, covered and dimmed them). */
+[data-slot="toast-viewport"] {
+  z-index: 60;
+}
+
+/* Toasts (owner, 2026-12-20): solid, not see-through, with a deep shadow so they stand out over the
    page like a window on top. A long file name with no spaces ran under the buttons and past the edge: the text now
    breaks anywhere and stops with "…" (title 2 lines, text 3). */
 [data-windm-toast] {

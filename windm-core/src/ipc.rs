@@ -158,11 +158,11 @@ fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
 
 /// A file name that is safe to save: no folders, no `..`, no characters or
 /// names Windows refuses, no trailing dots or spaces, at most 200 characters.
+/// A `/` or `\` becomes `_` like the other characters (fix 3.11: everything before the last slash used to be dropped).
 pub fn clean_file_name(name: &str) -> String {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let mut s: String = last
+    let mut s: String = name
         .chars()
-        .map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c })
+        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
         .collect();
     s = s.trim().trim_end_matches(['.', ' ']).to_string();
     if s.chars().count() > 200 {
@@ -183,6 +183,79 @@ pub fn clean_file_name(name: &str) -> String {
     } else {
         s
     }
+}
+
+/// A name that came from a server, an aria2 client or a torrent (not typed in WinDM): only its last part after a `/` or
+/// `\\` is kept, the way it was before fix 3.11 (owner, 2026-12-27, A-1: `Season 1/ep01.mkv` → `ep01.mkv`). Names the
+/// user types keep everything (`clean_file_name`).
+pub fn plain_file_name(name: &str) -> String {
+    clean_file_name(name.rsplit(['/', '\\']).find(|s| !s.trim().is_empty()).unwrap_or(name))
+}
+
+/// `name` with " (n)" added for a name that is taken: "film (1).mkv", and "a (1).tar.gz" for a .tar.* file
+/// (fix 3.12: it used to be "a.tar (1).gz").
+pub fn numbered_name(name: &str, n: u32) -> String {
+    let p = std::path::Path::new(name);
+    let mut stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let mut ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    if !ext.is_empty() && stem.len() > 4 && stem.to_ascii_lowercase().ends_with(".tar") {
+        ext = format!("{}{ext}", &stem[stem.len() - 4..]);
+        stem.truncate(stem.len() - 4);
+    }
+    format!("{stem} ({n}){ext}")
+}
+
+/// T-16 (b): the longest full path (folder + name, UTF-16 units) a saved file gets on Windows. Windows' old limit is
+/// 260 with the ending zero; WinDM itself saves longer paths fine, but many programs (Explorer's Show in folder,
+/// players, the video tools on a PC without long-path support) can't open them. 20 are left for the hidden work
+/// folder (`.windm\`) and the tools' half-file endings (`.f137.mp4.part`).
+pub const MAX_FULL_PATH: usize = 240;
+/// A shortened name keeps at least this many characters, however long the folder is.
+const MIN_STEM: usize = 20;
+
+/// `name` (already clean) shortened so `<dir>\<name>` stays within [`MAX_FULL_PATH`] on Windows, with `room` more
+/// characters free for " (1)" added later. The ending (".mp4", ".tar.gz") is kept; the name is cut at its end. Other
+/// systems have no such path limit: the name is returned as it is.
+pub fn fit_name(dir: &std::path::Path, name: &str, room: usize) -> String {
+    if !cfg!(windows) {
+        return name.to_string();
+    }
+    fit_name_within(dir.to_string_lossy().encode_utf16().count() + 1, name, room, MAX_FULL_PATH)
+}
+
+/// [`fit_name`] for a folder of `dir_len` characters (with its separator) and a limit of `max` (tested everywhere).
+pub fn fit_name_within(dir_len: usize, name: &str, room: usize, max: usize) -> String {
+    let len = |s: &str| s.encode_utf16().count();
+    if dir_len + len(name) + room <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = stem_and_ext(name);
+    let keep = max.saturating_sub(dir_len + len(&ext) + room).max(MIN_STEM);
+    let mut short = String::new();
+    for c in stem.chars() {
+        if len(&short) + c.len_utf16() > keep {
+            break;
+        }
+        short.push(c);
+    }
+    let short = short.trim_end_matches(['.', ' ']);
+    format!("{}{ext}", if short.is_empty() { "download" } else { short })
+}
+
+/// "a.tar.gz" → ("a", ".tar.gz"), "film.mkv" → ("film", ".mkv"), "README" → ("README", ""). A long "ending" (over 10
+/// characters, a dot inside a title) isn't one.
+fn stem_and_ext(name: &str) -> (String, String) {
+    let p = std::path::Path::new(name);
+    let mut stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let mut ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    if ext.chars().count() > 11 {
+        return (name.to_string(), String::new());
+    }
+    if !ext.is_empty() && stem.len() > 4 && stem.to_ascii_lowercase().ends_with(".tar") {
+        ext = format!("{}{ext}", &stem[stem.len() - 4..]);
+        stem.truncate(stem.len() - 4);
+    }
+    (stem, ext)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,10 +478,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn t16b_long_names_are_cut_to_fit_and_keep_their_ending() {
+        // Fits: unchanged.
+        assert_eq!(fit_name_within(100, "film.mkv", 0, 240), "film.mkv");
+        // A 200-character name in a 100-character folder: cut to 240 in all, ending kept.
+        let long = format!("{}.mkv", "a".repeat(196));
+        let short = fit_name_within(100, &long, 0, 240);
+        assert_eq!(short.chars().count(), 140);
+        assert!(short.ends_with("aaa.mkv"));
+        // Room for " (1)" is kept free; ".tar.gz" stays whole; a cut never ends on a dot or a space.
+        assert_eq!(fit_name_within(230, "backup of the old server.tar.gz", 0, 240), "backup of the old se.tar.gz");
+        assert_eq!(fit_name_within(200, &format!("{}.zip", "b".repeat(60)), 4, 240).chars().count(), 36);
+        assert_eq!(fit_name_within(213, &format!("{}  . x.mp4", "c".repeat(20)), 0, 240), format!("{}.mp4", "c".repeat(20)));
+        // A folder that is already too long still keeps 20 characters of the name.
+        assert_eq!(fit_name_within(300, &format!("{}.pdf", "d".repeat(50)), 0, 240), format!("{}.pdf", "d".repeat(20)));
+        // Characters outside the basic range (emoji: two UTF-16 units) are never split.
+        let emoji = format!("{}.txt", "😀".repeat(100));
+        assert!(fit_name_within(200, &emoji, 0, 240).starts_with("😀"));
+    }
+
+    #[test]
     fn clean_file_name_keeps_files_inside_their_folder() {
-        assert_eq!(clean_file_name("..\\..\\Windows\\evil.dll"), "evil.dll");
-        assert_eq!(clean_file_name("C:\\Users\\me\\Startup\\run.exe"), "run.exe");
-        assert_eq!(clean_file_name("../../etc/passwd"), "passwd");
+        // Fix 3.11: folders in a name become part of the name (`_`), never a folder.
+        assert_eq!(clean_file_name("..\\..\\Windows\\evil.dll"), ".._.._Windows_evil.dll");
+        assert_eq!(clean_file_name("C:\\Users\\me\\Startup\\run.exe"), "C__Users_me_Startup_run.exe");
+        assert_eq!(clean_file_name("../../etc/passwd"), ".._.._etc_passwd");
         assert_eq!(clean_file_name(".."), "download");
         assert_eq!(clean_file_name("con.txt"), "_con.txt");
         assert_eq!(clean_file_name("COM1"), "_COM1");
@@ -416,6 +510,44 @@ mod tests {
         assert_eq!(clean_file_name("a<b>c?.mkv"), "a_b_c_.mkv");
         assert_eq!(clean_file_name("The.Wind.Rises.mkv"), "The.Wind.Rises.mkv");
         assert!(clean_file_name(&"x".repeat(400)).len() <= 200);
+    }
+
+    /// Fix 3.11: a typed name with / or \ keeps everything before the slash; the slash becomes `_` like the other
+    /// characters (and like Rename), so the file still stays inside its folder.
+    #[test]
+    fn fix_3_11_a_slash_becomes_underscore_and_nothing_is_dropped() {
+        assert_eq!(clean_file_name(r#"p3 a<b>:"c/d\e\/f?*.iso"#), "p3 a_b___c_d_e__f__.iso");
+        assert_eq!(clean_file_name("AC/DC - Thunder.mp3"), "AC_DC - Thunder.mp3");
+        for bad in ["..\\..\\Windows\\evil.dll", "C:\\Users\\me\\Startup\\run.exe", "../../etc/passwd", "a/../b", "/", "\\"] {
+            let n = clean_file_name(bad);
+            assert!(!n.contains(['/', '\\']) && n != "." && n != ".." && !n.is_empty(), "{bad} → {n} could leave its folder");
+        }
+    }
+
+    /// A-1: names from servers, aria2 and torrents keep only their last part; typed names keep everything.
+    #[test]
+    fn a1_names_not_typed_keep_their_last_part() {
+        assert_eq!(plain_file_name("Season 1/ep01.mkv"), "ep01.mkv");
+        assert_eq!(plain_file_name("a\\b\\c.zip"), "c.zip");
+        assert_eq!(plain_file_name("dir/"), "dir");
+        assert_eq!(plain_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(plain_file_name(".."), "download");
+        assert_eq!(plain_file_name("film.mkv"), "film.mkv");
+        assert_eq!(clean_file_name("Season 1/ep01.mkv"), "Season 1_ep01.mkv");
+    }
+
+    /// Fix 3.12: the number for a name that is taken goes before ".tar.gz" (and the other .tar.* endings), not into it.
+    #[test]
+    fn fix_3_12_the_number_goes_before_a_tar_ending() {
+        assert_eq!(numbered_name("a.tar.gz", 1), "a (1).tar.gz");
+        assert_eq!(numbered_name("linux-6.1.tar.xz", 2), "linux-6.1 (2).tar.xz");
+        assert_eq!(numbered_name("b.TAR.BZ2", 1), "b (1).TAR.BZ2");
+        assert_eq!(numbered_name("film.mkv", 1), "film (1).mkv");
+        assert_eq!(numbered_name("README", 3), "README (3)");
+        assert_eq!(numbered_name(".bashrc", 1), ".bashrc (1)");
+        assert_eq!(numbered_name("x.tar", 1), "x (1).tar");
+        assert_eq!(numbered_name("日本語.zip", 1), "日本語 (1).zip");
+        assert_eq!(numbered_name("é.gz", 1), "é (1).gz");
     }
 
     #[test]

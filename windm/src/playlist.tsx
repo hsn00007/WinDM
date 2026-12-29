@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { makeStyles, mergeClasses } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { Checkbox } from "./ui/Toggles";
-import { api, formatBytes, formatDuration, PlaylistInfo, Queue, Quality, Settings, VideoInfo } from "./api";
+import { api, formatBytes, formatDuration, isYouTube, PlaylistInfo, Queue, Quality, Settings, VideoInfo, pathSep } from "./api";
 import { I } from "./icons";
 import { NameIcon } from "./fileicon";
 import { pickFolder } from "./pages";
@@ -115,7 +115,7 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
   const clean = (list?.title ?? "Playlist").replace(/[<>:"/\\|?*]/g, " ").trim().slice(0, 120) || "Playlist";
   // Settings › Playlist folder: the playlist gets a folder of its own (on by default).
   const base = tab === "audio" ? pending.musicFolder : pending.folder;
-  const folder = directory ?? (settings.playlistFolder === false ? base : `${base}\\${clean}`);
+  const folder = directory ?? (settings.playlistFolder === false ? base : `${base}${pathSep(base)}${clean}`);
   const entries = list?.entries ?? [];
   const shown = entries.map((e, i) => ({ e, i })).filter(({ e }) => !filter || e.title.toLowerCase().includes(filter.toLowerCase()));
   const pickable = shown.filter(({ e }) => !e.unavailable);
@@ -123,6 +123,9 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
   const someOn = pickable.some(({ i }) => picked.has(i));
   const maxLabel = max === "best" ? "the best quality" : `the best quality up to ${max}p`;
 
+  // Settings › Music format (MP3 by default). Made before `rowInfo`: `total` below calls it while drawing, and on Audio
+  // only a line made later is not there yet (the window went blank, fix 23).
+  const musicFormat = (settings.musicFormat ?? "mp3").toUpperCase();
   const rowInfo = (url: string) => {
     const info = details[url];
     if (info === undefined) return { sub: "", size: undefined as number | undefined, approx: false };
@@ -139,9 +142,12 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
   const total = useMemo(() => [...picked].reduce((sum, i) => sum + (entries[i] ? rowInfo(entries[i].url).size ?? 0 : 0), 0), [picked, details, tab, max, list]);
   const looking = entries.some((e) => !e.unavailable && details[e.url] === undefined);
 
+  // NEXT_CHANGES 22: the same remembered tick as the Download video window; one .txt per video (owner, 2026-12-28).
+  const [transcript, setTranscript] = useState(!!settings.videoTranscript);
+  const offerTranscript = isYouTube(pending.url);
+  const wantTranscript = offerTranscript && transcript;
+
   const exists = useExistsMany(settings);
-  // Settings › Music format (MP3 by default).
-  const musicFormat = (settings.musicFormat ?? "mp3").toUpperCase();
   const start = async (later: boolean, queue?: string) => {
     if (!list) return;
     setBusy(true);
@@ -168,7 +174,7 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
           directory: folder,
           start: !later,
           queue: later ? queue : undefined,
-          extras: { number: i + 1, ...named },
+          extras: { number: i + 1, ...named, transcript: wantTranscript || undefined },
         });
         added.push(t.id);
       }
@@ -276,6 +282,12 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
               </div>
             );
           })}
+          {/* A search that leaves nothing says so (fix 3.15: the list was just empty). */}
+          {entries.length > 0 && shown.length === 0 && (
+            <div className={s.row} style={{ color: c.text2 }}>
+              Nothing matches “{filter}”.
+            </div>
+          )}
         </div>
         <span className={s.summary}>
           {[`${picked.size} of ${entries.length} picked`, total ? `about ${formatBytes(total)}${looking ? " so far" : ""}` : null, tab === "audio" ? `each as ${musicFormat} (best sound).` : `each video in ${maxLabel}.`]
@@ -296,6 +308,16 @@ export function PlaylistWindow({ pending, settings, queues, onDone }: { pending:
             Browse
           </Button>
         </FormRow>
+        {offerTranscript && (
+          <Checkbox
+            label="Also download the transcript"
+            checked={transcript}
+            onChange={(_, d) => {
+              setTranscript(!!d.checked);
+              api.setSettings({ ...settings, videoTranscript: !!d.checked }).catch(() => {});
+            }}
+          />
+        )}
       </div>
       <StartFooter
         id={pending.id}

@@ -12,17 +12,18 @@ import { I } from "./icons";
 import { c } from "./theme";
 import { Button } from "./ui/Button";
 import { CardToolbar, Grow } from "./ui/Card";
+import { Dialog } from "./ui/Dialog";
 import { Switcher } from "./ui/Switcher";
 import { StatusLabel } from "./ui/Table";
 
 /** The log, kept current by the backend's `error-logged` event. */
-export function useErrorLog(onLogged?: (e: ErrorEntry, toast: boolean) => void) {
+export function useErrorLog(onLogged?: (e: ErrorEntry, toast: boolean, title?: string) => void) {
   const [list, setList] = useState<ErrorEntry[]>([]);
   useEffect(() => {
     api.errorLog().then(setList).catch(() => {});
-    const un = listen<{ entry: ErrorEntry; toast: boolean }>("error-logged", (ev) => {
+    const un = listen<{ entry: ErrorEntry; toast: boolean; title?: string | null }>("error-logged", (ev) => {
       setList((l) => [ev.payload.entry, ...l.filter((x) => x.id !== ev.payload.entry.id)]);
-      onLogged?.(ev.payload.entry, ev.payload.toast);
+      onLogged?.(ev.payload.entry, ev.payload.toast, ev.payload.title ?? undefined);
     });
     return () => void un.then((f) => f());
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -40,9 +41,10 @@ export const when = (at: number) => {
   return `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`;
 };
 
-/** One line of plain text per error (Copy / Copy all). */
+/** One line of plain text per error (Copy / Copy all): a message's technical lines (#162) join its first one (7.14:
+ *  Copy of one entry gave two lines; errors.rs `line` does the same for Export). */
 export const errorText = (e: ErrorEntry) =>
-  [new Date(e.at).toLocaleString(undefined, { hour12: true }), `WinDM ${e.version}`, e.area, e.place, e.message, e.solvedIn ? `solved in ${e.solvedIn}` : "", e.seenAgain ? `seen again (was solved in ${e.seenAgain})` : ""]
+  [new Date(e.at).toLocaleString(undefined, { hour12: true }), `WinDM ${e.version}`, e.area, e.place, e.message.split("\n").map((l) => l.trim()).filter(Boolean).join(" · "), e.solvedIn ? `solved in ${e.solvedIn}` : "", e.seenAgain ? `seen again (was solved in ${e.seenAgain})` : ""]
     .filter(Boolean)
     .join(" · ");
 
@@ -129,7 +131,10 @@ export function ErrorLogPage({ list, setList }: { list: ErrorEntry[]; setList: (
       .then((path) => notify.success("Log exported", path.split(/[\\/]/).pop(), { label: "Open folder", onClick: () => void api.openFolder(path).catch(() => {}) }))
       .catch((e) => notify.error("Couldn't export the log", String(e)));
 
+  // Clear asks first (owner decision S-39); `clearing` is the tab it was asked on.
+  const [clearing, setClearing] = useState<typeof tab | null>(null);
   const clear = () => {
+    setClearing(null);
     if (tab === "activity") {
       api.clearActivity().then(() => setActivity([])).catch(() => {});
       return;
@@ -151,7 +156,7 @@ export function ErrorLogPage({ list, setList }: { list: ErrorEntry[]; setList: (
           ]}
         />
         <Grow />
-        <Button look="secondary" icon={<I.Close size={16} />} disabled={rows.length === 0} onClick={clear}>
+        <Button look="secondary" icon={<I.Close size={16} />} disabled={rows.length === 0} onClick={() => setClearing(tab)}>
           {tab === "solved" ? "Clear solved" : "Clear"}
         </Button>
         <Button look="secondary" icon={<I.Download size={16} />} disabled={list.length + activity.length === 0} onClick={exportAll}>
@@ -176,7 +181,8 @@ export function ErrorLogPage({ list, setList }: { list: ErrorEntry[]; setList: (
           </span>
         </div>
       ) : (
-        <div className={s.list} role="list" aria-label="Error log">
+        // key: another tab opens at its top, not at the last tab's scroll place (7.14: Solved opened in the middle).
+        <div key={tab} className={s.list} role="list" aria-label="Error log">
           {rows.slice(0, limit).map((e) => (
             <div key={e.id} role="listitem" className={mergeClasses(s.card, selected === e.id && s.selected)} onClick={() => setSelected(e.id)}>
               <span className={s.cardIcon} style={{ color: tab === "open" ? c.critical : tab === "solved" ? c.success : c.text2 }}>
@@ -211,6 +217,22 @@ export function ErrorLogPage({ list, setList }: { list: ErrorEntry[]; setList: (
                 ? "Errors that didn't happen again after an update: your history of what got fixed. Kept until you clear them."
                 : "Links show only the site's name. Delete any line you don't want to share, then Copy all or Export (Export saves errors and activity as one text file)."}
           </div>}
+      <Dialog
+        open={clearing !== null}
+        onClose={() => setClearing(null)}
+        title={tab === "open" ? "Clear the open errors?" : tab === "solved" ? "Clear the solved errors?" : "Clear the activity?"}
+        width={440}
+        footer={
+          <>
+            <Button onClick={() => setClearing(null)}>Cancel</Button>
+            <Button look="primary" onClick={clear}>
+              {tab === "solved" ? "Clear solved" : "Clear"}
+            </Button>
+          </>
+        }
+      >
+        {`${rows.length} ${rows.length === 1 ? "entry is" : "entries are"} removed from the Error log.`}
+      </Dialog>
     </div>
   );
 }

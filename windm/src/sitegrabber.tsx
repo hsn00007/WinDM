@@ -10,13 +10,14 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Body1, Button, Caption1, Input, makeStyles, mergeClasses, Text, tokens, Tooltip } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
-import { api, AppState, formatBytes, SavedSite, SiteFile } from "./api";
+import { api, AppState, formatBytes, HIDDEN_SITE_FILES, rememberedPage, SavedSite, SiteFile } from "./api";
 import { GrabberPage, HandedLinks, PreviewDialog, PreviewItem, previewKind } from "./grabber";
 import type { SvgGrab } from "./svggrabber";
 // The SVG editor (with SVGO, the biggest library) loads only when it's opened (phase 8: smaller start).
 const Editor = lazy(() => import("./svggrabber").then((m) => ({ default: m.Editor })));
 const SvgGrabberPage = lazy(() => import("./svggrabber").then((m) => ({ default: m.SvgGrabberPage })));
 import { GifsPage } from "./gifs";
+import { GrabProgress } from "./grabprogress";
 import { NameIcon } from "./fileicon";
 import { ExplorerMenu } from "./menu";
 import { MenuItem } from "./ui/Menu";
@@ -30,6 +31,8 @@ import { Button as V2Button } from "./ui/Button";
 import { Field } from "./ui/Field";
 import { Switcher } from "./ui/Switcher";
 import { Grow } from "./ui/Card";
+import { notify } from "./ui/Toast";
+import { CutText } from "./ui/Table";
 
 // Figma 175019-7175 (saved site); values in docs/plans/phase-6.md.
 const useStyles = makeStyles({
@@ -40,16 +43,21 @@ const useStyles = makeStyles({
   siteName: { fontSize: "18px", lineHeight: "24px", fontWeight: tokens.fontWeightSemibold, color: c.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   siteLine: { fontSize: "12px", lineHeight: "16px", color: c.text3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   actions: { display: "flex", gap: "6px", flexWrap: "wrap", paddingTop: "6px" },
-  bar: { display: "flex", alignItems: "center", gap: "10px", padding: "4px 16px 6px", flexShrink: 0, flexWrap: "wrap" },
+  // 5.22: one line at every width (picking swaps "Select all" for the pick buttons; when the bar wrapped, every card
+  // moved down a row): the format chips scroll sideways instead.
+  bar: { display: "flex", alignItems: "center", gap: "10px", padding: "4px 16px 6px", flexShrink: 0, flexWrap: "nowrap", minWidth: 0 },
+  formats: { flex: "0 1 auto", minWidth: 0, overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none" },
   filter: { width: "220px" },
   scroll: { flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", display: "flex", flexDirection: "column", gap: "16px", padding: "6px 16px 16px" },
   group: { display: "flex", flexDirection: "column", gap: "8px" },
   sectionHead: { display: "flex", alignItems: "center", gap: "6px" },
   sectionTitle: { fontSize: "13px", lineHeight: "18px", fontWeight: tokens.fontWeightSemibold, color: c.text },
   sectionCount: { fontSize: "12px", lineHeight: "16px", color: c.text3 },
-  grid: { display: "flex", flexWrap: "wrap", gap: "10px" },
+  // T-2 (owner, 2026-12-29): a new column as soon as one more 160 px card fits; the cards only share what's left over
+  // (less than one card), so no empty band on the right and no huge cards on a wide window.
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: "10px" },
   card: {
-    width: "160px",
+    minWidth: 0,
     padding: 0,
     textAlign: "left",
     font: "inherit",
@@ -70,9 +78,12 @@ const useStyles = makeStyles({
   cardOn: { backgroundColor: c.selected, ":hover": { backgroundColor: c.selected } },
   tick: { position: "absolute", top: "6px", left: "6px", zIndex: 1, opacity: 0, transitionProperty: "opacity", transitionDuration: tokens.durationFaster, display: "flex", padding: "3px", borderRadius: "6px", backgroundColor: c.frost },
   tickOn: { opacity: 1 },
-  pickBar: { display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", color: c.text2 },
+  pickBar: { display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", color: c.text2, whiteSpace: "nowrap", flexShrink: 0 },
   art: { height: "96px", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", color: c.text, backgroundColor: c.field },
   artImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
+  // 5.20: a page picture shows its top, like the site's picture (miniImg): the middle of a tall page, or the empty
+  // space under a short one, showed instead.
+  artPage: { objectPosition: "top" },
   artSvg: { maxWidth: "60%", maxHeight: "60%", objectFit: "contain", display: "block" },
   meta: { padding: "8px 10px 10px", display: "flex", flexDirection: "column", gap: "2px", minWidth: 0 },
   metaName: { fontSize: "13px", lineHeight: "18px", color: c.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
@@ -106,9 +117,13 @@ export function SiteGrabberLists({ value, query, onSelect }: { value: string; qu
         <SideItem value="gifs" icon={<I.Gif />} label="GIFs & stickers" count={gifs || undefined} />
       </SideGroup>
       <SideGroup id="saved-sites" label="Saved sites">
-        {shown.map((x) => (
-          <SideItem key={x.site} value={x.site} icon={<I.Site />} label={x.site} count={x.count || undefined} />
-        ))}
+        {shown.flatMap((x) => [
+          <SideItem key={x.site} value={x.site} icon={<I.Site />} label={x.site} count={x.count || undefined} />,
+          // T-4 (owner, 2026-12-29): each grabbed page is its own item under its site, shown while the site is open.
+          ...(value === x.site || value.startsWith(`${x.site}/`) ? (x.pages ?? []) : []).map((pg) => (
+            <SideItem key={`${x.site}/${pg.page}`} value={`${x.site}/${pg.page}`} icon={<I.Browser />} label={pg.page} count={pg.count || undefined} sub />
+          )),
+        ])}
         {shown.length === 0 && <Caption1 style={{ padding: "4px 10px", color: c.text3 }}>{q ? "No site matches" : "Nothing saved yet"}</Caption1>}
       </SideGroup>
     </SideNav>
@@ -155,7 +170,7 @@ function groupOf(f: SiteFile, site: string): Group {
 }
 
 /** The picture of a saved file, loaded when the card scrolls into view. */
-function Art({ file }: { file: SiteFile }) {
+function Art({ file, page }: { file: SiteFile; page?: boolean }) {
   const s = useStyles();
   const ref = useRef<HTMLDivElement>(null);
   const [src, setSrc] = useState<string | null>(null);
@@ -177,7 +192,7 @@ function Art({ file }: { file: SiteFile }) {
   return (
     <div ref={ref} className={s.art}>
       {src && !broken ? (
-        <img className={e === "svg" ? s.artSvg : s.artImg} src={src} alt="" onError={() => setBroken(true)} />
+        <img className={e === "svg" ? s.artSvg : mergeClasses(s.artImg, page && s.artPage)} src={src} alt="" onError={() => setBroken(true)} />
       ) : e === "pdf" ? (
         <I.Pdf size={28} />
       ) : e === "html" || e === "htm" || e === "mhtml" ? (
@@ -195,13 +210,24 @@ function Art({ file }: { file: SiteFile }) {
  * previews. */
 function Card({ art, name, info, onOpen, onPreview, onMenu, picked, onPick }: { art: React.ReactNode; name: string; info: string; onOpen: () => void; onPreview?: () => void; onMenu?: (x: number, y: number) => void; picked?: boolean; onPick?: (e: { ctrlKey: boolean; shiftKey: boolean }) => void }) {
   const s = useStyles();
+  // 5.01: the preview waits a moment, so a double-click opens the file (the first click's preview took the second
+  // click and closed again, or stayed open).
+  const later = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(later.current), []);
   return (
     <button
       type="button"
       className={mergeClasses(s.card, picked && s.cardOn)}
       style={onPreview ? { cursor: "zoom-in" } : undefined}
-      onClick={(e) => (onPick && (e.ctrlKey || e.metaKey || e.shiftKey) ? onPick({ ctrlKey: true, shiftKey: e.shiftKey }) : onPreview?.())}
-      onDoubleClick={onOpen}
+      onClick={(e) => {
+        if (onPick && (e.ctrlKey || e.metaKey || e.shiftKey)) return onPick({ ctrlKey: true, shiftKey: e.shiftKey });
+        window.clearTimeout(later.current);
+        if (onPreview && e.detail < 2) later.current = window.setTimeout(onPreview, 300);
+      }}
+      onDoubleClick={() => {
+        window.clearTimeout(later.current);
+        onOpen();
+      }}
       onKeyDown={(e) => e.key === "Enter" && onOpen()}
       onContextMenu={(e) => {
         if (!onMenu) return;
@@ -217,7 +243,7 @@ function Card({ art, name, info, onOpen, onPreview, onMenu, picked, onPick }: { 
       )}
       {art}
       <div className={s.meta}>
-        <span className={s.metaName}>{name}</span>
+        <CutText full={name} className={s.metaName} />
         <span className={s.metaInfo}>{info}</span>
       </div>
     </button>
@@ -233,15 +259,21 @@ const typeOf = (f: SiteFile) => {
   return e === "jpeg" ? "jpg" : e === "htm" ? "html" : e;
 };
 const typeRank = (t: string) => (TYPE_ORDER.includes(t) ? TYPE_ORDER.indexOf(t) : TYPE_ORDER.length);
-const HIDDEN_FILES = "windm-hidden-site-files";
-const readHidden = (): string[] => {
+const HIDDEN_FILES = HIDDEN_SITE_FILES;
+// Fix 8: a file is taken off with its saved time and comes back when it is saved again (newer), like a site
+// ("Remove from list"). Older entries are just the path.
+export type HiddenFile = string | { path: string; at: number };
+const hiddenPath = (h: HiddenFile) => (typeof h === "string" ? h : h.path);
+/** The twin of site.rs `hidden_count` (test/twins.json runs the same cases on both). */
+export const isHidden = (list: HiddenFile[], f: Pick<SiteFile, "path" | "at">) => list.some((h) => (typeof h === "string" ? h === f.path : h.path === f.path && f.at <= h.at));
+const readHidden = (): HiddenFile[] => {
   try {
     return JSON.parse(localStorage.getItem(HIDDEN_FILES) ?? "[]");
   } catch {
     return [];
   }
 };
-const writeHidden = (paths: string[]) => {
+const writeHidden = (paths: HiddenFile[]) => {
   try {
     localStorage.setItem(HIDDEN_FILES, JSON.stringify(paths.slice(-5000)));
   } catch {
@@ -249,25 +281,29 @@ const writeHidden = (paths: string[]) => {
   }
 };
 
-function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: string; query: string; onGrab: (url: string) => void; onSvgs: (g: SvgGrab) => void; onRemoved: () => void }) {
+/** `page` (T-4): one grabbed page of the site (its folder's name): only its files. Without it: everything saved from the
+ *  site, its pages and the files saved before pages had folders. */
+function SavedSiteView({ site, page, onGrab, onSvgs, onRemoved }: { site: string; page?: string; onGrab: (url: string) => void; onSvgs: (g: SvgGrab) => void; onRemoved: () => void }) {
   const s = useStyles();
   const p = usePageStyles();
   const [files, setFiles] = useState<SiteFile[] | null>(null);
   // Owner (v1.9.2 #100): pick files and take them off this list; the files stay on the PC (like "Remove from list"
   // for a site). Kept in this PC's WinDM data (localStorage).
-  const [hiddenFiles, setHiddenFiles] = useState<string[]>(readHidden);
+  const [hiddenFiles, setHiddenFiles] = useState<HiddenFile[]>(readHidden);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const anchor = useRef<string | null>(null);
   // Owner (v1.8 test #76): a file-type filter like the grab page instead of Pages / SVGs / Images / Videos.
   const [format, setFormat] = useState("all");
   const [preview, setPreview] = useState<number | null>(null);
-  const [editing, setEditing] = useState<{ name: string; svg: string; source: string } | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ name: string; svg: string; source: string; page?: string } | null>(null);
   const [text, setText] = useState("");
   const [menu, setMenu] = useState<{ file: SiteFile; x: number; y: number } | null>(null);
   const [shot, setShot] = useState<string | null>(null);
   const load = () => {
-    api.siteFiles(site).then(setFiles).catch(() => setFiles([]));
+    api
+      .siteFiles(site)
+      .then((all) => setFiles(page ? all.filter((f) => f.page === page) : all))
+      .catch(() => setFiles([]));
   };
   useEffect(() => {
     setFiles(null);
@@ -276,11 +312,13 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
     setPreview(null);
     setShot(null);
     load();
-  }, [site]);
-  const q = (text || query).trim().toLowerCase();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [site, page]);
+  // 5.07: only this page's "Filter by name"; the side bar's box searches sites (its own list), not this site's files.
+  const q = text.trim().toLowerCase();
   // Only files that were saved (owner, v1.9.2 #100: a page's SVG grabs that were never saved don't show; saved SVGs
   // show one by one under SVG).
-  const named = useMemo(() => [...(files ?? [])].filter((f) => !hiddenFiles.includes(f.path) && (!q || f.name.toLowerCase().includes(q))).sort((a, b) => b.at - a.at), [files, q, hiddenFiles]);
+  const named = useMemo(() => [...(files ?? [])].filter((f) => !isHidden(hiddenFiles, f) && (!q || f.name.toLowerCase().includes(q))).sort((a, b) => b.at - a.at), [files, q, hiddenFiles]);
   // One filter per file type found, in the owner's order (SVG, PNG, PDF, HTML, MP4, JPG), then the rest by count.
   const present = useMemo(() => {
     const count = new Map<string, number>();
@@ -300,32 +338,35 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
     setPicked(next);
   };
   const removePicked = () => {
-    const next = [...hiddenFiles, ...picked];
+    const next = [...hiddenFiles.filter((h) => !picked.has(hiddenPath(h))), ...(files ?? []).filter((f) => picked.has(f.path)).map((f) => ({ path: f.path, at: f.at }))];
     setHiddenFiles(next);
     writeHidden(next);
     setPicked(new Set());
+    refreshSavedSites(); // 5.14: the side bar's count follows
   };
   const items: PreviewItem[] = shown.map((f) => ({ name: f.name, ext: ext(f.name), category: "other", size: f.size, path: f.path }));
   const canPreview = (i: number) => !!previewKind(items[i]) && shown[i].size > 0;
+  // T-4: an edited SVG is saved next to it, in its page's folder.
   const editSvg = (path: string, name: string) =>
     api
       .readMedia(path)
-      .then((d) => setEditing({ name, svg: new TextDecoder().decode(Uint8Array.from(atob(d.split(",")[1] ?? ""), (ch) => ch.charCodeAt(0))), source: "file" }))
+      .then((d) => setEditing({ name, svg: new TextDecoder().decode(Uint8Array.from(atob(d.split(",")[1] ?? ""), (ch) => ch.charCodeAt(0))), source: "file", page: (files ?? []).find((f) => f.path === path)?.page ?? page }))
       .catch(() => {});
   // The site's picture: its newest saved page picture.
   const pagePng = (files ?? []).filter((f) => groupOf(f, site) === "pages" && ext(f.name) === "png").sort((a, b) => b.at - a.at)[0];
   useEffect(() => {
     if (pagePng && pagePng.size < 20 * 1024 * 1024) api.readMedia(pagePng.path).then(setShot).catch(() => {});
   }, [pagePng?.path]);
-  const total = named.length;
+  // 1.08: what is saved, not what the search or the filter leaves (that said "Nothing saved" while a file was there).
+  const total = (files ?? []).filter((f) => !isHidden(hiddenFiles, f)).length;
   const newest = Math.max(0, ...(files ?? []).map((f) => f.at));
-  const lastPage: string | undefined = undefined;
+  const lastPage = (page && rememberedPage(`${site}/${page}`)) || rememberedPage(site);
   const fileCard = (f: SiteFile, i: number) => (
     <Card
       key={f.path}
       picked={picked.has(f.path)}
       onPick={(e) => pickFile(f, e)}
-      art={<Art file={f} />}
+      art={<Art file={f} page={groupOf(f, site) === "pages"} />}
       name={f.name}
       info={`${(ext(f.name) || "file").toUpperCase()} · ${formatBytes(f.size)}`}
       onOpen={() => api.openPath(f.path)}
@@ -335,16 +376,32 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
   );
   const folderOf = async () => {
     const kind = (files ?? [])[0]?.kind ?? "Link Grabber";
-    api.openFolder(await api.grabFolder(kind, site));
+    api.openFolder(await api.grabFolder(kind, site, page));
+  };
+  // A page: Remove from list takes its files off the list (they stay on the PC), like picking them all. A site: the
+  // whole site, as before.
+  const removeFromList = () => {
+    if (!page)
+      return void api.hideSite(site).then(() => {
+        refreshSavedSites();
+        onRemoved();
+      });
+    const all = files ?? [];
+    const next = [...hiddenFiles.filter((h) => !all.some((f) => f.path === hiddenPath(h))), ...all.map((f) => ({ path: f.path, at: f.at }))];
+    setHiddenFiles(next);
+    writeHidden(next);
+    refreshSavedSites();
+    onRemoved();
   };
 
   return (
     <>
       <div className={s.head}>
-        <div className={s.mini}>{shot ? <img className={s.miniImg} src={shot} alt="" /> : <I.Site size={28} />}</div>
+        <div className={s.mini}>{shot ? <img className={s.miniImg} src={shot} alt="" onError={() => setShot(null)} /> : <I.Site size={28} />}</div>
         <div className={s.info}>
-          <span className={s.siteName}>{site}</span>
+          <span className={s.siteName}>{page ?? site}</span>
           <span className={s.siteLine}>
+            {page && `${site} · `}
             {files === null ? "Loading…" : `${total} ${total === 1 ? "thing" : "things"} saved${newest ? ` · last saved ${new Date(newest).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: true })}` : ""}`}
           </span>
           <div className={s.actions}>
@@ -354,15 +411,7 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
             <V2Button icon={<I.Folder size={14} />} onClick={folderOf}>
               Open folder
             </V2Button>
-            <V2Button
-              icon={<I.Delete size={14} />}
-              onClick={() =>
-                api.hideSite(site).then(() => {
-                  refreshSavedSites();
-                  onRemoved();
-                })
-              }
-            >
+            <V2Button icon={<I.Delete size={14} />} onClick={removeFromList}>
               Remove from list
             </V2Button>
           </div>
@@ -370,7 +419,9 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
       </div>
       <div className={s.bar}>
         <Field className={s.filter} contentBefore={<I.Filter size={14} />} value={text} placeholder="Filter by name" aria-label="Filter by name" onChange={(_, d) => setText(d.value)} />
-        <Switcher label="Formats" value={format} onChange={setFormat} items={[{ value: "all", label: `All (${named.length})` }, ...present.map(([e, n]) => ({ value: e, label: `${e.toUpperCase()} (${n})` }))]} />
+        <div className={s.formats}>
+          <Switcher label="Formats" value={format} onChange={setFormat} items={[{ value: "all", label: `All (${named.length})` }, ...present.map(([e, n]) => ({ value: e, label: `${e.toUpperCase()} (${n})` }))]} />
+        </div>
         <Grow />
         {picked.size > 0 ? (
           <span className={s.pickBar}>
@@ -395,7 +446,9 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
         {files === null ? (
           <Spinner size="small" />
         ) : total === 0 ? (
-          <div className={s.none}>Nothing saved from this site.</div>
+          <div className={s.none}>{page ? "Nothing saved from this page." : "Nothing saved from this site."}</div>
+        ) : named.length === 0 ? (
+          <div className={s.none}>No files match the filter.</div>
         ) : (
           <>
             {(format === "all" ? present.map(([t]) => t) : [format]).map((t) => {
@@ -422,6 +475,7 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
           items={items}
           index={preview}
           setIndex={setPreview}
+          canPreview={canPreview}
           actions={(item) => (
             <>
               {item.ext === "svg" && (
@@ -442,13 +496,20 @@ function SavedSiteView({ site, query, onGrab, onSvgs, onRemoved }: { site: strin
       )}
       {editing && (
         <Suspense fallback={null}>
-          <Editor item={editing} site={site} onClose={() => setEditing(null)} onSaved={(msg) => setSaved(msg)} />
+          {/* 5.06: saved says so in a toast with Open folder, as on the SVG page (owner, 2026-12-20: no bars), and the
+              new file shows at once (it showed only after Refresh). */}
+          <Editor
+            item={editing}
+            site={site}
+            page={editing.page}
+            onClose={() => setEditing(null)}
+            onSaved={(msg, folder) => {
+              notify.success(msg, folder, { label: "Open folder", onClick: () => void api.openFolder(folder).catch(() => {}) });
+              load();
+              refreshSavedSites();
+            }}
+          />
         </Suspense>
-      )}
-      {saved && (
-        <Caption1 style={{ position: "absolute", bottom: 12, left: 16, color: c.text2 }} onClick={() => setSaved(null)}>
-          {saved}
-        </Caption1>
       )}
       {menu && (
         <ExplorerMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
@@ -476,14 +537,19 @@ export function SiteGrabber({
   handed,
   svgGrab,
   onStarted,
-  query,
   auto,
+  paste,
   onOpenSite,
+  onOpenDownloader,
+  onOpenTorrent,
   onSvgs,
   onBack,
   onClearSvgs,
   onCover,
+  fresh,
 }: {
+  /** T-6: a new number = open an empty Grab a new page. */
+  fresh?: number;
   /** The page link field, folded into an icon in a narrow window, is open and covers the title bar (#105). */
   onCover?: (on: boolean) => void;
   view: string;
@@ -492,9 +558,13 @@ export function SiteGrabber({
   state: AppState;
   handed: HandedLinks | null;
   auto?: { url: string; nonce: number } | null;
+  /** Ctrl+V on this page: the link goes into the page link field (not grabbed yet). */
+  paste?: { url: string; nonce: number; more?: boolean } | null;
+  /** The owner's link rule: a file / video link or a torrent typed here opens on its own page. */
+  onOpenDownloader: (url: string, route: "file" | "video") => void;
+  onOpenTorrent: (url: string) => void;
   svgGrab: SvgGrab | null;
   onStarted: (id: string) => void;
-  query: string;
   onOpenSite: (site: string) => void;
   onSvgs: (grab: SvgGrab) => void;
   onBack: () => void;
@@ -507,7 +577,8 @@ export function SiteGrabber({
   // The grab page stays mounted while the SVG page or a saved site is open, so Back finds everything as it was.
   const grabPage = (
     <div className={mergeClasses(s.page, view !== "links" && s.hidden)}>
-      <GrabberPage titleSlot={view === "links" ? titleSlot : null} state={state} handed={handed} auto={grabAgain && (!auto || grabAgain.nonce > auto.nonce) ? grabAgain : auto} onStarted={onStarted} onSvgs={onSvgs} onSaved={refreshSavedSites} onCover={onCover} />
+      {view === "links" && <GrabProgress tasks={state.tasks} />}
+      <GrabberPage titleSlot={view === "links" ? titleSlot : null} state={state} handed={handed} auto={grabAgain && (!auto || grabAgain.nonce > auto.nonce) ? grabAgain : auto} onStarted={onStarted} onSvgs={onSvgs} onSaved={refreshSavedSites} onCover={onCover} paste={paste} onOpenDownloader={onOpenDownloader} onOpenTorrent={onOpenTorrent} fresh={fresh} />
     </div>
   );
   let other: React.ReactNode = null;
@@ -528,15 +599,17 @@ export function SiteGrabber({
   else if (view !== "links")
     other = (
       <div className={s.page}>
+        <GrabProgress tasks={state.tasks} />
         <SavedSiteView
-          site={view}
-          query={query}
+          // T-4: "site/page" is one page of the site.
+          site={view.split("/")[0]}
+          page={view.includes("/") ? view.slice(view.indexOf("/") + 1) : undefined}
           onGrab={(url) => {
             setGrabAgain({ url, nonce: Date.now() });
             onOpenSite("links");
           }}
           onSvgs={onSvgs}
-          onRemoved={() => onOpenSite("links")}
+          onRemoved={() => onOpenSite(view.includes("/") ? view.split("/")[0] : "links")}
         />
       </div>
     );

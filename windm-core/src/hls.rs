@@ -439,15 +439,122 @@ pub async fn download_hls_from(
 ) -> Result<DownloadOutcome> {
     let media = tokio::select! {
         _ = cancel.cancelled() => return Ok(DownloadOutcome::Paused),
-        m = load_media_from(client, url, from, None) => m?,
+        m = load_media_from(client, url, from, None) => match m {
+            // Retry of a download whose link ran out (T-16 a): its pieces are kept; say what to do, not "403".
+            Err(e) if link_ran_out(&e) && std::fs::read_dir(pieces_dir(out)).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "piece")))) => {
+                return Err(WindmError::LinkExpired)
+            }
+            m => m?,
+        },
     };
-    download_media(client, &media, out, opts, cancel, progress_tx).await
+    let refresh = Arc::new(Refresher::new(client, url, from, &media));
+    download_pieces(client, &media, Some(refresh), out, opts, cancel, progress_tx).await
 }
 
 /// `download_hls` for a piece list already read.
 pub async fn download_media(
     client: &Client,
     media: &Media,
+    out: &Path,
+    opts: &DownloadOptions,
+    cancel: CancellationToken,
+    progress_tx: Option<ProgressTx>,
+) -> Result<DownloadOutcome> {
+    download_pieces(client, media, None, out, opts, cancel, progress_tx).await
+}
+
+/// Piece links that run out during a long download (T-16 a, owner 2026-12-29): many sites sign a stream's links
+/// with a token that's good for an hour or two, and its pieces then answer 403 / 404. The stream's list is read
+/// again from where it came (its own link, else the master list it was picked from, which also renews a token in
+/// the list's own link), and the pieces still to do go on with the fresh links. Only a list with the same pieces
+/// (same number and playing times) is used.
+struct Refresher {
+    client: Client,
+    url: String,
+    from: Option<String>,
+    source: String,
+    shape: Vec<f64>,
+    inits: usize,
+    /// (generation, the newest list; None until the first refresh), and whether reading a fresh one failed for the
+    /// current generation.
+    state: tokio::sync::Mutex<(u64, Option<Arc<Media>>, bool)>,
+}
+
+/// How often one download reads its list again (a site that keeps refusing doesn't make WinDM ask forever).
+const MAX_REFRESH: u64 = 20;
+
+impl Refresher {
+    fn new(client: &Client, url: &str, from: Option<&str>, m: &Media) -> Self {
+        Refresher {
+            client: client.clone(),
+            url: url.to_string(),
+            from: from.map(str::to_string),
+            source: m.source.clone(),
+            shape: m.pieces.iter().map(|p| p.duration).collect(),
+            inits: m.inits.len(),
+            state: tokio::sync::Mutex::new((0, None, false)),
+        }
+    }
+
+    fn same_pieces(&self, m: &Media) -> bool {
+        m.inits.len() == self.inits && m.pieces.len() == self.shape.len() && m.pieces.iter().zip(&self.shape).all(|(p, d)| (p.duration - d).abs() < 0.01)
+    }
+
+    async fn load(&self) -> Option<Media> {
+        if let Ok(m) = load_media_from(&self.client, &self.url, self.from.as_deref(), None).await {
+            if self.same_pieces(&m) {
+                return Some(m);
+            }
+        }
+        // The list's own link has run out too: the master list again, and the same quality from it.
+        let from = self.from.as_deref()?;
+        let (base, list) = read_playlist(&self.client, from).await.ok()?;
+        let uri = match list {
+            Playlist::Master(master) => master.variants.into_iter().map(|v| v.uri).find(|u| {
+                Url::parse(u).is_ok_and(|mut u| {
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    u.to_string() == self.source
+                })
+            })?,
+            Playlist::Media(_) => base.to_string(),
+        };
+        let m = load_media_from(&self.client, &uri, Some(from), None).await.ok()?;
+        self.same_pieces(&m).then_some(m)
+    }
+
+    /// A piece list newer than generation `seen`: its generation and the list. None = no fresh list works.
+    async fn fresh(&self, seen: u64) -> Option<(u64, Arc<Media>)> {
+        let mut st = self.state.lock().await;
+        if st.0 > seen {
+            return st.1.clone().map(|m| (st.0, m));
+        }
+        if st.2 || st.0 >= MAX_REFRESH {
+            return None;
+        }
+        match self.load().await {
+            Some(m) => {
+                st.0 += 1;
+                st.1 = Some(Arc::new(m));
+                st.1.clone().map(|m| (st.0, m))
+            }
+            None => {
+                st.2 = true;
+                None
+            }
+        }
+    }
+}
+
+/// The answers that mean a piece's link ran out.
+fn link_ran_out(e: &WindmError) -> bool {
+    matches!(e, WindmError::BadStatus(s, _) if matches!(s.as_u16(), 401 | 403 | 404 | 410))
+}
+
+async fn download_pieces(
+    client: &Client,
+    media: &Media,
+    refresh: Option<Arc<Refresher>>,
     out: &Path,
     opts: &DownloadOptions,
     cancel: CancellationToken,
@@ -466,7 +573,8 @@ pub async fn download_media(
         // Another stream (or the first run): start over.
         let _ = std::fs::remove_dir_all(&dir);
     }
-    std::fs::create_dir_all(&dir)?;
+    // The first thing in the shared hidden folder (I-10: another download may remove it while it's empty).
+    crate::state::in_work_dir(out, || std::fs::create_dir_all(&dir))?;
     std::fs::write(&info, serde_json::to_vec(&saved)?)?;
 
     let piece_path = |i: usize| dir.join(format!("{i:06}.piece"));
@@ -479,7 +587,7 @@ pub async fn download_media(
             Ok(m) => {
                 done_bytes.fetch_add(m.len(), Ordering::Relaxed);
             }
-            Err(_) => todo.push(Job { uri: s.uri.clone(), range: s.range, key: None, seq: 0, path: init_path(i), secs: 0.0 }),
+            Err(_) => todo.push(Job { uri: s.uri.clone(), range: s.range, key: None, seq: 0, path: init_path(i), secs: 0.0, slot: Slot::Init(i), gen: 0 }),
         }
     }
     for (i, p) in media.pieces.iter().enumerate() {
@@ -488,7 +596,7 @@ pub async fn download_media(
                 done_bytes.fetch_add(m.len(), Ordering::Relaxed);
                 *done_secs.lock().unwrap() += p.duration;
             }
-            Err(_) => todo.push(Job { uri: p.uri.clone(), range: p.range, key: p.key.clone(), seq: p.seq, path: piece_path(i), secs: p.duration }),
+            Err(_) => todo.push(Job { uri: p.uri.clone(), range: p.range, key: p.key.clone(), seq: p.seq, path: piece_path(i), secs: p.duration, slot: Slot::Piece(i), gen: 0 }),
         }
     }
 
@@ -532,8 +640,8 @@ pub async fn download_media(
     let busy = Arc::new(AtomicUsize::new(0));
     let mut set = JoinSet::new();
     for _ in 0..workers {
-        let (jobs, keys, stop, live, done_bytes, done_secs, busy) =
-            (jobs.clone(), keys.clone(), stop.clone(), live.clone(), done_bytes.clone(), done_secs.clone(), busy.clone());
+        let (jobs, keys, stop, live, done_bytes, done_secs, busy, refresh) =
+            (jobs.clone(), keys.clone(), stop.clone(), live.clone(), done_bytes.clone(), done_secs.clone(), busy.clone(), refresh.clone());
         let client = client.clone();
         let opts = opts.clone();
         set.spawn(async move {
@@ -541,8 +649,24 @@ pub async fn download_media(
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                let Some(job) = jobs.lock().unwrap().pop() else { return Ok(()) };
-                let r = fetch_piece(&client, &job, &opts, &keys, &stop, &live, &busy).await;
+                let Some(mut job) = jobs.lock().unwrap().pop() else { return Ok(()) };
+                // Its link ran out (T-16 a): the fresh list's link for the same piece, twice at most per piece.
+                let mut renewed = 0;
+                let r = loop {
+                    let r = fetch_piece(&client, &job, &opts, &keys, &stop, &live, &busy, refresh.is_some()).await;
+                    let Some(refresh) = refresh.as_ref().filter(|_| r.as_ref().err().is_some_and(link_ran_out)) else { break r };
+                    if renewed >= 2 {
+                        break Err(WindmError::LinkExpired);
+                    }
+                    match refresh.fresh(job.gen).await {
+                        Some((gen, m)) => {
+                            job.renew(&m);
+                            job.gen = gen;
+                            renewed += 1;
+                        }
+                        None => break Err(WindmError::LinkExpired),
+                    }
+                };
                 match r {
                     Ok(Some(n)) => {
                         done_bytes.fetch_add(n, Ordering::Relaxed);
@@ -607,7 +731,8 @@ pub async fn download_media(
         }
         f.flush()?;
         drop(f);
-        std::fs::rename(&tmp2, &out2)?;
+        // A virus scanner checking the new file may hold it for a moment (T-16 d).
+        crate::state::waiting_for_lock(|| std::fs::rename(&tmp2, &out2))?;
         let _ = std::fs::remove_dir_all(&dir2);
         Ok(())
     })
@@ -627,6 +752,34 @@ struct Job {
     seq: u64,
     path: PathBuf,
     secs: f64,
+    /// Which part of the list it is, and the list generation its link came from (`Refresher`).
+    slot: Slot,
+    gen: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Init(usize),
+    Piece(usize),
+}
+
+impl Job {
+    /// The same part's link (and key) from a fresh list.
+    fn renew(&mut self, m: &Media) {
+        match self.slot {
+            Slot::Init(i) => {
+                if let Some(s) = m.inits.get(i) {
+                    self.uri = s.uri.clone();
+                }
+            }
+            Slot::Piece(i) => {
+                if let Some(p) = m.pieces.get(i) {
+                    self.uri = p.uri.clone();
+                    self.key = p.key.clone();
+                }
+            }
+        }
+    }
 }
 
 /// The 16-byte AES key at `uri` (fetched once per stream).
@@ -664,7 +817,9 @@ pub fn decrypt(data: &mut Vec<u8>, key: &[u8; 16], iv: Option<[u8; 16]>, seq: u6
     Ok(())
 }
 
-/// One piece, with retries like a file download's connection. `Ok(None)` = stopped (pause).
+/// One piece, with retries like a file download's connection. `Ok(None)` = stopped (pause). `renewable`: a refused
+/// link (`link_ran_out`) comes back after one more try, so a fresh list can be read instead of trying the old link.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_piece(
     client: &Client,
     job: &Job,
@@ -673,6 +828,7 @@ async fn fetch_piece(
     stop: &CancellationToken,
     live: &AtomicU64,
     busy: &AtomicUsize,
+    renewable: bool,
 ) -> Result<Option<u64>> {
     let mut attempt = 0u32;
     let mut since = Instant::now(); // last time bytes arrived (dropped connections retry for `retry_for`)
@@ -726,8 +882,17 @@ async fn fetch_piece(
                 if let Some((key, k)) = key {
                     decrypt(&mut data, &key, k.iv, job.seq).map_err(WindmError::Unsupported)?;
                 }
+                // A fake picture in front of the piece (T-15): only the media is kept.
+                let start = crate::cover::media_start(&data);
+                if start > 0 {
+                    data.drain(..start);
+                }
                 let tmp = job.path.with_extension("tmp");
-                tokio::fs::write(&tmp, &data).await?;
+                // T-16 (c): a full drive stops the download with that reason (the pieces saved so far are kept).
+                if let Err(e) = tokio::fs::write(&tmp, &data).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(WindmError::Io(e).full_or_self());
+                }
                 tokio::fs::rename(&tmp, &job.path).await?;
                 return Ok(Some(data.len() as u64));
             }
@@ -759,7 +924,8 @@ async fn fetch_piece(
             }
             _ => {
                 attempt += 1;
-                if attempt > opts.retries_per_segment {
+                let budget = if renewable && link_ran_out(&err) { 1 } else { opts.retries_per_segment };
+                if attempt > budget {
                     return Err(err);
                 }
                 Duration::from_millis((250 * 2u64.pow(attempt.min(4))).min(4000))
@@ -780,7 +946,8 @@ async fn get_piece(client: &Client, job: &Job, opts: &DownloadOptions, stop: &Ca
     }
     let resp = tokio::select! {
         _ = stop.cancelled() => return Ok(None),
-        r = req.send() => r?,
+        // A request never answered counts like a dropped connection after "Wait for a server" (fix 21).
+        r = tokio::time::timeout(opts.idle_timeout, req.send()) => r.map_err(|_| crate::probe::no_answer(opts.idle_timeout))??,
     };
     let status = resp.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {

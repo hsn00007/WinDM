@@ -10,6 +10,7 @@ import * as DM from "@/components/animate-ui/ui/dropdown-menu";
 import * as CM from "@/components/animate-ui/ui/context-menu";
 import { cn } from "@/lib/utils";
 import { FROST } from "./frost";
+import { useScreenPadding } from "./screen";
 
 type Kind = "dropdown" | "context";
 type Checked = Record<string, string[]>;
@@ -93,8 +94,9 @@ export function MenuSurface({ children, className, style }: { children: ReactNod
   const ctx = useContext(MenuCtx);
   const Content =
     ctx.kind === "context" ? (ctx.sub ? CM.ContextMenuSubContent : CM.ContextMenuContent) : ctx.sub ? DM.DropdownMenuSubContent : DM.DropdownMenuContent;
+  const pad = useScreenPadding();
   const content = (
-    <Content className={cn(CONTENT, className)} style={style}>
+    <Content className={cn(CONTENT, className)} style={style} collisionPadding={pad}>
       <MenuCtx.Provider value={{ ...ctx, inContent: true, sub: false }}>{children}</MenuCtx.Provider>
     </Content>
   );
@@ -197,6 +199,7 @@ export function MenuAt({ x, y, onClose, children, className }: { x: number; y: n
   // (FEEDBACK #158). Like Windows, move it up until the whole list fits instead, when the window is tall enough.
   const [top, setTop] = useState(y);
   useEffect(() => setTop(y), [y]);
+  const pad = useScreenPadding();
   // Only while it opens, once, and only by the pixels it's short: opening and closing a submenu later moved the whole
   // menu to the bottom of the window (owner, v1.9.8 test).
   const fit = useCallback((el: HTMLDivElement | null) => {
@@ -219,7 +222,7 @@ export function MenuAt({ x, y, onClose, children, className }: { x: number; y: n
       <DM.DropdownMenuTrigger asChild>
         <span aria-hidden style={{ position: "fixed", left: x, top, width: 0, height: 0 }} />
       </DM.DropdownMenuTrigger>
-      <DM.DropdownMenuContent ref={fit} updatePositionStrategy="always" className={cn(CONTENT, "min-w-60", className)} sideOffset={2}>
+      <DM.DropdownMenuContent ref={fit} updatePositionStrategy="always" collisionPadding={pad} className={cn(CONTENT, "min-w-60", className)} sideOffset={2}>
         <MenuCtx.Provider value={{ kind: "dropdown", inContent: true, sub: false }}>{children}</MenuCtx.Provider>
       </DM.DropdownMenuContent>
     </DM.DropdownMenu>

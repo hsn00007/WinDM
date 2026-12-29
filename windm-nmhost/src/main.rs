@@ -299,6 +299,14 @@ fn start_app(app: &std::path::Path) -> Option<()> {
             return Some(());
         }
     }
+    // Linux: a process group of its own, so the browser stopping this helper's group never takes WinDM with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if plain().process_group(0).spawn().is_ok() {
+            return Some(());
+        }
+    }
     plain().spawn().ok().map(|_| ())
 }
 
@@ -313,7 +321,10 @@ async fn connect_raw(launch: bool) -> Result<TcpStream, NoReply> {
     if STARTING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
         let started = (|| {
             let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-            let app = ["WinDM.exe", "windm.exe", "windm"].iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
+            let beside = ["WinDM.exe", "windm.exe", "windm"].iter().map(|n| dir.join(n)).find(|p| p.is_file());
+            // Linux: WinDM is an AppImage somewhere else; it writes its path next to this helper's folder
+            // (`~/.local/share/WinDM/app-path`, sys/linux.rs in the app).
+            let app = beside.or_else(|| app_path_file(&dir))?;
             start_app(&app)
         })();
         if started.is_none() {
@@ -325,6 +336,15 @@ async fn connect_raw(launch: bool) -> Result<TcpStream, NoReply> {
         return s.ok_or(NoReply::DidntStart);
     }
     wait_for_port().await.ok_or(NoReply::DidntStart)
+}
+
+/// The AppImage path WinDM wrote for this helper (Linux): `<helper's folder>/../app-path`.
+fn app_path_file(helper_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let text = std::fs::read_to_string(helper_dir.parent()?.join("app-path")).ok()?;
+    Some(std::path::PathBuf::from(text.trim())).filter(|p| p.is_file())
 }
 
 async fn wait_for_port() -> Option<TcpStream> {
@@ -459,7 +479,7 @@ fn run_install(args: &[String]) {
     }
 
     let Some(browser) = browser else {
-        eprintln!("usage: windm-nmhost install --browser <chrome|chromium|edge|firefox> --extension-id <id> [--binary-path <path>]");
+        eprintln!("usage: windm-nmhost install --browser <chrome|chromium|edge|brave|firefox> --extension-id <id> [--binary-path <path>]");
         std::process::exit(2);
     };
     let Some(extension_id) = extension_id else {

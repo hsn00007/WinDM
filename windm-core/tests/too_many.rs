@@ -2,6 +2,8 @@
 //! page). The download must not fail as "the site sent a web page": connections that get 429 step aside, the rest
 //! finish the file.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,19 +83,17 @@ async fn server(limit: usize) -> String {
     format!("http://{addr}/file.bin")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-429-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-429-{name}"));
     let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    let _ = std::fs::remove_file(DownloadState::state_path_for(&p));
-    p
+    (dir, p)
 }
 
 #[tokio::test]
 async fn a_site_that_allows_two_connections_still_gets_the_whole_file() {
     let url = server(2).await;
-    let out = out_path("two.bin");
+    let (_dir, out) = out_path("two.bin");
     let opts = DownloadOptions { max_connections: 8, retry_for: Duration::from_secs(60), ..Default::default() };
     let r = download(&reqwest::Client::new(), &url, &out, &opts, CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
@@ -103,7 +103,7 @@ async fn a_site_that_allows_two_connections_still_gets_the_whole_file() {
 #[tokio::test]
 async fn a_site_that_always_says_too_many_ends_with_its_own_error() {
     let url = server(0).await;
-    let out = out_path("never.bin");
+    let (_dir, out) = out_path("never.bin");
     let opts = DownloadOptions { max_connections: 4, retry_for: Duration::from_secs(3), ..Default::default() };
     let r = download(&reqwest::Client::new(), &url, &out, &opts, CancellationToken::new(), None).await;
     assert!(matches!(r, Err(WindmError::TooManyRequests(_))), "got {r:?}");

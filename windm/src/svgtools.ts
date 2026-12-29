@@ -218,6 +218,9 @@ export async function rasterize(svg: string, width: number, height: number, type
     canvas.height = Math.max(1, Math.round(height));
     canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
     const blob: Blob = await new Promise((ok, fail) => canvas.toBlob((b) => (b ? ok(b) : fail(new Error("Couldn't make the picture."))), type, 0.95));
+    // Fix 28: a browser that can't make the asked type gives a PNG without an error (WebKitGTK on Linux has no WebP
+    // encoder): never save that under a .webp name.
+    if (blob.type !== type) throw new Error("This system can't make WebP pictures. Save as PNG instead.");
     const bytes = new Uint8Array(await blob.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));

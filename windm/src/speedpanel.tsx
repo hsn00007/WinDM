@@ -232,7 +232,9 @@ export function SpeedPanel({ speed, upSpeed = 0, showUp = upSpeed > 0, limitKbps
                 </div>
                 <div className={s.line}>
                   <span>Speed limit</span>
-                  <span>{limitKbps > 0 ? `${limitKbps.toLocaleString()} KB/s` : "Off"}</span>
+                  {/* The engine's limit in use now (S-17: the settings' own said the normal limit while the scheduled
+                      slower speed was used); the settings' number only until the engine answers. */}
+                  <span>{(stats.limitKbps ?? limitKbps) > 0 ? `${(stats.limitKbps ?? limitKbps).toLocaleString()} KB/s` : "Off"}</span>
                 </div>
                 <div className={s.line}>
                   <span>Free space ({drive})</span>

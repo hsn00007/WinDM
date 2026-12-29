@@ -1,6 +1,6 @@
 //! Settings › Appearance › Font (owner, 2026-11-29): the font families installed on this PC, read from Windows'
 //! DirectWrite system font collection only when the Font page opens. Nothing is kept: the list goes back to the page
-//! and is dropped here. https://learn.microsoft.com/windows/win32/api/dwrite/nf-dwrite-idwritefactory-getsystemfontcollection
+//! and is dropped here. On Linux: fontconfig (`sys::linux::font_families`). https://learn.microsoft.com/windows/win32/api/dwrite/nf-dwrite-idwritefactory-getsystemfontcollection
 
 /// Family names (English name where the font has one), sorted, no doubles.
 #[tauri::command]
@@ -36,7 +36,12 @@ fn read() -> Vec<String> {
     tidy(names)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn read() -> Vec<String> {
+    tidy(crate::sys::linux::font_families())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read() -> Vec<String> {
     Vec::new()
 }

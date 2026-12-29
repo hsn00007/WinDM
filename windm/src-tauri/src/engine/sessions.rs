@@ -3,6 +3,58 @@
 use crate::lock::Lock;
 use super::*;
 
+/// T-1: how long an add-on's "needs cookies" answer counts, and how long a lookup waits for those cookies.
+const COOKIES_ASKED_FOR: Duration = Duration::from_secs(120);
+const COOKIES_WAIT: Duration = Duration::from_secs(20);
+
+/// T-1: `get`'s cookies now, or (only when they were `asked` for) as soon as they come, up to `total`.
+pub(crate) async fn wait_for_cookies(asked: bool, get: impl Fn() -> Option<String>, total: Duration, step: Duration) -> Option<String> {
+    if let Some(c) = get() {
+        return Some(c);
+    }
+    if !asked {
+        return None;
+    }
+    let end = Instant::now() + total;
+    while Instant::now() < end {
+        tokio::time::sleep(step).await;
+        if let Some(c) = get() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod t1_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// T-1: cookies that come a moment after the bot check are used; with no add-on asked, nothing is waited for.
+    #[tokio::test]
+    async fn t_1_waits_for_the_add_ons_cookies_only_when_they_were_asked_for() {
+        let kept: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let k = kept.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            *k.locked() = Some("cookies".into());
+        });
+        let got = wait_for_cookies(true, || kept.locked().clone(), Duration::from_secs(2), Duration::from_millis(10)).await;
+        assert_eq!(got.as_deref(), Some("cookies"));
+        // Not asked: no wait, even though cookies would come.
+        let none: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        assert_eq!(wait_for_cookies(false, || none.locked().clone(), Duration::from_secs(2), Duration::from_millis(10)).await, None);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        // Asked but none come: gives up after the wait.
+        let start = Instant::now();
+        assert_eq!(wait_for_cookies(true, || none.locked().clone(), Duration::from_millis(80), Duration::from_millis(10)).await, None);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        // Kept already: at once, asked or not.
+        assert_eq!(wait_for_cookies(false, || Some("k".into()), Duration::from_secs(2), Duration::from_millis(10)).await.as_deref(), Some("k"));
+    }
+}
+
 impl Engine {
     pub(super) fn session_path(id: &str) -> PathBuf {
         let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -79,6 +131,23 @@ impl Engine {
         let mut map = self.yt_cookies.locked();
         map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(2 * 3600));
         map.insert(url.to_string(), (text, Instant::now()));
+    }
+
+    /// T-1: the add-on was told this link needs youtube.com's cookies (it sends them in a second lookup).
+    pub fn asked_yt_cookies(&self, url: &str) {
+        let mut map = self.yt_cookies_asked.locked();
+        map.retain(|_, at| at.elapsed() < COOKIES_ASKED_FOR);
+        map.insert(url.to_string(), Instant::now());
+    }
+
+    /// T-1 (owner's log, 2026-12-29): a quality picked in the add-on's menu before its second lookup (the one with
+    /// youtube.com's cookies, after the bot check) had finished carried no cookies, so the Download video window's
+    /// lookup and the started download hit the bot check too. After a bot check without cookies: the cookies kept for
+    /// this link, or, when the add-on was asked for them in the last 2 minutes, those it sends within 20 s. None: no
+    /// cookies are coming (a link pasted in WinDM), the error stays as it was.
+    pub async fn wait_yt_cookies(&self, url: &str) -> Option<String> {
+        let asked = self.yt_cookies_asked.locked().get(url).is_some_and(|at| at.elapsed() < COOKIES_ASKED_FOR);
+        wait_for_cookies(asked, || self.yt_cookies_for(url), COOKIES_WAIT, Duration::from_millis(250)).await
     }
 
     pub fn yt_cookies_for(&self, url: &str) -> Option<String> {

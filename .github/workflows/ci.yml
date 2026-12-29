@@ -30,3 +30,33 @@ jobs:
         run: cargo test -p windm-core
       - name: App tests
         run: cargo test -p windm --bin windm
+  linux:
+    # The Linux version (AppImage), on Ubuntu 24.04 like the owner's test system.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries (WebKitGTK, tray, keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windm/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Frontend
+        working-directory: windm
+        run: npm ci && npm run build
+      - name: Browser helper (the app bundles it)
+        run: cargo build --release -p windm-nmhost
+      - name: Engine tests
+        run: cargo test -p windm-core
+      - name: App tests
+        run: cargo test -p windm --bin windm
+      - name: Helper tests
+        run: cargo test -p windm-nmhost
+      - name: AppImage
+        working-directory: windm
+        run: npx tauri build

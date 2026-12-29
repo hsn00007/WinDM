@@ -61,6 +61,8 @@ pub struct SpeedStats {
     pub connections: usize,
     pub free_space: Option<u64>,
     pub download_dir: String,
+    /// The download limit in use now, in KB/s (0 = none): the slower speed while its switch or schedule applies.
+    pub limit_kbps: u64,
 }
 
 const KEEP_MS: u64 = 3600 * 1000;
@@ -92,13 +94,14 @@ impl Stats {
         self.days.days.range(first.to_string()..).fold((0.0, 0.0), |a, (_, v)| (a.0 + v.0, a.1 + v.1))
     }
 
-    /// Called once a second with the total speeds right now. Returns true when
-    /// "today" should be saved (once a minute).
-    pub fn tick(&mut self, now_ms: u64, down: f64, up: f64) -> bool {
+    /// Called once a second with the total speeds right now (the chart) and the bytes that came and went in that
+    /// second (data used; S-18: adding the speeds missed short downloads, whose speed was never measured). Returns
+    /// true when "today" should be saved (once a minute).
+    pub fn tick(&mut self, now_ms: u64, down: f64, up: f64, used: (f64, f64)) -> bool {
         let d = today();
         let day = self.days.days.entry(d).or_insert((0.0, 0.0));
-        day.0 += down;
-        day.1 += up;
+        day.0 += used.0;
+        day.1 += used.1;
         while self.days.days.len() > 62 {
             let first = self.days.days.keys().next().cloned().unwrap_or_default();
             self.days.days.remove(&first);
@@ -154,7 +157,41 @@ impl Stats {
             connections: 0,
             free_space: None,
             download_dir: String::new(),
+            limit_kbps: 0,
         }
+    }
+}
+
+/// The bytes the downloads got since the last call (S-18), from each download's "downloaded" count; `seen` keeps
+/// the counts of the last call. A download first seen now counts from 0 (one that started and finished between two
+/// calls still counts); a count that went down (started over) counts again from there; downloads no longer in the
+/// list are forgotten.
+pub fn new_bytes(seen: &mut std::collections::HashMap<String, u64>, now: impl IntoIterator<Item = (String, u64)>) -> u64 {
+    let mut got = 0;
+    let mut next = std::collections::HashMap::new();
+    for (id, done) in now {
+        let before = seen.get(&id).copied().unwrap_or(0);
+        got += if done >= before { done - before } else { done };
+        next.insert(id, done);
+    }
+    *seen = next;
+    got
+}
+
+#[cfg(test)]
+mod data_used_tests {
+    use super::new_bytes;
+    use std::collections::HashMap;
+
+    /// S-18: a short download that comes and finishes between two ticks (its speed was never measured) still counts,
+    /// a running one counts what arrived since, and nothing is counted twice.
+    #[test]
+    fn s18_every_byte_counts_once() {
+        let mut seen: HashMap<String, u64> = [("old".to_string(), 500)].into();
+        assert_eq!(new_bytes(&mut seen, [("old".to_string(), 800), ("short".to_string(), 3_000_000)]), 300 + 3_000_000);
+        assert_eq!(new_bytes(&mut seen, [("old".to_string(), 800), ("short".to_string(), 3_000_000)]), 0, "nothing new");
+        assert_eq!(new_bytes(&mut seen, [("old".to_string(), 100)]), 100, "started over: counts from the new start");
+        assert_eq!(new_bytes(&mut seen, [("short".to_string(), 3_000_000)]), 3_000_000, "a forgotten id counts like a new one");
     }
 }
 

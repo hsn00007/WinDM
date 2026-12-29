@@ -1,11 +1,13 @@
 //! Launch review M4: a connection that ends cleanly before its part is done (a CDN or proxy closing early) must try
 //! again, not leave the download "Paused" with no error.
 
+mod common;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use windm_core::{download, DownloadOptions, DownloadOutcome, DownloadState};
+use windm_core::{download, DownloadOptions, DownloadOutcome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -71,11 +73,8 @@ async fn server(early: u32) -> String {
 #[tokio::test]
 async fn a_connection_that_ends_early_tries_again() {
     let url = server(3).await;
-    let dir = std::env::temp_dir().join(format!("windm-early-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("windm-early");
     let out = dir.join("early.bin");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(DownloadState::state_path_for(&out));
     let opts = DownloadOptions { retry_for: Duration::from_secs(30), min_segment_size: 16 * 1024, ..Default::default() };
     let r = download(&reqwest::Client::new(), &url, &out, &opts, CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);

@@ -43,6 +43,8 @@ const useStyles = makeStyles({
   treeHover: { zIndex: 1, backgroundColor: c.text3 },
   treeLabel: { color: c.navText, transitionProperty: "color", transitionDuration: tokens.durationNormal },
   treeLabelOn: { color: c.text },
+  // T-4: a page under its saved site, set in one step.
+  treeSub: { paddingLeft: "14px", boxSizing: "border-box" },
   lists: { flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", display: "flex", flexDirection: "column", marginRight: "-4px", paddingRight: "4px" },
   groupHead: {
     justifyContent: "flex-start",
@@ -182,7 +184,8 @@ export function SideNav({ value, onSelect, label, children, bar = true }: { valu
   );
 }
 
-export function SideItem({ value, icon, label, count }: { value: string; icon?: JSX.Element; label: string; count?: number | string }) {
+/** `sub`: an item under the one above it (T-4: a saved site's pages), set in one step. */
+export function SideItem({ value, icon, label, count, sub }: { value: string; icon?: JSX.Element; label: string; count?: number | string; sub?: boolean }) {
   const s = useStyles();
   const tree = useContext(TreeCtx);
   const picked = useContext(PickedCtx);
@@ -205,7 +208,7 @@ export function SideItem({ value, icon, label, count }: { value: string; icon?: 
         <AnimatePresence initial={false}>
           {hovered && <motion.span layoutId="tree-hover" className={mergeClasses(s.treeBar, s.treeHover)} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={barTransition} />}
         </AnimatePresence>
-        <motion.span className={mergeClasses(s.item, s.treeLabel, (active || hovered) && s.treeLabelOn)} animate={{ x: active || hovered ? 3 : 0 }} transition={labelTransition}>
+        <motion.span className={mergeClasses(s.item, s.treeLabel, sub && s.treeSub, (active || hovered) && s.treeLabelOn)} animate={{ x: active || hovered ? 3 : 0 }} transition={labelTransition}>
           {icon && <span style={{ display: "flex", flexShrink: 0 }}>{icon}</span>}
           <span className={s.itemText}>{label}</span>
           {count !== undefined && <span className={s.count}>{count}</span>}

@@ -100,6 +100,6 @@ impl Engine {
                 }
             }
         };
-        self.finish(&id, result);
+        self.finish_checked(&id, result).await;
     }
 }

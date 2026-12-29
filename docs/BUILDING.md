@@ -55,3 +55,17 @@ The result is `target\release\WinDM-Setup.exe`.
 
 `extension-chrome/` is the add-on as it ships; the installer copies it next to WinDM. To try changes, load the folder
 with **Load unpacked** in `edge://extensions` or `chrome://extensions` (Developer mode on).
+
+## Linux (AppImage)
+
+Tested on Ubuntu 24.04. Install the libraries Tauri needs, then build the helper and the AppImage:
+
+```bash
+sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+cargo build --release -p windm-nmhost
+cd windm && npm ci && npx tauri build
+```
+
+The AppImage is in `target/release/bundle/appimage/`. At its first start WinDM adds itself to the app menu, registers
+the browser helper for Chrome, Chromium, Edge, Brave and Firefox, and copies the browser add-on to
+`~/.local/share/WinDM/browser-extension` (load it unpacked from there).

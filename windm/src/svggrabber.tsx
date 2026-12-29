@@ -4,6 +4,7 @@
 // size, stroke and padding, with SVG / PNG / WebP export and copy as code,
 // data URI or React. Saved in Downloads\SVG Grabber\<site>\.
 // Built only from Fluent UI React v9 components.
+import { IS_LINUX } from "./platform";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Body1, Body1Strong, Caption1, Divider, Field, makeStyles, mergeClasses, SpinButton, ToggleButton, tokens } from "@fluentui/react-components";
@@ -11,7 +12,7 @@ import { DialogRoot, DialogShell } from "./ui/Dialog";
 import { Checkbox } from "./ui/Toggles";
 import { writeText } from "./clipboard";
 import { notify } from "./ui/Toast";
-import { api, formatBytes, hostOf } from "./api";
+import { api, formatBytes, hostOf, rememberPage } from "./api";
 import { useExistsMany } from "./exists";
 import { c, frost } from "./theme";
 import { I } from "./icons";
@@ -115,7 +116,9 @@ const useEditorStyles = makeStyles({
   panelRow: { display: "flex", alignItems: "center", gap: "8px" },
   half: { flex: 1, minWidth: 0 },
   // Colors: two per row; past three rows the list scrolls so the panel keeps the preview's height (owner).
-  colorGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", maxHeight: `${3 * 28 + 2 * 8}px`, overflowY: "auto" },
+  // minmax(0, 1fr): a plain 1fr never gets narrower than a field's own width (its hex box), so the second color went
+  // past the edge in a narrow window or with wider fonts (5.04).
+  colorGrid: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "8px", maxHeight: `${3 * 28 + 2 * 8}px`, overflowY: "auto" },
   colorField: { width: "100%" },
   lockOn: { backgroundColor: c.selected },
   section: { display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" },
@@ -132,7 +135,8 @@ const useEditorStyles = makeStyles({
   foot: FOOTER_BAND,
 });
 
-export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"][number]; site: string; onClose: () => void; onSaved: (msg: string, folder: string) => void }) {
+/** `page` (T-4): the page's address or page folder name the SVG belongs to: it's saved in that page's folder. */
+export function Editor({ item, site, page, onClose, onSaved }: { item: SvgGrab["items"][number]; site: string; page?: string; onClose: () => void; onSaved: (msg: string, folder: string) => void }) {
   const original = useMemo(() => sizeOf(item.svg), [item.svg]);
   const colors = useMemo(() => colorsOf(item.svg), [item.svg]);
   const [edit, setEdit] = useState<SvgEdit>({ colors: {} });
@@ -149,11 +153,14 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
   const save = async (files: { name: string; data: string; base64: boolean }[]) => {
     try {
       // A name already in the folder: File already exists first (owner, 2026-11-28 late).
-      const found = await api.existingNames("SVG Grabber", site, files.map((f) => f.name));
+      const found = await api.existingNames("SVG Grabber", site, files.map((f) => f.name), page);
       const choice = await exists.decide(found, files.length);
       if (choice === null) return;
-      const folder = await api.saveFiles("SVG Grabber", site, files, choice);
-      onSaved(files.length === 1 ? `${files[0].name} saved` : `${files.length} files saved`, folder);
+      // 5.17: all skipped: nothing was saved (the main window says so), so no "saved" either.
+      if (choice === "skip" && found.length >= files.length) return;
+      // 5.06: the name the file got ("svg-1 (2).svg" when the others are kept), not the one asked for.
+      const { folder, names } = await api.saveFiles("SVG Grabber", site, files, choice, page);
+      onSaved(names.length === 1 ? `${names[0]} saved` : `${names.length} files saved`, folder);
     } catch (e) {
       notify.error("Couldn't save", String(e));
     }
@@ -282,7 +289,8 @@ export function Editor({ item, site, onClose, onSaved }: { item: SvgGrab["items"
                 </MenuItemRadio>
               ))}
               <MenuDivider />
-              {(["image/png", "image/webp"] as const).map((type) => (
+              {/* Linux extras (owner, 2026-12-27): no Save as WebP on Linux (WebKitGTK has no WebP encoder, fix 28). */}
+              {(IS_LINUX ? (["image/png"] as const) : (["image/png", "image/webp"] as const)).map((type) => (
                 <MenuItem
                   key={type}
                   onClick={async () => {
@@ -356,7 +364,9 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
   const s = useStyles();
   const g = useGalleryStyles();
   const [text, setText] = useState("");
-  const [bg, setBg] = useState<Bg>("dark");
+  // S-40 (owner, 2026-12-27 evening): the page opens on the checker (black icons and icons without a color of their
+  // own were nearly invisible on Dark); only the tiles' background, the files stay as they are.
+  const [bg, setBg] = useState<Bg>("checker");
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [open, setOpen] = useState<number | null>(null);
   // Saved: a toast with Open folder (owner, 2026-12-20: no bar at the top).
@@ -402,14 +412,17 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
   const saveFiles = async (indexes: number[]) => {
     const files = indexes.map((i) => ({ name: fileName(grab.items[i].name), data: grab.items[i].svg, base64: false }));
     // Names already in the folder: one question for all (owner, 2026-11-28 late).
-    const found = await api.existingNames("SVG Grabber", site, files.map((f) => f.name));
+    // T-4: into the grabbed page's own folder.
+    const found = await api.existingNames("SVG Grabber", site, files.map((f) => f.name), grab.page);
     const choice = await exists.decide(found, files.length);
     if (choice === null) return;
-    const folder = await api.saveFiles("SVG Grabber", site, files, choice);
+    const { folder } = await api.saveFiles("SVG Grabber", site, files, choice, grab.page);
+    rememberPage(grab.page);
     const n = choice === "skip" ? files.length - found.length : files.length;
     if (n > 0) setSaved({ msg: `${n} ${n === 1 ? "SVG" : "SVGs"} saved`, folder });
   };
-  const all = picked.size === grab.items.length;
+  // 5.05: Select all / none work on the SVGs shown (as the file list's Pick all does); picks hidden by the filter stay.
+  const all = shown.length > 0 && shown.every(({ i }) => picked.has(i));
   const toggle = (i: number) => {
     const n = new Set(picked);
     if (n.has(i)) n.delete(i);
@@ -425,8 +438,12 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
         <V2Field className={g.filter} contentBefore={<I.Filter size={14} />} value={text} placeholder="Filter by name" aria-label="Filter by name" onChange={(_, d) => setText(d.value)} />
         <Switcher<Bg> label="Background" value={bg} onChange={setBg} items={[{ value: "checker", label: "Checker" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]} />
         <Grow />
-        <V2Button look="icon" className={g.folderBtn} label="Open folder" icon={<I.Folder size={14} />} onClick={async () => api.openFolder(await api.grabFolder("SVG Grabber", site))} />
-        <V2Button onClick={() => setPicked(all ? new Set() : new Set(grab.items.map((_, i) => i)))}>{all ? "Select none" : "Select all"}</V2Button>
+        <V2Button look="icon" className={g.folderBtn} label="Open folder" icon={<I.Folder size={14} />} onClick={async () => api.openFolder(await api.grabFolder("SVG Grabber", site, grab.page))} />
+        <V2Button onClick={() => {
+            const n = new Set(picked);
+            shown.forEach(({ i }) => (all ? n.delete(i) : n.add(i)));
+            setPicked(n);
+          }}>{all ? "Select none" : "Select all"}</V2Button>
         <V2Button look="primary" icon={<I.Download size={14} />} disabled={picked.size === 0} onClick={() => saveFiles([...picked])}>
           Save {picked.size || ""}
         </V2Button>
@@ -455,7 +472,10 @@ export function SvgGrabberPage({ grab, titleSlot, onBack, onClear }: { grab: Svg
         </div>
         {shown.length === 0 && <div className={s.empty}>No SVGs match the filter.</div>}
       </div>
-      {open !== null && grab.items[open] && <Editor item={grab.items[open]} site={site} onClose={() => setOpen(null)} onSaved={(msg, folder) => setSaved({ msg, folder })} />}
+      {open !== null && grab.items[open] && <Editor item={grab.items[open]} site={site} page={grab.page} onClose={() => setOpen(null)} onSaved={(msg, folder) => {
+            rememberPage(grab.page);
+            setSaved({ msg, folder });
+          }} />}
     </div>
   );
 }

@@ -8,6 +8,7 @@
 //! - Keep the PC awake: while something downloads, a thread of its own tells Windows the system is needed
 //!   (SetThreadExecutionState, ES_CONTINUOUS | ES_SYSTEM_REQUIRED; the screen may still turn off), and lets go again
 //!   when nothing downloads. https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate
+//! Linux (start at login, keep awake): `sys::linux`.
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -19,11 +20,13 @@ const RUN_NAME: &str = "WinDM";
 pub const TRAY_ARG: &str = "--tray";
 
 /// Windows' Startup toggle from its `StartupApproved` bytes: none, or a first byte that is even, means on.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn approved_on(bytes: Option<&[u8]>) -> bool {
     bytes.and_then(|b| b.first()).is_none_or(|b| b & 1 == 0)
 }
 
 /// The `StartupApproved` bytes Windows writes itself: 02 = on; 03 and the time it was turned off = off.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn approved_bytes(on: bool, now_filetime: u64) -> [u8; 12] {
     let mut b = [0u8; 12];
     b[0] = if on { 2 } else { 3 };
@@ -43,7 +46,9 @@ pub fn starts_with_windows() -> Option<bool> {
         }
         Some(approved_on(reg::get(APPROVED_KEY, RUN_NAME).as_deref()))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return Some(crate::sys::linux::starts_at_login());
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
@@ -57,7 +62,9 @@ pub fn set_start_with_windows(on: bool) {
         // FILETIME counts 100 ns from 1601; the Unix clock from 1970.
         reg::set_binary(APPROVED_KEY, RUN_NAME, &approved_bytes(on, now + 116_444_736_000_000_000));
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    crate::sys::linux::set_start_at_login(on);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = on;
 }
 
@@ -68,6 +75,8 @@ pub fn refresh_run_value() {
     if reg::get(RUN_KEY, RUN_NAME).is_some() {
         write_run_value();
     }
+    #[cfg(target_os = "linux")]
+    crate::sys::linux::refresh_autostart();
 }
 
 #[cfg(windows)]
@@ -141,7 +150,12 @@ fn hold(on: bool) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hold(on: bool) {
+    crate::sys::linux::keep_awake(on);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hold(_on: bool) {}
 
 #[cfg(test)]

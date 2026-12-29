@@ -173,6 +173,12 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
         }
         Request::Formats { id, url, cookies, early, referer, user_agent, headers, full, stream } => {
             crate::media::remember_page(&url, referer.as_deref(), user_agent.as_deref(), None, &headers);
+            // T-1: the add-on's second lookup, with youtube.com's cookies after the bot check: kept as soon as it comes
+            // (not only once it has its answer), so a quality picked meanwhile, the Download video window's lookup and
+            // the started download use them too.
+            if let Some(c) = cookies.as_ref().filter(|_| crate::media::is_youtube(&url)) {
+                engine.remember_yt_cookies(&url, c.clone());
+            }
             // yt-dlp's lookup, as always (also behind a quick answer, NEXT_CHANGES §19 step 2).
             let ytdlp = {
                 let (engine, url, cookies) = (engine.clone(), url.clone(), cookies.clone());
@@ -200,6 +206,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             let reply = match result {
                 Err(e) if e.starts_with(crate::media::BOT_CHECK) => {
                     if cookies.is_none() && engine.settings().youtube_cookies_on_block && crate::media::is_youtube(&url) {
+                        engine.asked_yt_cookies(&url); // T-1: the add-on asks again with them
                         Response::NeedsCookies { id }
                     } else {
                         Response::Error { id, message: engine.bot_check_text(cookies.is_some(), false) }
@@ -245,6 +252,15 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
             }
             if let Some(c) = cookies {
                 engine.remember_yt_cookies(&url, c);
+            }
+            // NEXT_CHANGES 22: the add-on's "Download transcript" row: a normal row in the list (owner, 2026-12-28),
+            // only the .txt, into WinDM\Video; no window to answer.
+            if quality == crate::media::TRANSCRIPT {
+                let task = engine.add_media(crate::engine::Kind::Video, url.clone(), quality.clone(), title.clone(), thumbnail.clone(), site.clone(), None, true, None, Default::default());
+                use tauri::Emitter;
+                let _ = engine.app_handle().emit("windm-added", &task.file_name);
+                let _ = send(&mut write, &Response::Accepted { id }).await;
+                return;
             }
             // Picked on the page: WinDM shows its confirm window (owner), then the download window.
             let app = engine.app_handle();
@@ -348,7 +364,7 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
                             if let Some((old, free)) = found {
                                 engine.window_payloads.locked().insert(
                                     ask_id.clone(),
-                                    serde_json::json!({ "id": ask_id, "name": name(&old), "folder": old.parent(), "renamed": name(&free) }),
+                                    serde_json::json!({ "id": ask_id, "name": name(&old), "folder": old.parent(), "renamed": name(&free), "category": crate::engine::category_of(&name(&old)) }),
                                 );
                             }
                             crate::open_small_window(&app, "exists", &ask_id, "File already exists · WinDM", 500.0, 260.0);
@@ -356,7 +372,14 @@ async fn handle(stream: TcpStream, engine: Shared, token: String) {
                             engine.window_payloads.locked().remove(&ask_id);
                             answer
                         }
-                        other => other.to_string(),
+                        other => {
+                            // 6.15: Settings says Skip: the main window says so (the browser only gets an error).
+                            if other == "skip" {
+                                let name = engine.existing_file(filename.clone(), &url, None).and_then(|(old, _)| old.file_name().map(|n| n.to_string_lossy().to_string()));
+                                let _ = tauri::Emitter::emit(&app, "windm-skipped", name.unwrap_or_default());
+                            }
+                            other.to_string()
+                        }
                     };
                     if choice == "overwrite" {
                         old = engine.existing_file(filename.clone(), &url, None).map(|(o, _)| o);
@@ -434,7 +457,11 @@ pub fn clean_sites(list: Vec<String>) -> Vec<String> {
         if let Some(i) = h.find("://") {
             h = h[i + 3..].to_string();
         }
-        let h = h.split(['/', '?', '#']).next().unwrap_or("").trim_start_matches("*.").trim_start_matches('.').to_string();
+        let h = h.split(['/', '?', '#']).next().unwrap_or("");
+        // 6.09: links are matched by host name only, so a user name or a port never matched: drop them.
+        let h = h.rsplit('@').next().unwrap_or("");
+        let h = if h.starts_with('[') { h.split_inclusive(']').next().unwrap_or("") } else { h.split(':').next().unwrap_or("") };
+        let h = h.trim_start_matches("*.").trim_start_matches('.').to_string();
         if !h.is_empty() && !h.contains(char::is_whitespace) && !out.contains(&h) {
             out.push(h);
         }
@@ -444,10 +471,29 @@ pub fn clean_sites(list: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod site_tests {
+    /// A-3 / REVIEW test place 3: the same cases as the screen's `siteNames` (windm/test/twins.json, run by `npm test`).
+    #[test]
+    fn same_cases_as_the_screen() {
+        let t: serde_json::Value = serde_json::from_str(include_str!("../../test/twins.json")).unwrap();
+        for case in t["siteNames"].as_array().unwrap() {
+            let (input, want) = (case[0].as_str().unwrap(), case[1].as_array().unwrap());
+            let want: Vec<&str> = want.iter().map(|w| w.as_str().unwrap()).collect();
+            assert_eq!(super::clean_sites(vec![input.into()]), want, "{input:?}");
+        }
+    }
+
     #[test]
     fn sites_are_plain_host_names() {
         let got = super::clean_sites(vec!["https://Example.com/a?b".into(), "*.cdn.example.net".into(), "example.com".into(), "  ".into()]);
         assert_eq!(got, vec!["example.com".to_string(), "cdn.example.net".to_string()]);
+    }
+
+    /// 6.09: links are matched by host name (WinDM's copied links, the add-on's skipped sites), so a port or a user
+    /// name kept in the list never matched.
+    #[test]
+    fn fix_6_09_sites_lose_their_port_and_user_name() {
+        let got = super::clean_sites(vec!["127.0.0.1:8791".into(), "http://user@site.com:8080/x".into(), "localhost:99".into(), "[::1]:8080".into(), "site.com".into()]);
+        assert_eq!(got, vec!["127.0.0.1", "site.com", "localhost", "[::1]"]);
     }
 
     #[test]

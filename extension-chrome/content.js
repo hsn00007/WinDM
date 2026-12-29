@@ -258,6 +258,8 @@
   // Figma's icons (video-01 / headphones, owner's duotone set): images/ui/.
   const VIDEO = "video";
   const HEADPHONES = "audio";
+  // NEXT_CHANGES 22: Hugeicons free "subtitle" (MIT), white like the others.
+  const TRANSCRIPT = "transcript";
   function svgIcon(name) {
     const box = document.createElement("span");
     box.className = "ico";
@@ -574,6 +576,31 @@
           });
         });
         menu.append(item);
+      }
+      // NEXT_CHANGES 22 (owner, 2026-12-27): under the qualities, "Download transcript" saves only the English
+      // transcript as a .txt (a normal row in WinDM's list). YouTube only.
+      if (/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/i.test(new URL(url, location.href).hostname)) {
+        const line = document.createElement("div");
+        line.className = "divider";
+        const item = document.createElement("button");
+        item.className = "item";
+        item.append(svgIcon(TRANSCRIPT));
+        const q = document.createElement("span");
+        q.className = "q";
+        q.textContent = "Download transcript";
+        item.append(q);
+        item.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          sending = true;
+          const latest = shown && shown.url === url ? shown.r : r;
+          note("Sending to WinDM…");
+          chrome.runtime.sendMessage({ type: "video_download", url: latest.pageUrl || url, quality: "transcript", title: latest.title, thumbnail: latest.thumbnail, site: latest.site, label: "Transcript", size: null, formats: [] }, (reply) => {
+            if (chrome.runtime.lastError || !reply || reply.type !== "accepted") return note((reply && reply.message) || "WinDM isn't available", true);
+            note("Added to WinDM");
+            setTimeout(closeMenu, 1500);
+          });
+        });
+        menu.append(line, item);
       }
       // A quick list (WinDM read the stream's list itself): yt-dlp is still looking behind it (owner, 2026-12-20).
       if (r.fast) {

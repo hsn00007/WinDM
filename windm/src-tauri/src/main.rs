@@ -19,16 +19,23 @@ mod grabber;
 mod links;
 mod lock;
 mod stats;
+mod sys;
 mod icon;
 mod media;
 mod post;
 mod secure;
 mod site;
 mod spotify;
+mod streamproxy;
 mod tools;
 mod remote;
 mod torrent;
 mod winplace;
+
+/// A test's own folder under the temp folder, removed when the test ends (the same file windm-core's tests use).
+#[cfg(test)]
+#[path = "../../../windm-core/tests/common/mod.rs"]
+mod test_dir;
 
 use engine::Shared;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -104,11 +111,24 @@ pub fn open_small_window(app: &AppHandle, kind: &str, id: &str, title: &str, wid
     }
 }
 
-/// WinDM's main window with Settings open at `page` (the limit dialog's "Change download limit": "speed").
+/// WinDM's main window with Settings open at `page` (the limit dialog's "Change download limit": "downloads").
 #[tauri::command]
 fn open_settings_page(app: AppHandle, page: String) {
     let _ = show_main(&app);
     let _ = tauri::Emitter::emit(&app, "open-settings", page);
+}
+
+/// The owner's link rule: a small window's "Open in Site grabber" / "Open in Torrents" shows the main window on that
+/// page with the link (the same events the browser add-on uses).
+#[tauri::command]
+fn open_link_in_main(app: AppHandle, page: String, url: String) -> Result<(), String> {
+    let event = match page.as_str() {
+        "site" => "open-grab",
+        "torrents" => "open-torrent",
+        _ => return Err("Unknown page".into()),
+    };
+    let _ = show_main(&app);
+    tauri::Emitter::emit(&app, event, url).map_err(|e| e.to_string())
 }
 
 /// A small window's page has drawn itself at its size: show it, in front (see `open_small_window`).
@@ -332,6 +352,28 @@ async fn open_flyout(app: AppHandle, window: tauri::WebviewWindow, kind: String,
     if show {
         hide_flyouts_of(&app, &safe);
     }
+    // Linux: building a window takes longer, and the page's second "build it hidden" came while the first was still
+    // building ("a webview with label … already exists" in the Error log). A second hidden build leaves it to the first.
+    #[cfg(target_os = "linux")]
+    let _building = {
+        static BUILDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Building(String);
+        impl Drop for Building {
+            fn drop(&mut self) {
+                BUILDING.locked().retain(|l| *l != self.0);
+            }
+        }
+        let mut list = BUILDING.locked();
+        if list.contains(&label) {
+            if !show {
+                return Ok(false);
+            }
+            None
+        } else {
+            list.push(label.clone());
+            Some(Building(label.clone()))
+        }
+    };
     let url = tauri::WebviewUrl::App(format!("index.html?w={kind}&id={safe}{}", if show { "&show=1" } else { "" }).into());
     let builder = tauri::WebviewWindowBuilder::new(&app, &label, url)
         .title(title)
@@ -351,7 +393,13 @@ async fn open_flyout(app: AppHandle, window: tauri::WebviewWindow, kind: String,
         .parent(&window)
         .map_err(|e| e.to_string())?;
     // Solid like every pop-up (owner, 2026-12-20: no frosted pop-ups), painted in the theme's base from the first frame.
+    #[cfg(not(target_os = "linux"))]
     let builder = builder.background_color(base_color(&app.state::<Shared>().settings()));
+    // 3.04 (owner, 2026-12-27): Windows 11 rounds these windows and draws their thin line itself; a Linux desktop
+    // doesn't, so there the window is see-through and the page draws the rounded box with its 1 px line
+    // (smallwindow.tsx), like WinDM's other menus.
+    #[cfg(target_os = "linux")]
+    let builder = builder.transparent(true).background_color(tauri::window::Color(0, 0, 0, 0));
     let fly = builder.build().map_err(|e| e.to_string())?;
     // The download window keeps looking active while the flyout has the focus (#101).
     keepactive::track(&window, &fly);
@@ -440,6 +488,9 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
         w.unminimize()?;
         w.show()?;
         winplace::shown(&w);
+        // Fix 1.12: raised before the focus is asked for, not after (see `raise`).
+        #[cfg(target_os = "linux")]
+        sys::linux::raise(&w);
         w.set_focus()?;
     }
     Ok(())
@@ -451,6 +502,9 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
 fn open_extension_folder(app: tauri::AppHandle) -> Result<String, String> {
     use tauri::Manager;
     let dir = app.path().resource_dir().map_err(|e| e.to_string())?.join("browser-extension");
+    // Linux: the AppImage's own folder goes away when WinDM quits, so the browser loads the copy WinDM keeps.
+    #[cfg(target_os = "linux")]
+    let dir = if sys::linux::extension_dir().is_dir() { sys::linux::extension_dir() } else { dir };
     if !dir.is_dir() {
         return Err("The extension folder wasn't found next to WinDM.".into());
     }
@@ -493,7 +547,12 @@ fn firefox_exe() -> Option<std::path::PathBuf> {
     [app_path(HKEY_CURRENT_USER), app_path(HKEY_LOCAL_MACHINE)].into_iter().flatten().chain(usual).find(|p| p.is_file())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn firefox_exe() -> Option<std::path::PathBuf> {
+    sys::linux::firefox()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn firefox_exe() -> Option<std::path::PathBuf> {
     Some("firefox".into())
 }
@@ -501,20 +560,30 @@ fn firefox_exe() -> Option<std::path::PathBuf> {
 // ------------------------------------------------------------ queues (scheduler)
 
 /// Windows Settings > Apps > Default apps > WinDM (magnet links, .torrent files).
+/// Linux: makes WinDM the default app for magnet links and .torrent files (`xdg-mime`).
 #[tauri::command]
-fn open_default_apps() {
+fn open_default_apps() -> Result<(), String> {
     if cfg!(windows) {
         let _ = std::process::Command::new("explorer.exe").arg("ms-settings:defaultapps?registeredAppUser=WinDM").spawn();
     }
+    #[cfg(target_os = "linux")]
+    sys::linux::set_default_torrent_app()?;
+    Ok(())
 }
 
 /// A magnet link or .torrent file WinDM was started with (Windows "Open with"
 /// / protocol handler), handed to the window to open in Add torrent.
 fn torrent_arg(args: &[String]) -> Option<String> {
-    args.iter().skip(1).find(|a| a.starts_with("magnet:") || a.to_ascii_lowercase().ends_with(".torrent")).cloned()
+    let found = args.iter().skip(1).find(|a| a.starts_with("magnet:") || a.to_ascii_lowercase().ends_with(".torrent")).cloned();
+    // Linux file managers hand a file over as a file:// link (the `.desktop` file's %u).
+    #[cfg(target_os = "linux")]
+    let found = found.map(|a| if a.starts_with("file://") { url::Url::parse(&a).ok().and_then(|u| u.to_file_path().ok()).map(|p| p.display().to_string()).unwrap_or(a) } else { a });
+    found
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    sys::linux::prefer_x11();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "windm=info".into()))
         .init();
@@ -559,6 +628,15 @@ fn main() {
             // Settings what Windows' Startup list says (#22).
             pcside::refresh_run_value();
             engine.follow_windows_startup();
+            // Linux has no installer for an AppImage: menu entry, browser helper and add-on folder are set up here.
+            #[cfg(target_os = "linux")]
+            {
+                let res = app.path().resource_dir().ok();
+                std::thread::spawn(move || sys::linux::integrate(res));
+                // Logout / shutdown: do what the tray's Quit does (save running downloads), then exit.
+                let saver = engine.clone();
+                sys::linux::on_quit_signal(app.handle().clone(), move || saver.pause_all());
+            }
             let busy = engine.clone();
             pcside::spawn_keep_awake(move || busy.settings().keep_awake && busy.tasks().iter().any(|t| t.status == engine::Status::Downloading));
             let sweeper = engine.clone();
@@ -572,7 +650,8 @@ fn main() {
             aria2::apply(app.handle()); // aria2 RPC, when switched on (Round H); needs the engine managed
 
             let show = MenuItem::with_id(app, "show", "Open WinDM", true, None::<&str>)?;
-            let pause = MenuItem::with_id(app, "pause_all", "Pause all", true, None::<&str>)?;
+            // "Stop all", the word the app uses (owner, v1.9.9: Stop instead of Pause everywhere; S-27).
+            let pause = MenuItem::with_id(app, "pause_all", "Stop all", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume_all", "Resume all", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit WinDM", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
@@ -657,8 +736,11 @@ fn main() {
             commands::tasks::set_task_url,
             commands::media::analyze_playlist,
             commands::site::grab_page,
+            commands::site::stop_grab,
             commands::tasks::confirm_download,
             commands::tasks::answer_prestarted,
+            commands::tasks::prestarted_task,
+            commands::tasks::set_task_transcript,
             open_playlist_window,
             open_spotify_window, open_video_window, open_add_window, commands::media::open_in_browser,
             commands::media::spotify_read,
@@ -684,7 +766,7 @@ fn main() {
             commands::site::copy_files_to,
             commands::site::save_files,
             commands::site::existing_names,
-            commands::site::grab_folder,
+            commands::site::grab_folder, commands::site::save_to_problem,
             commands::site::open_folder,
             commands::site::list_gifs,
             commands::site::read_media,
@@ -699,9 +781,9 @@ fn main() {
             commands::tasks::task_segments, commands::tasks::set_task_options,
             open_extension_folder,
             install_firefox_addon,
-            commands::tasks::put_queue, commands::tasks::delete_queue, commands::tasks::start_queue, commands::tasks::stop_queue, commands::tasks::set_task_queue, commands::tasks::move_task, commands::tasks::cancel_queue_action,
+            commands::tasks::put_queue, commands::tasks::delete_queue, commands::tasks::start_queue, commands::tasks::stop_queue, commands::tasks::set_task_queue, commands::tasks::move_task, commands::tasks::cancel_queue_action, commands::tasks::take_resumed_queues,
             commands::tasks::file_icon,
-            commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_type, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details
+            commands::tasks::get_state, commands::media::analyze_url, commands::media::resolve_link, commands::media::link_route, open_link_in_main, commands::site::page_shot, commands::site::grab_svgs, commands::site::saved_sites, commands::site::site_files, commands::site::hide_site, commands::tasks::add_task, commands::tasks::file_exists, commands::tasks::answer_exists, commands::tasks::video_target, commands::tasks::pause_task, commands::tasks::resume_task, commands::tasks::remove_task, commands::tasks::pause_all, commands::tasks::resume_all, commands::tasks::set_settings, commands::tasks::open_task, commands::tasks::sign_in, commands::tasks::proxy_login, commands::tasks::set_proxy_login, commands::tasks::download_dir_problem, commands::tasks::proxy_problem, commands::tasks::engine_words, commands::tasks::rpc_state, commands::media::analyze_video, commands::media::add_media, commands::media::install_tools, commands::media::check_tools, commands::torrents::torrent_inspect, commands::torrents::add_torrent, commands::torrents::torrent_files, commands::torrents::torrent_set_files, commands::torrents::torrent_details, commands::torrents::torrent_magnets
         ])
         .build(tauri::generate_context!())
         .expect("error while running WinDM")

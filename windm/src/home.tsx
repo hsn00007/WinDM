@@ -6,6 +6,7 @@ import { torrentFilters } from "./torrents";
 import { SideGroup, SideItem, SideNav } from "./sidebar";
 import { I } from "./icons";
 import { ProgressCell as Bar } from "./ui/Table";
+import { useLiveTask } from "./taskstore";
 
 export type Mode = "downloader" | "torrents";
 
@@ -91,7 +92,15 @@ export function progressOf(t: Task) {
 
 /** Progress bar of a download (label centered; colors by status). */
 /** `width: "fill"`: as wide as its table column (owner, FEEDBACK #86). */
+// Progress comes from the task store, which gets every step; the app's state gets only status changes (M6 part 2), so a
+// bar fed from it stood still (S-31: the Scheduler's "Files in the queue").
 export function ProgressCell({ task, width }: { task: Task; width?: number | "fill" }) {
-  const { p, label, fill, on } = progressOf(task);
+  const { p, label, fill, on } = progressOf(useLiveTask(task));
   return <Bar p={p} label={label} fill={fill} on={on} width={width} />;
+}
+
+/** A download's progress and size in one line (the search's results), live like `ProgressCell`. */
+export function ProgressLine({ task }: { task: Task }) {
+  const t = useLiveTask(task);
+  return <>{progressOf(t).label + (t.total ? ` · ${formatBytes(t.total)}` : "")}</>;
 }

@@ -28,14 +28,23 @@ pub async fn probe(client: &Client, url: &str) -> Result<TargetInfo> {
     probe_for(client, url, Duration::from_secs(20), |_| {}).await
 }
 
-/// [`probe`], waiting out "429 Too Many Requests" (the site's Retry-After, else 2, 4, 8, 16, 30 s…) for up to
+/// [`probe`], waiting out "429 Too Many Requests" (the site's Retry-After, else 2, 4, 8, 16, 30 s…) and
+/// "503 Service Unavailable" (2, 4, 8, 16, 30 s…) for up to
 /// `budget`, like the download's pieces do (#24: an r2.dev link failed at once on its first request). `on_busy` runs
 /// before each wait (with its length), so the list can say "the site is busy".
 pub async fn probe_for(client: &Client, url: &str, budget: Duration, on_busy: impl Fn(Duration)) -> Result<TargetInfo> {
+    probe_within(client, url, budget, Duration::from_secs(30), on_busy).await
+}
+
+/// [`probe_for`], where a server that accepts the connection but doesn't answer within `answer_within` is asked again,
+/// until `budget` passes (fix 21: "Wait for a server" ignored it and the download said "Connecting…" for good).
+pub async fn probe_within(client: &Client, url: &str, budget: Duration, answer_within: Duration, on_busy: impl Fn(Duration)) -> Result<TargetInfo> {
     let start = Instant::now();
     let mut tries = 0u32;
     loop {
-        match probe_once(client, url).await {
+        let once = tokio::time::timeout(answer_within, probe_once(client, url)).await.unwrap_or_else(|_| Err(no_answer(answer_within)));
+        match once {
+            Err(WindmError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut && start.elapsed() + answer_within <= budget => {}
             Err(WindmError::TooManyRequests(wait)) => {
                 tries += 1;
                 let backoff = wait.unwrap_or_else(|| Duration::from_secs(2u64.pow(tries.min(5)).min(30)));
@@ -45,9 +54,25 @@ pub async fn probe_for(client: &Client, url: &str, budget: Duration, on_busy: im
                 on_busy(backoff);
                 tokio::time::sleep(backoff).await;
             }
+            // "503 Service Unavailable, try later" is waited out the same way (S-1: one 503 at the start failed the
+            // download at once); after `budget` the site's own answer is the error.
+            Err(WindmError::BadStatus(status, url)) if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                tries += 1;
+                let backoff = Duration::from_secs(2u64.pow(tries.min(5)).min(30));
+                if start.elapsed() + backoff > budget {
+                    return Err(WindmError::BadStatus(status, url));
+                }
+                on_busy(backoff);
+                tokio::time::sleep(backoff).await;
+            }
             r => return r,
         }
     }
+}
+
+/// The error for a request the server never answered.
+pub(crate) fn no_answer(waited: Duration) -> WindmError {
+    WindmError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the server accepted the connection but didn't answer for {waited:?}")))
 }
 
 /// HEAD first; a GET when HEAD isn't answered with OK (sites that refuse HEAD but send the file on GET), or when
@@ -128,7 +153,8 @@ fn read_headers(headers: &reqwest::header::HeaderMap, partial: bool) -> TargetIn
     let file_name = headers
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok().map(String::from).or_else(|| Some(String::from_utf8_lossy(v.as_bytes()).into_owned())))
-        .and_then(|v| disposition_name(&v));
+        .and_then(|v| disposition_name(&v))
+        .map(|n| crate::ipc::plain_file_name(&n));
 
     TargetInfo {
         total_size,
@@ -183,7 +209,7 @@ pub fn disposition_name(header: &str) -> Option<String> {
     plain.filter(|n| !n.trim().is_empty())
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

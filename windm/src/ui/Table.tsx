@@ -18,7 +18,12 @@ export function usePageKeys(handler: (e: Keys) => void) {
       // Blocked only as a browser key (main.tsx: no reload / find bar) is still a WinDM shortcut.
       if (e.defaultPrevented && !(e as KeyboardEvent & { windmBrowserKey?: boolean }).windmBrowserKey) return;
       if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable="true"]')) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      // Enter and Space on a focused button (Tab or a click) press that button, not the list's shortcut (7.02: Space
+      // stopped the selected download, Enter opened its download window instead of pressing More).
+      const press = (e.key === "Enter" || e.key === " ") && !e.ctrlKey && !e.altKey && !e.metaKey;
+      if (press && e.target instanceof Element && e.target.closest('button, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"]')) return;
+      // A message (toast) has the role "dialog" too (Base UI) but blocks nothing: keys keep working while one shows (fix 27).
+      if (document.querySelector('[role="dialog"]:not([data-windm-toast]), [role="alertdialog"]:not([data-windm-toast]), [role="menu"]')) return;
       ref.current(e);
     };
     window.addEventListener("keydown", down);
@@ -27,7 +32,7 @@ export function usePageKeys(handler: (e: Keys) => void) {
 }
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
-import { makeStyles, mergeClasses, Table as FluentTable, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow, tokens } from "@fluentui/react-components";
+import { makeStyles, mergeClasses, Table as FluentTable, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow, tokens, Tooltip } from "@fluentui/react-components";
 import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from "react";
 import { c } from "../theme";
 import { I } from "../icons";
@@ -58,6 +63,7 @@ const useStyles = makeStyles({
   // Narrow window (owner, FEEDBACK #105): every column stays and the table scrolls sideways (Shift + wheel, touchpad)
   // with no visible horizontal bar; the vertical bar stays as it was.
   wrap: { flex: 1, minHeight: 0, overflowY: "auto", ...sideways, outlineStyle: "none", ":focus-visible": { outlineStyle: "none" } },
+  wrapBar: { "::-webkit-scrollbar:horizontal": { height: "10px" } },
   row: {
     display: "grid",
     alignItems: "center",
@@ -203,7 +209,11 @@ export function Table<T>({
   animateKey,
   memoKey,
   live,
+  sidewaysBar,
 }: {
+  /** 1.05 (owner, 2026-12-27): the horizontal scroll bar shows (like the vertical one, when the pointer is near its
+   * edge), so a narrow window's hidden columns can be reached with the mouse. */
+  sidewaysBar?: boolean;
   /** A hook giving a row's latest version (the task store, M6 part 2): progress shows without the table re-rendering. */
   live?: (row: T) => T;
   /** Set it to skip re-rendering rows whose object didn't change (launch review M6: the engine sends only changed
@@ -242,6 +252,8 @@ export function Table<T>({
 }) {
   const s = useStyles();
   const anchor = useRef<string | null>(null);
+  // The row the arrow keys move from: the last one clicked or reached with the keyboard (fix 2.05).
+  const cursor = useRef<string | null>(null);
   const drag = useRef<string | null>(null);
   const [widths, setWidths] = useWidths(label);
   const END = endWidth;
@@ -403,10 +415,27 @@ export function Table<T>({
     (e.currentTarget.closest("[tabindex]") as HTMLElement | null)?.focus({ preventScroll: true });
     const sel = nextSelection(ids, selected, anchor.current, id, { ctrl: !!pick || e.ctrlKey || e.metaKey, shift: e.shiftKey });
     if (!e.shiftKey) anchor.current = id;
+    cursor.current = id;
     drag.current = pick || e.shiftKey || e.ctrlKey || e.metaKey ? null : id;
     onSelect(sel, id);
+    // Full test N-1: a row's own buttons (Show in folder, ...) are hidden until the pointer is over the row, and a hidden
+    // button can't be pressed: without that hover (a touch screen, a tool driving the mouse) the press went to the row
+    // and the click to nothing, so "..." needed a second click. A plain press right on such a button presses it too.
+    if (pick || e.shiftKey || e.ctrlKey || e.metaKey) return;
+    const at = (b: HTMLElement) => {
+      const r = b.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
+    const button = [...e.currentTarget.querySelectorAll<HTMLElement>(".row-end button")].find(at);
+    if (button) {
+      drag.current = null;
+      requestAnimationFrame(() => button.click());
+    }
   };
 
+  // A column edge let go of beside the edge: the browser sends the click to the title cell, which must not sort
+  // (fix 4.05). Set at the end of a drag, cleared once that click has passed.
+  const resized = useRef(false);
   const resize = (col: Column<T>, e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -423,16 +452,34 @@ export function Table<T>({
       setWidths(last);
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      resized.current = true;
+      setTimeout(() => (resized.current = false));
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
+  };
+
+  // Q-6 (owner, 2026-12-28): a press on a column title that moves more than a few pixels before it's let go is a
+  // drag, not a click, so it doesn't sort (full test: a drag from "Added" to elsewhere sorted the list).
+  const titlePress = useRef<{ x: number; y: number } | null>(null);
+  const titleClick = (col: Column<T>, e: MouseEvent) => {
+    const p = titlePress.current;
+    titlePress.current = null;
+    if (resized.current || (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 4)) return;
+    col.onHeaderClick?.();
   };
 
   const header = (
     <TableHeader className={s.stickyHead}>
       <TableRow className={mergeClasses(s.row, s.head)} style={grid}>
         {columns.map((col) => (
-          <TableHeaderCell key={col.id} className={s.headCell} onClick={col.onHeaderClick} style={col.onHeaderClick ? { cursor: "pointer" } : undefined}>
+          <TableHeaderCell
+            key={col.id}
+            className={s.headCell}
+            onMouseDown={col.onHeaderClick && ((e) => (titlePress.current = { x: e.clientX, y: e.clientY }))}
+            onClick={col.onHeaderClick && ((e) => titleClick(col, e))}
+            style={col.onHeaderClick ? { cursor: "pointer" } : undefined}
+          >
             {col.title}
             {(col.width || columns.indexOf(col) < columns.length - 1) && (
               <span
@@ -479,7 +526,7 @@ export function Table<T>({
   return (
     <div
       ref={wrapRef}
-      className={s.wrap}
+      className={mergeClasses(s.wrap, sidewaysBar && s.wrapBar)}
       tabIndex={0}
       onDragStart={(e) => e.preventDefault()}
       // A click on empty space clears the selection (owner, FEEDBACK #38): the drag-select box above does it.
@@ -487,6 +534,30 @@ export function Table<T>({
         if (pressed("selectAll", e)) {
           e.preventDefault();
           onSelect(new Set(ids), anchor.current);
+          return;
+        }
+        // Up / Down / Home / End select the row there, with Shift from the anchor row, like a File Explorer list
+        // (fix 2.05). Only while the list has the focus (a row click gives it), so arrows elsewhere stay theirs.
+        const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" || e.key === "End" ? 0 : null;
+        // Keys from a menu opened in the table (columns menu: a portal, its events still bubble here) stay its own.
+        if (step === null || pick || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !ids.length) return;
+        if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target)) return;
+        e.preventDefault();
+        const from = ids.indexOf(cursor.current ?? anchor.current ?? "");
+        const to = e.key === "Home" ? 0 : e.key === "End" ? ids.length - 1 : from < 0 ? (step > 0 ? 0 : ids.length - 1) : Math.min(ids.length - 1, Math.max(0, from + step));
+        const id = ids[to];
+        if (!e.shiftKey || !anchor.current || !ids.includes(anchor.current)) anchor.current = id;
+        cursor.current = id;
+        onSelect(nextSelection(ids, selected, anchor.current, id, { ctrl: false, shift: e.shiftKey }), id);
+        // Keep the row in view, below the sticky header.
+        const wrap = wrapRef.current;
+        const row = wrap?.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(id)}"]`);
+        if (wrap && row) {
+          const w = wrap.getBoundingClientRect();
+          const r = row.getBoundingClientRect();
+          const top = w.top + (wrap.querySelector<HTMLElement>("[role=columnheader]")?.getBoundingClientRect().height ?? 0);
+          if (r.top < top) wrap.scrollTop -= top - r.top;
+          else if (r.bottom > w.bottom) wrap.scrollTop += r.bottom - w.bottom;
         }
       }}
     >
@@ -665,6 +736,9 @@ const useCellStyles = makeStyles({
     whiteSpace: "nowrap",
     flexShrink: 0,
   },
+  // `shrink`: the pill may narrow, its words end in "…" (S-29, the Scheduler's header).
+  labelShrink: { flexShrink: 1, minWidth: 0, maxWidth: "100%" },
+  labelText: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
 });
 
 /** Progress bar with the label centered; the text changes color where the bar is filled. */
@@ -683,6 +757,21 @@ export function ProgressCell({ p, label, fill, on, width }: { p: number; label: 
         </div>
       )}
     </div>
+  );
+}
+
+/** Q-8 (owner, 2026-12-28): a name cut off with "…" shows its full text in a tooltip on hover; a name that fits
+ *  shows none. `full` is the whole text (the children may highlight a search inside it). "inaccessible": the name
+ *  is already read out from the cell, and no hidden copy is kept per row (lists of 1,000 downloads). */
+export function CutText({ full, className, style, children }: { full: string; className?: string; style?: CSSProperties; children?: ReactNode }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [show, setShow] = useState(false);
+  return (
+    <Tooltip content={full} relationship="inaccessible" withArrow visible={show} onVisibleChange={(_, d) => setShow(d.visible && !!ref.current && ref.current.scrollWidth > ref.current.clientWidth)}>
+      <span ref={ref} className={className} style={style}>
+        {children ?? full}
+      </span>
+    </Tooltip>
   );
 }
 
@@ -707,11 +796,17 @@ export type Tone = "accent" | "success" | "caution" | "critical" | "neutral";
 const toneColor: Record<Tone, string> = { accent: tokens.colorBrandForeground1, success: c.success, caution: c.caution, critical: c.critical, neutral: c.text2 };
 
 /** Status pill ("Downloading · 62%", "Seen again"). */
-export function StatusLabel({ tone = "accent", children }: { tone?: Tone; children: ReactNode }) {
+/** `shrink`: it may get narrower than its words, which then end in "…" (the full words are its tooltip). */
+export function StatusLabel({ tone = "accent", children, shrink }: { tone?: Tone; children: ReactNode; shrink?: boolean }) {
   const color = toneColor[tone];
+  const s = useCellStyles();
   return (
-    <span className={useCellStyles().label} style={{ color, backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)` }}>
-      {children}
+    <span
+      className={shrink ? mergeClasses(s.label, s.labelShrink) : s.label}
+      style={{ color, backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)` }}
+      title={shrink && typeof children === "string" ? children : undefined}
+    >
+      {shrink ? <span className={s.labelText}>{children}</span> : children}
     </span>
   );
 }

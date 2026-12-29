@@ -3,10 +3,11 @@
 // in a gallery. Copy (as a file), Download (copies to a picked folder) and select several (v1.4).
 // Built only from Fluent UI React v9 components.
 import { useEffect, useRef, useState } from "react";
-import { Caption1, makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
+import { Caption1, makeStyles, mergeClasses, shorthands, tokens } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { I } from "./icons";
 import { c } from "./theme";
+import { IS_LINUX } from "./platform";
 import { Button as V2Button } from "./ui/Button";
 import { Field } from "./ui/Field";
 import { Grow } from "./ui/Card";
@@ -14,6 +15,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, formatBytes, SavedGif, Task, windmPath } from "./api";
 import { notify } from "./ui/Toast";
 import { PreviewDialog } from "./grabber";
+import { Checkbox } from "./ui/Toggles";
+import { CutText } from "./ui/Table";
 
 // Figma 175019-7448 (GIFs & stickers); values in docs/plans/phase-6.md.
 const useStyles = makeStyles({
@@ -22,8 +25,11 @@ const useStyles = makeStyles({
   toolbar: { display: "flex", alignItems: "center", gap: "10px", padding: "10px 16px 6px", flexShrink: 0, flexWrap: "wrap" },
   filter: { width: "220px" },
   scroll: { flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" },
-  grid: { position: "relative", display: "flex", flexWrap: "wrap", gap: "12px", padding: "6px 16px 16px", userSelect: "none" },
+  // At least as tall as the page, so the empty space under the last card also takes the box and the clearing click
+  // (5.09: only the space beside the cards did).
+  grid: { position: "relative", display: "flex", flexWrap: "wrap", alignContent: "flex-start", gap: "12px", padding: "6px 16px 16px", userSelect: "none", boxSizing: "border-box", minHeight: "100%" },
   card: {
+    position: "relative",
     width: "150px",
     boxSizing: "border-box",
     display: "flex",
@@ -36,8 +42,10 @@ const useStyles = makeStyles({
     ":hover": { backgroundColor: c.hover },
     ":focus-visible": { outline: `2px solid ${tokens.colorStrokeFocus2}` },
   },
-  // Picked tiles look like picked table rows: white 9 %, no outline (owner, v1.8 test #77).
-  cardOn: { backgroundColor: c.selected, ":hover": { backgroundColor: c.selected } },
+  // Picked tiles: white 9 % like picked table rows (owner, v1.8 test #77), and since 5.21 (owner, 2026-12-27 evening:
+  // too hard to see) an accent border, as the SVG page's picked tiles, plus the saved site cards' tick in the corner.
+  cardOn: { backgroundColor: c.selected, ...shorthands.borderColor(tokens.colorBrandStroke1), ":hover": { backgroundColor: c.selected } },
+  tick: { position: "absolute", top: "6px", left: "6px", zIndex: 1, display: "flex", padding: "3px", borderRadius: "6px", backgroundColor: c.frost, pointerEvents: "none" },
   // Drag-select box (like File Explorer).
   band: { position: "absolute", backgroundColor: `color-mix(in srgb, ${c.text} 8%, transparent)`, border: `1px solid color-mix(in srgb, ${c.text} 30%, transparent)`, pointerEvents: "none", zIndex: 1 }, // see-through, like ui/Table.tsx
   media: { position: "relative", height: "110px", display: "flex", alignItems: "center", justifyContent: "center", backgroundColor: c.field, overflow: "hidden" },
@@ -58,9 +66,11 @@ function Media({ gif, children }: { gif: SavedGif; children?: React.ReactNode })
   const ref = useRef<HTMLDivElement>(null);
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // Linux extras (owner, 2026-12-27): no MP4 previews on Linux (needs an H.264 decoder installed); WebM plays.
+  const noPreview = IS_LINUX && /\.(mp4|m4v)$/i.test(gif.name);
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || noPreview) return;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
         io.disconnect();
@@ -71,16 +81,20 @@ function Media({ gif, children }: { gif: SavedGif; children?: React.ReactNode })
     return () => io.disconnect();
   }, [gif.path]);
   const video = /\.(mp4|webm)$/i.test(gif.name);
+  // A damaged file that was read but can't be drawn says so too, not the browser's broken-picture icon (S-38).
+  const broken = () => setFailed(true);
   return (
     <div ref={ref} className={s.media}>
-      {failed ? (
+      {noPreview ? (
+        <Caption1 className={s.secondary}>No preview for this file</Caption1>
+      ) : failed ? (
         <Caption1 className={s.secondary}>Can't show this file</Caption1>
       ) : !src ? (
         <Spinner size="tiny" />
       ) : video ? (
-        <video className={s.img} src={src} autoPlay loop muted playsInline />
+        <video className={s.img} src={src} autoPlay loop muted playsInline onError={broken} />
       ) : (
-        <img className={s.img} src={src} alt={gif.name} />
+        <img className={s.img} src={src} alt={gif.name} onError={broken} />
       )}
       {children}
     </div>
@@ -197,6 +211,11 @@ export function GifsPage({ tasks, downloadDir }: { tasks: Task[]; downloadDir: s
       <div className={s.scroll}>
         {gifs === null ? (
           <Spinner label="Loading…" style={{ marginTop: 24 }} />
+        ) : gifs.length > 0 && shown.length === 0 ? (
+          // 5.15: a filter that leaves nothing said "No GIFs or stickers saved yet" (the grab page's words, as 1.08).
+          <div className={s.empty}>
+            <span className={s.emptyTitle}>No files match the filter.</span>
+          </div>
         ) : shown.length === 0 ? (
           <div className={s.empty}>
             <span className={s.emptyTitle}>No GIFs or stickers saved yet</span>
@@ -227,10 +246,15 @@ export function GifsPage({ tasks, downloadDir }: { tasks: Task[]; downloadDir: s
                   }}
                   title={g.name}
                 >
+                  {picked.has(g.path) && (
+                    <span className={s.tick} aria-hidden>
+                      <Checkbox checked tabIndex={-1} aria-label={`Picked ${g.name}`} />
+                    </span>
+                  )}
                   <Media gif={g} />
                   <div className={s.meta}>
                     <div className={s.text}>
-                      <span className={s.name}>{g.name}</span>
+                      <CutText full={g.name} className={s.name} />
                       <span className={s.info}>
                         {(g.name.split(".").pop() ?? "").toUpperCase()} · {formatBytes(g.size)}
                       </span>

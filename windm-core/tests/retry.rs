@@ -2,6 +2,8 @@
 //! download after a few seconds. Connection errors retry for
 //! `DownloadOptions::retry_for`, then the download pauses (Resume continues).
 
+mod common;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,20 +70,18 @@ async fn server(drops: u32) -> String {
     format!("http://{addr}/file.bin")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-retry-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-retry-{name}"));
     let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    let _ = std::fs::remove_file(DownloadState::state_path_for(&p));
-    p
+    (dir, p)
 }
 
 #[tokio::test]
 async fn keeps_going_through_a_short_drop() {
     // 6 drops: more than the old 5 tries, well inside the time budget.
     let url = server(6).await;
-    let out = out_path("short-drop.bin");
+    let (_dir, out) = out_path("short-drop.bin");
     let opts = DownloadOptions { retry_for: Duration::from_secs(60), ..Default::default() };
     let r = download(&reqwest::Client::new(), &url, &out, &opts, CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
@@ -91,7 +91,7 @@ async fn keeps_going_through_a_short_drop() {
 #[tokio::test]
 async fn pauses_when_the_network_stays_down() {
     let url = server(u32::MAX).await;
-    let out = out_path("stays-down.bin");
+    let (_dir, out) = out_path("stays-down.bin");
     let opts = DownloadOptions { retry_for: Duration::from_secs(2), ..Default::default() };
     let r = download(&reqwest::Client::new(), &url, &out, &opts, CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Paused);

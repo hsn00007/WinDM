@@ -6,7 +6,9 @@
   <a href="https://github.com/hsn00007/WinDM/releases/latest/download/WinDM-Setup.exe"><img src="docs/images/btn-download-windows.png" height="48" alt="Download for Windows"></a>
 </p>
 
-<p align="center">Free and open source · For Windows 11 · <a href="#download">All versions</a></p>
+<p align="center">Free and open source · For Windows 11 and <a href="#linux-beta">Linux (Beta)</a> · <a href="#download">All versions</a></p>
+
+<p align="center">On Linux? <a href="https://github.com/hsn00007/WinDM/releases/download/v1.9.46/WinDM_1.9.46_amd64.AppImage"><b>Download the AppImage (Beta)</b></a></p>
 
 <br>
 
@@ -43,13 +45,27 @@
 
 To remove WinDM: **Windows Settings › Apps › Installed apps › WinDM**. Your downloaded files stay where they are.
 
+### Linux (Beta)
+
+WinDM also runs on 64-bit Linux (made on Ubuntu 24.04). It's new, so it's marked Beta: please report anything
+that doesn't work in [Issues](../../issues).
+
+1. Download [**WinDM_1.9.46_amd64.AppImage**](https://github.com/hsn00007/WinDM/releases/download/v1.9.46/WinDM_1.9.46_amd64.AppImage).
+2. Allow it to run: right-click it › **Properties** › **Allow executing file as program** (or `chmod +x WinDM_*.AppImage`).
+3. Double-click it. On Ubuntu 22.04 and newer, if it doesn't open, install one small part first:
+   `sudo apt install libfuse2t64` (Ubuntu 22.04: `libfuse2`).
+4. Browser add-on: in WinDM, **Settings › Browser**, the same as on Windows.
+
+Nothing is installed: to remove WinDM, delete the AppImage. It updates itself like the Windows version.
+
 ## Download
 
 The newest version is at the top. WinDM 1.9.30 and newer update themselves.
 
 | Version | What's new | Released | |
 |---|---|---|---|
-| **WinDM 1.9.44** (latest) | Firefox add-on; faster video grabbing on more sites; toasts; simpler theme button | 20&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.44">](https://github.com/hsn00007/WinDM/releases/download/v1.9.44/WinDM-Setup.exe) |
+| **WinDM 1.9.46** (latest) | Linux version (Beta); welcome card; Site grabber pages in their own folders; stream videos that wouldn't join now do; clearer errors; many fixes | 30&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download-latest.png" height="33" alt="Download WinDM 1.9.46">](https://github.com/hsn00007/WinDM/releases/download/v1.9.46/WinDM-Setup.exe)<br>[Linux AppImage](https://github.com/hsn00007/WinDM/releases/download/v1.9.46/WinDM_1.9.46_amd64.AppImage) |
+| **WinDM 1.9.44** | Firefox add-on; faster video grabbing on more sites; toasts; simpler theme button | 20&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.44">](https://github.com/hsn00007/WinDM/releases/download/v1.9.44/WinDM-Setup.exe) |
 | **WinDM 1.9.43** | A new update window shows what's new in every version you missed; Update now installs it | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.43">](https://github.com/hsn00007/WinDM/releases/download/v1.9.43/WinDM-Setup.exe) |
 | **WinDM 1.9.42** | Window opens at a size that fits your screen and remembers it; Speed graph keeps its period | 6&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.42">](https://github.com/hsn00007/WinDM/releases/download/v1.9.42/WinDM-Setup.exe) |
 | **WinDM 1.9.41** | Windows open at their final size; new windows no longer open on top of each other | 4&nbsp;Dec&nbsp;2026 | [<img src="docs/images/btn-download.png" height="35" alt="Download WinDM 1.9.41">](https://github.com/hsn00007/WinDM/releases/download/v1.9.41/WinDM-Setup.exe) |

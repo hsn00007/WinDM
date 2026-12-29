@@ -1,11 +1,13 @@
 // v2 Field (Figma "Field — text, search, number, dropdown"): filled, borderless, 28 px, 8 px corners, white 4 %.
 import { Input, makeStyles, mergeClasses, SpinButton } from "@fluentui/react-components";
 import type { InputProps, SpinButtonProps } from "@fluentui/react-components";
-import { Children, isValidElement, useEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
+import { Children, isValidElement, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactElement, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/animate-ui/ui/popover";
 import { Select as AnimateSelect, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/animate-ui/ui/select";
 import { cn } from "@/lib/utils";
 import { FROST } from "./frost";
+import { useScreenPadding } from "./screen";
 import { c, size } from "../theme";
 import { I, selectChevron } from "../icons";
 
@@ -141,8 +143,20 @@ export function Field({ search, className, ...p }: InputProps & { search?: boole
 
 export function NumberField({ className, ...p }: SpinButtonProps) {
   const s = useStyles();
-  return <SpinButton {...p} appearance="filled-lighter" className={mergeClasses(s.field, s.number, className)} />;
+  // S-12: Fluent's arrow buttons step from the last number the box was given, not from one just typed (250 typed, up
+  // → 576 instead of 314): with a `value` from WinDM the typed text reaches onChange in the same press, too late for
+  // the step (the arrow keys pass the typed text, the buttons don't; react-spinbutton `useSpinButton`). Leaving the
+  // box first hands the typed number over, and flushSync lets the box take it before the button steps from it.
+  const takeTyped = (e: MouseEvent<HTMLSpanElement>) => {
+    const box = e.currentTarget.querySelector("input");
+    if (box && document.activeElement === box && (e.target as HTMLElement).closest("button")) flushSync(() => box.blur());
+  };
+  return <SpinButton {...p} root={{ onMouseDownCapture: takeTyped }} appearance="filled-lighter" className={mergeClasses(s.field, s.number, className)} />;
 }
+
+/** The number in a NumberField's typed text (its onChange `displayValue`): a decimal comma counts as a point (6.10:
+ *  "1,5" went back to the old number without a word). Not a number: NaN, as `Number()` gives. */
+export const numberText = (text?: string) => Number(String(text ?? "").trim().replace(",", "."));
 
 const SELECT_LOOK =
   "min-w-0 border-0 py-0 pl-2.5 pr-2 text-[13px] leading-[18px] data-[size=sm]:rounded-lg bg-(--v2-field) dark:bg-(--v2-field) hover:bg-(--v2-hover) dark:hover:bg-(--v2-hover) [&_svg]:text-(--v2-text2)";
@@ -165,8 +179,11 @@ export function Select({
   disabled,
   placeholder,
   chevron,
+  onOpenChange,
   "aria-label": ariaLabel,
 }: {
+  /** The list opened / closed (3.03: the Speed flyout window grows for it). */
+  onOpenChange?: (open: boolean) => void;
   /** "down": a plain down arrow instead of the up-down one (the speed boxes' unit, owner 2026-11-28). */
   chevron?: "down";
   value?: string;
@@ -183,10 +200,12 @@ export function Select({
 }) {
   const options = Children.toArray(children).filter(isValidElement) as ReactElement<{ value: string; text?: string; children?: ReactNode; disabled?: boolean }>[];
   const picked = selectedOptions?.[0];
+  const pad = useScreenPadding();
   return (
     <AnimateSelect
       value={picked}
       disabled={disabled}
+      onOpenChange={onOpenChange}
       onValueChange={(v) => {
         const o = options.find((x) => x.props.value === v);
         onOptionSelect?.(null, { optionValue: v, optionText: o?.props.text ?? (typeof o?.props.children === "string" ? o.props.children : undefined) });
@@ -198,7 +217,7 @@ export function Select({
       <SelectTrigger size="sm" icon={chevron === "down" ? selectChevron : undefined} className={cn(SELECT_LOOK, className)} style={style} aria-label={ariaLabel} data-cuelume-select="" data-cuelume-emphasis="subtle">
         <SelectValue placeholder={placeholder}>{value}</SelectValue>
       </SelectTrigger>
-      <SelectContent position="popper" className={cn("max-h-80", FROST)}>
+      <SelectContent position="popper" className={cn("max-h-80", FROST)} collisionPadding={pad}>
         {options.map((o) => (
           <SelectItem key={o.props.value} value={o.props.value} disabled={o.props.disabled} data-cuelume-select="" data-cuelume-emphasis="subtle">
             {o.props.children}
@@ -230,20 +249,39 @@ export function TimeField({ value, onChange, label }: { value: string; onChange:
   const pm = h >= 12;
   const h12 = h % 12 === 0 ? 12 : h % 12;
   const [part, setPart] = useState<"h" | "m" | "ap">("h");
-  const [draft, setDraft] = useState<{ part: "h" | "m"; text: string } | null>(null);
+  const [draft, setDraftState] = useState<{ part: "h" | "m"; text: string } | null>(null);
+  // Read by `commit` on blur: moving to the next part blurs this one in the same event, before React has the new draft.
+  const draftNow = useRef(draft);
+  const setDraft = (d: typeof draft) => {
+    draftNow.current = d;
+    setDraftState(d);
+  };
   const [open, setOpen] = useState(false);
+  const screenPad = useScreenPadding();
   const pad = (n: number) => String(n).padStart(2, "0");
   const put = (nh: number, nm: number) => onChange(`${pad(((nh % 24) + 24) % 24)}:${pad(((nm % 60) + 60) % 60)}`);
   const to24 = (hour12: number, isPm: boolean) => (hour12 % 12) + (isPm ? 12 : 0);
   const step = (d: number, which = part) => (which === "h" ? put(h + d, m) : which === "m" ? put(h, m + d) : put(h + 12, m));
+  // Q-7 (owner, 2026-12-28): typing sets the time from the keyboard like Windows' own time boxes: once a part is
+  // complete (two digits, or one digit no other digit can follow: hours 2-9, minutes 6-9) it is saved and the next
+  // part gets the cursor (hours → minutes → AM/PM).
+  const hourBox = useRef<HTMLInputElement>(null);
+  const minuteBox = useRef<HTMLInputElement>(null);
+  const apBox = useRef<HTMLInputElement>(null);
+  const group = useRef<HTMLSpanElement>(null);
+  // The picker stays open while the cursor moves between the field's own parts (typing moves it on by itself).
+  const inField = (e: { target: EventTarget | null; preventDefault: () => void }) => group.current?.contains(e.target as Node) && e.preventDefault();
+  const next = (which: "h" | "m") => (which === "h" ? minuteBox : apBox).current?.focus();
   const commit = () => {
-    if (!draft) return;
-    const n = parseInt(draft.text, 10);
-    if (Number.isFinite(n)) draft.part === "h" ? n >= 1 && put(to24(Math.min(12, n), pm), m) : put(h, Math.min(59, n));
+    const d = draftNow.current;
+    if (!d) return;
+    const n = parseInt(d.text, 10);
+    if (Number.isFinite(n)) d.part === "h" ? n >= 1 && put(to24(Math.min(12, n), pm), m) : put(h, Math.min(59, n));
     setDraft(null);
   };
   const box = (which: "h" | "m") => (
     <input
+      ref={which === "h" ? hourBox : minuteBox}
       className={s.timePart}
       aria-label={`${label ? label + " " : ""}${which === "h" ? "hours" : "minutes"}`}
       inputMode="numeric"
@@ -253,13 +291,21 @@ export function TimeField({ value, onChange, label }: { value: string; onChange:
         setPart(which);
         e.currentTarget.select();
       }}
+      // Fix 6.06: a click selects the part too. On Linux (WebKitGTK) the click put the cursor between the digits
+      // after onFocus had selected them, and with two digits already there (maxLength 2) typed digits were dropped.
+      onMouseUp={(e) => {
+        e.preventDefault();
+        e.currentTarget.select();
+      }}
       onChange={(e) => {
         const text = e.target.value.replace(/\D/g, "").slice(0, 2);
-        if (text.length === 2) {
-          const n = parseInt(text, 10);
+        const n = parseInt(text, 10);
+        const done = text.length === 2 || (text.length === 1 && n >= (which === "h" ? 2 : 6));
+        if (done) {
           if (which === "h") n >= 1 && put(to24(Math.min(12, n), pm), m);
           else put(h, Math.min(59, n));
           setDraft(null);
+          next(which);
         } else setDraft({ part: which, text });
       }}
       onBlur={commit}
@@ -279,11 +325,22 @@ export function TimeField({ value, onChange, label }: { value: string; onChange:
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
-        <span className={mergeClasses(s.field, s.time)} role="group" aria-label={label} onClick={() => setOpen(true)}>
+        <span
+          ref={group}
+          className={mergeClasses(s.field, s.time)}
+          role="group"
+          aria-label={label}
+          onClick={(e) => {
+            setOpen(true);
+            // Q-7: a click beside the digits (the colon, the edges) still puts the cursor in the hours, ready to type.
+            if (!(e.target as HTMLElement).closest("input, button")) hourBox.current?.focus();
+          }}
+        >
           {box("h")}
           <span className={s.timeColon}>:</span>
           {box("m")}
           <input
+            ref={apBox}
             className={mergeClasses(s.timePart, s.timeAp)}
             aria-label={`${label ? label + " " : ""}AM or PM`}
             readOnly
@@ -313,6 +370,9 @@ export function TimeField({ value, onChange, label }: { value: string; onChange:
         className={cn("w-auto flex-row gap-0 p-1", FROST)}
         onOpenAutoFocus={(e) => e.preventDefault()}
         onCloseAutoFocus={(e) => e.preventDefault()}
+        onFocusOutside={inField}
+        onPointerDownOutside={inField}
+        collisionPadding={screenPad}
         aria-label={`${label ?? "Time"} picker`}
       >
         <TimeColumn label="Hour" items={Array.from({ length: 12 }, (_, i) => i + 1)} picked={h12} show={pad} onPick={(v) => put(to24(v, pm), m)} />
@@ -327,6 +387,21 @@ export function TimeField({ value, onChange, label }: { value: string; onChange:
 function TimeColumn({ label, items, picked, show, onPick }: { label: string; items: number[]; picked: number; show: (v: number) => string; onPick: (v: number) => void }) {
   const s = useStyles();
   const ref = useRef<HTMLDivElement>(null);
+  // Q-7 (owner, 2026-12-28): the wheel moves the list 3 values a notch. Inside the Scheduler (a dialog that holds the
+  // page's scrolling still) the browser's own wheel scrolling barely moved it, so the list scrolls itself.
+  useEffect(() => {
+    const list = ref.current;
+    if (!list) return;
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const row = 30; // 28 px value + 2 px gap
+      const notches = e.deltaMode === 1 ? e.deltaY / 3 : e.deltaY / 100;
+      list.scrollTop += Math.sign(notches) * Math.max(1, Math.round(Math.abs(notches))) * row * 3;
+    };
+    list.addEventListener("wheel", wheel, { passive: false });
+    return () => list.removeEventListener("wheel", wheel);
+  }, []);
   useEffect(() => {
     const list = ref.current;
     const el = list?.querySelector<HTMLElement>("[aria-selected=true]");

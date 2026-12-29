@@ -122,7 +122,7 @@ fn arxiv_name(number: &str, version: &str, title: &str) -> String {
     windm_core::ipc::clean_file_name(&format!("{stem} {t}.pdf"))
 }
 
-fn html_unescape(s: &str) -> String {
+pub(crate) fn html_unescape(s: &str) -> String {
     s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 
@@ -193,7 +193,7 @@ pub async fn needs_browser_sign_in(url: &str) -> bool {
     if !url.starts_with("https://drive.usercontent.google.com/") {
         return false;
     }
-    let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return false };
+    let client = crate::engine::proxied(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())); // fix 14: the proxy too
     match client.head(url).send().await {
         Ok(r) => r.headers().get(reqwest::header::LOCATION).and_then(|l| l.to_str().ok()).is_some_and(|l| l.contains("accounts.google.com")),
         Err(_) => false,
@@ -294,9 +294,154 @@ pub fn read_drive_page(html: &str) -> DrivePage {
 /// The error text the Add download window knows: open `<link>` in the browser.
 pub const NEEDS_BROWSER: &str = "needs-browser:";
 
+/// The answer for text that isn't a link a file can come from (the Site grabber's words, fix 1.07).
+pub const NOT_A_LINK: &str = "That isn't a web address.";
+
+/// A link a file download can use: a web link (http, https) or an FTP / SFTP link. Anything else ("abc", "x") is
+/// refused with `NOT_A_LINK` before it is tried (fix 3.07 Change address, 3.08 Add download: it failed later with
+/// "network error").
+pub fn check_file_link(url: &str) -> Result<(), String> {
+    if crate::remote::is_remote(url.trim()) || crate::media::web_url(url).is_ok() {
+        Ok(())
+    } else {
+        Err(NOT_A_LINK.into())
+    }
+}
+
+/// The owner's link rule (fix round 3.07 / 3.08, 2026-12-27): each page takes only its own links. Downloader (the
+/// "Paste any link" box, Add download) = direct files and video / music sites; Site grabber = web pages; Torrents =
+/// magnets and .torrent files. What a link is comes only from what WinDM can know, never from a guess: the link's own
+/// text (`route_by_name`), else the server's answer (`route_by_answer`). Neither sure → `None`, and every page keeps
+/// what it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    File,
+    Video,
+    Torrent,
+    Site,
+}
+
+/// Video and music sites the video window (yt-dlp) or the Spotify window takes (the same list as `linkKind` in
+/// api.ts).
+pub const VIDEO_SITES: &[&str] = &["x.com", "twitter.com", "instagram.com", "youtube.com", "youtu.be", "vimeo.com", "tiktok.com", "dailymotion.com", "twitch.tv", "facebook.com", "reddit.com", "soundcloud.com", "bilibili.com", "open.spotify.com"];
+
+/// Page names that are web pages, not files (`sureRoute` in api.ts had the same list).
+const PAGE_EXTENSIONS: &[&str] = &["html", "htm", "xhtml", "php", "asp", "aspx", "jsp", "cfm", "shtml"];
+
+/// What the link's own text says: magnet / `.torrent` → Torrent; a Drive / pixeldrain share link or an arXiv code →
+/// File; an HLS / DASH playlist or a known video site → Video; a last name with a file extension (not a page one) →
+/// File; an FTP / SFTP link → File. `None` when the text alone can't say (`https://example.com/docs/`).
+pub fn route_by_name(url: &str) -> Option<Route> {
+    let t = url.trim();
+    if t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
+        return Some(Route::Torrent);
+    }
+    if arxiv(t).is_some() || drive_direct(t).is_some() {
+        return Some(Route::File);
+    }
+    let lower = t.to_ascii_lowercase();
+    let bare = lower.split(['?', '#']).next().unwrap_or("");
+    if bare.ends_with(".torrent") {
+        return Some(Route::Torrent);
+    }
+    if crate::remote::is_remote(t) {
+        return Some(Route::File);
+    }
+    let u = reqwest::Url::parse(t).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let last = u.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    let ext = last.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "m3u8" || ext == "mpd" || VIDEO_SITES.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+        return Some(Route::Video);
+    }
+    let file_ext = (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && !PAGE_EXTENSIONS.contains(&ext.as_str());
+    file_ext.then_some(Route::File)
+}
+
+/// What the server's answer says (content type without its `;charset`, and whether it names a file to save with
+/// `Content-Disposition`): a torrent's type → Torrent; a named file → File; a web page's type → Site; any other type
+/// → File; no answer (an error page, nothing said) → `None`.
+pub fn route_by_answer(content_type: &str, names_a_file: bool) -> Option<Route> {
+    let ct = content_type.trim().to_ascii_lowercase();
+    if ct == "application/x-bittorrent" {
+        Some(Route::Torrent)
+    } else if names_a_file {
+        Some(Route::File)
+    } else if ct.is_empty() {
+        None
+    } else if ct == "text/html" || ct == "application/xhtml+xml" {
+        Some(Route::Site)
+    } else {
+        Some(Route::File)
+    }
+}
+
+/// The words a page shows under its box for a link that belongs to another page (and for no link at all). They are
+/// answers to what was typed, so they never go into the Error log (api.ts `TYPED_ANSWERS`).
+pub const IS_WEB_PAGE: &str = "This is a web page, not a download.";
+pub const IS_TORRENT: &str = "This is a torrent link, not a download.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's link rule: what each kind of link is, from its text alone or from the server's answer.
+    #[test]
+    fn link_rule_route_by_name() {
+        let cases: &[(&str, Option<Route>)] = &[
+            ("magnet:?xt=urn:btih:abc", Some(Route::Torrent)),
+            ("MAGNET:?xt=urn:btih:abc", Some(Route::Torrent)),
+            ("https://example.com/linux.iso.torrent", Some(Route::Torrent)),
+            ("https://example.com/a.torrent?x=1", Some(Route::Torrent)),
+            ("https://example.com/file.zip", Some(Route::File)),
+            ("https://example.com/v/clip.MP4#t=3", Some(Route::File)),
+            ("ftp://host/dir/f.bin", Some(Route::File)),
+            ("https://drive.google.com/file/d/AbC/view", Some(Route::File)),
+            ("2301.01234", Some(Route::File)),
+            ("https://www.youtube.com/watch?v=x", Some(Route::Video)),
+            ("https://youtu.be/x", Some(Route::Video)),
+            ("https://open.spotify.com/track/1", Some(Route::Video)),
+            ("https://cdn.example.com/live/index.m3u8", Some(Route::Video)),
+            ("https://example.com/", None),
+            ("https://example.com/docs/", None),
+            ("https://example.com/index.html", None),
+            ("https://example.com/page.php?id=3", None),
+            ("https://example.com/download?id=5", None),
+            ("https://notyoutube.com/a", None),
+            ("abc", None),
+            ("", None),
+        ];
+        for (url, want) in cases {
+            assert_eq!(route_by_name(url), *want, "{url:?}");
+        }
+    }
+    #[test]
+    fn link_rule_route_by_answer() {
+        assert_eq!(route_by_answer("text/html", false), Some(Route::Site));
+        assert_eq!(route_by_answer(" Text/HTML ", false), Some(Route::Site));
+        assert_eq!(route_by_answer("application/xhtml+xml", false), Some(Route::Site));
+        // A server that names a file to save is a download even when it calls it a page.
+        assert_eq!(route_by_answer("text/html", true), Some(Route::File));
+        assert_eq!(route_by_answer("application/zip", false), Some(Route::File));
+        assert_eq!(route_by_answer("application/octet-stream", true), Some(Route::File));
+        assert_eq!(route_by_answer("application/x-bittorrent", false), Some(Route::Torrent));
+        assert_eq!(route_by_answer("application/x-bittorrent", true), Some(Route::Torrent));
+        // No answer (error page, nothing said): can't tell, each page keeps what it did before.
+        assert_eq!(route_by_answer("", false), None);
+        assert_eq!(route_by_answer("", true), Some(Route::File));
+    }
+
+    /// Fix 3.07 / 3.08: text that isn't a link is refused with words that say so; real links pass.
+    #[test]
+    fn fix_3_07_3_08_only_real_links_pass() {
+        for bad in ["abc", "x", "", "  ", "javascript:alert(1)", "file:///C:/Windows/win.ini", "magnet:?xt=urn:btih:abc", "https://", "-o evil"] {
+            assert_eq!(check_file_link(bad), Err(NOT_A_LINK.to_string()), "{bad:?} was taken");
+        }
+        for good in ["https://example.com/a.zip", "http://10.0.0.2:8080/x", " https://example.com/b.iso ", "ftp://host/f.bin", "sftp://me@host/f.bin"] {
+            assert_eq!(check_file_link(good), Ok(()), "{good:?} was refused");
+        }
+    }
     #[test]
     fn drive_virus_page_gives_its_download_link() {
         let html = r#"<html><body><form id="download-form" action="https://drive.usercontent.google.com/download" method="get"><input type="submit" class="goog-inline-block jfk-button" value="Download anyway"/><input type="hidden" name="id" value="AbC-1_x"><input type="hidden" name="export" value="download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="1234-abcd"></form></body></html>"#;

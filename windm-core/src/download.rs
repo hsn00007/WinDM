@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WindmError, Result};
-use crate::probe::probe_for;
+use crate::probe::probe_within;
 use crate::state::{DownloadState, Segment};
 
 #[derive(Debug, Clone)]
@@ -112,7 +112,7 @@ pub async fn download(
     let info = tokio::select! {
         _ = cancel.cancelled() => return Ok(DownloadOutcome::Paused),
         // The site limits connections already on its first answer (429): wait like the pieces do (#24).
-        info = probe_for(client, url, opts.retry_for, |wait| match (&opts.on_server_busy, &opts.on_wait) {
+        info = probe_within(client, url, opts.retry_for, opts.idle_timeout, |wait| match (&opts.on_server_busy, &opts.on_wait) {
             (Some(b), _) => (b.0)(),
             (None, Some(w)) => (w.0)(wait),
             _ => {}
@@ -171,7 +171,7 @@ pub async fn download(
                 s.downloaded = 0;
                 s.finished = false;
             }
-            std::fs::File::create(&part)?;
+            crate::state::in_work_dir(output_path, || std::fs::File::create(&part))?;
             existing.save()?;
         }
         // Resuming: give the reserved-but-unwritten parts back to the disk (downloads from before v1.6.1 reserved
@@ -196,17 +196,33 @@ pub async fn download(
             plan_segments(info.total_size.unwrap(), opts)
         };
 
+        // T-16 (e): a USB stick formatted FAT32 holds no file over 4 GB: say so before it starts, not at 4 GB.
+        if let (Some(total), Some((max, fs))) = (info.total_size, crate::disk::max_file_size(output_path)) {
+            if total > max {
+                crate::state::remove_work_dir_if_empty(output_path);
+                return Err(WindmError::TooBigForDrive { size: Some(total), max, fs });
+            }
+        }
+        // T-16 (c): a new download whose size is known must fit on the drive; say so now instead of failing half-way.
+        // (Only for a new one: a resumed half file may already hold its whole size on drives without sparse files.)
+        if let (Some(total), Some(free)) = (info.total_size, crate::disk::free_space(output_path)) {
+            if free < total {
+                crate::state::remove_work_dir_if_empty(output_path);
+                return Err(WindmError::NoSpace { needed: total, free });
+            }
+        }
         // A half file without a resume state is left over: never write into it. It may be a second name (hard link)
         // of a finished file a player held (`state::finish_part`), and truncating it would empty that file.
         if part.exists() {
             std::fs::remove_file(&part)?;
         }
         if let Some(total) = info.total_size {
-            let file = std::fs::File::create(&part)?;
+            // The first file in the shared hidden folder (I-10: another download may remove it while it's empty).
+            let file = crate::state::in_work_dir(output_path, || std::fs::File::create(&part))?;
             crate::sparse::make_sparse(&file, &[]); // only downloaded parts use disk space (FEEDBACK #14)
             file.set_len(total)?;
         } else if !part.exists() {
-            std::fs::File::create(&part)?;
+            crate::state::in_work_dir(output_path, || std::fs::File::create(&part))?;
         }
 
         let state = DownloadState {
@@ -381,6 +397,8 @@ async fn run_segments(
     // Connections per server: the site's shared connections, the ones this download holds, and a stop for workers
     // still waiting for one when nothing is left to fetch.
     let server = opts.servers.clone().zip(crate::servers::server_key(&state.url));
+    // This download's number in the site's shared connections (owner, 2026-12-28: downloads from one site share them).
+    let member = server.as_ref().map_or(0, |(pool, _)| pool.member());
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let no_work = cancel.child_token();
 
@@ -398,7 +416,7 @@ async fn run_segments(
             while !cancel.is_cancelled() {
                 let permit = match &server {
                     None => None,
-                    Some((pool, host)) => match pool.try_acquire(host) {
+                    Some((pool, host)) => match pool.try_acquire_for(host, member) {
                         Some(p) => Some(p),
                         None => {
                             // Don't wait for a connection that wouldn't get anything to do (the download would end
@@ -412,7 +430,7 @@ async fn run_segments(
                                     (b.0)();
                                 }
                             }
-                            let wait = pool.acquire(host);
+                            let wait = pool.acquire_for(host, member);
                             tokio::pin!(wait);
                             tokio::select! {
                                 p = &mut wait => Some(p),
@@ -473,6 +491,8 @@ async fn run_segments(
                     cancel: cancel.clone(),
                     active: active.clone(),
                     held: server.as_ref().map(|_| held.clone()),
+                    member,
+                    gave_back: std::sync::atomic::AtomicBool::new(false),
                     server: server.clone().zip(permit.map(std::sync::Mutex::new)).map(|((pool, host), p)| (pool, host, p)),
                 })
                 .await?;
@@ -511,13 +531,15 @@ async fn run_segments(
     checkpoint.abort();
     let _ = checkpoint.await; // a save it was in the middle of must finish first (FEEDBACK #6)
     let final_state = snapshot(state, &segs);
-    final_state.save()?;
+    // On a full drive the save may fail too: the reason is the first error, and the last saved state (never ahead of
+    // the file) still resumes.
+    let saved = final_state.save().map_err(WindmError::full_or_self);
 
     match first_err {
         // The network stayed down for `retry_for`: pause, Resume continues (FEEDBACK #11).
         Some(WindmError::ConnectionLost) => return Ok(DownloadOutcome::Paused),
         Some(e) => return Err(e),
-        None => {}
+        None => saved?,
     }
 
     if cancel.is_cancelled() {
@@ -653,9 +675,16 @@ struct SegmentJob {
     active: Arc<std::sync::atomic::AtomicUsize>,
     /// How many of the site's connections this download holds (Round J; None without connections per server).
     held: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// This download's number in the site's shared connections.
+    member: u64,
+    /// This connection gave its piece back so another download from the site gets the connection (owner, 2026-12-28).
+    gave_back: std::sync::atomic::AtomicBool,
     /// The site's shared connections, its key and the connection this piece holds (Round J).
     server: Option<(Arc<crate::servers::ServerLimits>, String, std::sync::Mutex<crate::servers::ServerPermit>)>,
 }
+
+/// How often a working connection asks whether to give its site connection to another download (`run_segment`).
+const SHARE_CHECK: Duration = Duration::from_millis(500);
 
 /// How long a connection that got "429 Too Many Requests" stays aside when the site doesn't say (Retry-After).
 const STEP_ASIDE: Duration = Duration::from_secs(30);
@@ -681,6 +710,11 @@ async fn run_segment(job: SegmentJob) -> Result<Option<Duration>> {
         }
         let result = match download_range_once(&job).await {
             Ok(()) if job.cancel.is_cancelled() || job.seg.remaining() == 0 => return Ok(None),
+            // Shared connections: the rest of this piece goes back to the download's other connections.
+            Ok(()) if job.gave_back.load(Ordering::SeqCst) => {
+                job.seg.claimed.store(false, Ordering::SeqCst);
+                return Ok(None);
+            }
             // The server ended the stream cleanly before this part was done (a CDN or proxy closing early): try
             // again like a dropped connection instead of ending as "Paused" with no error (launch review M4).
             Ok(()) => Err(WindmError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the server ended the connection early"))),
@@ -688,6 +722,13 @@ async fn run_segment(job: SegmentJob) -> Result<Option<Duration>> {
         };
         match result {
             Ok(()) => return Ok(None),
+            // T-16 (c): a full drive won't empty itself by trying again: stop now, the bytes written so far count.
+            Err(e) if matches!(&e, WindmError::Io(io) if crate::disk::is_full(io)) => return Err(WindmError::DiskFull),
+            // T-16 (e): the file reached its drive's file size limit (a size-unknown download on a FAT32 stick).
+            Err(e) if matches!(&e, WindmError::Io(io) if crate::disk::is_too_large(io)) => {
+                let (max, fs) = crate::disk::max_file_size(&job.output_path).unwrap_or((u32::MAX as u64, "FAT32"));
+                return Err(WindmError::TooBigForDrive { size: None, max, fs });
+            }
             Err(e) => {
                 // A dropped connection (VPN off, Wi-Fi gone) keeps retrying until
                 // `retry_for` passes with no new bytes; other errors get the usual tries.
@@ -773,10 +814,11 @@ async fn download_range_once(job: &SegmentJob) -> Result<()> {
         req = req.header(reqwest::header::RANGE, range_header);
     }
 
-    // File hosts can take seconds to answer a new range request; Pause doesn't wait for it (v1.8 test #57).
+    // File hosts can take seconds to answer a new range request; Pause doesn't wait for it (v1.8 test #57). A request
+    // never answered counts like a dropped connection after "Wait for a server" (fix 21).
     let resp = tokio::select! {
         _ = job.cancel.cancelled() => return Ok(()),
-        resp = req.send() => resp?,
+        resp = tokio::time::timeout(job.idle_timeout, req.send()) => resp.map_err(|_| crate::probe::no_answer(job.idle_timeout))??,
     };
     let status = resp.status();
     let ok_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -806,7 +848,19 @@ async fn download_range_once(job: &SegmentJob) -> Result<()> {
     file.seek(std::io::SeekFrom::Start(current_start)).await?;
 
     let mut stream = resp.bytes_stream();
+    // Shared connections: now and then, ask whether another download from this site should get this connection.
+    let mut share_check = Instant::now();
     loop {
+        if let Some((pool, host, _)) = &job.server {
+            if share_check.elapsed() >= SHARE_CHECK {
+                share_check = Instant::now();
+                if pool.should_give_back(host, job.member) {
+                    job.gave_back.store(true, Ordering::SeqCst);
+                    file.flush().await?;
+                    return Ok(());
+                }
+            }
+        }
         tokio::select! {
             _ = job.cancel.cancelled() => {
                 file.flush().await?;

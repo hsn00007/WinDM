@@ -15,6 +15,7 @@ pub enum Browser {
     Chrome,
     Chromium,
     Edge,
+    Brave,
     Firefox,
 }
 
@@ -24,6 +25,7 @@ impl Browser {
             "chrome" => Some(Browser::Chrome),
             "chromium" => Some(Browser::Chromium),
             "edge" => Some(Browser::Edge),
+            "brave" => Some(Browser::Brave),
             "firefox" => Some(Browser::Firefox),
             _ => None,
         }
@@ -35,6 +37,8 @@ impl Browser {
             Browser::Chrome => r"Software\Google\Chrome\NativeMessagingHosts",
             Browser::Chromium => r"Software\Chromium\NativeMessagingHosts",
             Browser::Edge => r"Software\Microsoft\Edge\NativeMessagingHosts",
+            // Brave on Windows reads Chrome's key.
+            Browser::Brave => r"Software\Google\Chrome\NativeMessagingHosts",
             Browser::Firefox => r"Software\Mozilla\NativeMessagingHosts",
         }
     }
@@ -98,6 +102,7 @@ fn user_manifest_dir(browser: Browser) -> io::Result<PathBuf> {
             Browser::Chrome => home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts"),
             Browser::Chromium => home.join("Library/Application Support/Chromium/NativeMessagingHosts"),
             Browser::Edge => home.join("Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
+            Browser::Brave => home.join("Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
             Browser::Firefox => home.join("Library/Application Support/Mozilla/NativeMessagingHosts"),
         }
     } else {
@@ -106,6 +111,7 @@ fn user_manifest_dir(browser: Browser) -> io::Result<PathBuf> {
             Browser::Chrome => home.join(".config/google-chrome/NativeMessagingHosts"),
             Browser::Chromium => home.join(".config/chromium/NativeMessagingHosts"),
             Browser::Edge => home.join(".config/microsoft-edge/NativeMessagingHosts"),
+            Browser::Brave => home.join(".config/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
             Browser::Firefox => home.join(".mozilla/native-messaging-hosts"),
         }
     };
@@ -157,6 +163,7 @@ mod tests {
         assert_eq!(Browser::parse("Chrome"), Some(Browser::Chrome));
         assert_eq!(Browser::parse("CHROMIUM"), Some(Browser::Chromium));
         assert_eq!(Browser::parse("Firefox"), Some(Browser::Firefox));
+        assert_eq!(Browser::parse("brave"), Some(Browser::Brave));
         assert_eq!(Browser::parse("nonsense"), None);
     }
 

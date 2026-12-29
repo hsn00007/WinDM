@@ -43,15 +43,16 @@ mod tests {
         ((high as u64) << 32) | low as u64
     }
 
-    fn temp(name: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("windm-sparse-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
+    /// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+    fn temp(name: &str) -> (crate::test_dir::TempDir, std::path::PathBuf) {
+        let dir = crate::test_dir::TempDir::new(&format!("windm-sparse-{name}"));
+        let p = dir.join("file.bin");
+        (dir, p)
     }
 
     #[test]
     fn reserved_size_uses_no_disk_space() {
-        let p = temp("new");
+        let (_dir, p) = temp("new");
         let f = std::fs::File::create(&p).unwrap();
         make_sparse(&f, &[]);
         f.set_len(256 << 20).unwrap();
@@ -63,7 +64,7 @@ mod tests {
 
     #[test]
     fn old_reserved_ranges_are_given_back() {
-        let p = temp("old");
+        let (_dir, p) = temp("old");
         let f = std::fs::File::create(&p).unwrap();
         f.set_len(64 << 20).unwrap(); // a pre-v1.6.1 download: fully reserved
         std::io::Write::write_all(&mut &f, &[1u8; 4096]).unwrap();

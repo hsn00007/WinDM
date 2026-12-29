@@ -2,6 +2,8 @@
 //! a "429 Too Many Requests" failed at once (an r2.dev link), sites that refuse HEAD but send the file on GET failed,
 //! and Google's download servers answer every HEAD with an empty web page while GET sends the file.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +32,11 @@ enum Head {
 /// Serves `SIZE` bytes with ranges. The first `limited` requests (HEAD or GET) get 429 with `Retry-After: 1`;
 /// `get_status` other than 0 answers every GET with that status. Counts GETs in `gets`.
 async fn server(head: Head, limited: usize, get_status: u16, gets: Arc<AtomicUsize>) -> String {
+    server_busy(429, head, limited, get_status, gets).await
+}
+
+/// [`server`], where the first `limited` requests get `busy` (429, or 503 "try later") instead of 429.
+async fn server_busy(busy: u16, head: Head, limited: usize, get_status: u16, gets: Arc<AtomicUsize>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
@@ -51,7 +58,7 @@ async fn server(head: Head, limited: usize, get_status: u16, gets: Arc<AtomicUsi
                 let is_head = req.starts_with("head");
                 if seen.fetch_add(1, Ordering::SeqCst) < limited {
                     let page = "<html><body>Too many requests</body></html>";
-                    let h = format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", page.len(), if is_head { "" } else { page });
+                    let h = format!("HTTP/1.1 {busy} Busy\r\nContent-Type: text/html\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", page.len(), if is_head { "" } else { page });
                     let _ = sock.write_all(h.as_bytes()).await;
                     return;
                 }
@@ -95,15 +102,15 @@ async fn server(head: Head, limited: usize, get_status: u16, gets: Arc<AtomicUsi
     format!("http://{addr}/file")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-first-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-first-{name}"));
+    let p = dir.join(name);
+    (dir, p)
 }
 
 async fn get_file(url: &str, name: &str) -> (windm_core::Result<DownloadOutcome>, Option<Vec<u8>>) {
-    let out = out_path(name);
+    let (_dir, out) = out_path(name);
     let opts = DownloadOptions { max_connections: 4, min_segment_size: 256 * 1024, retry_for: Duration::from_secs(20), ..Default::default() };
     let r = download(&reqwest::Client::new(), url, &out, &opts, CancellationToken::new(), None).await;
     (r, std::fs::read(&out).ok())
@@ -176,4 +183,33 @@ async fn a_working_head_needs_no_get() {
     let url = server(Head::Ok, 0, 0, gets.clone()).await;
     probe(&reqwest::Client::new(), &url).await.unwrap();
     assert_eq!(gets.load(Ordering::SeqCst), 0, "HEAD was enough");
+}
+
+/// S-1: one "503 Service Unavailable, try later" at the start failed the download at once; it is waited out like a
+/// 429, for "Keep trying for".
+#[tokio::test]
+async fn s1_service_unavailable_on_the_first_request_waits_and_retries() {
+    let url = server_busy(503, Head::Ok, 2, 0, Arc::default()).await;
+    let busy = Arc::new(AtomicUsize::new(0));
+    let b = busy.clone();
+    let info = probe_for(&reqwest::Client::new(), &url, Duration::from_secs(20), move |_| {
+        b.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .expect("works after waiting");
+    assert_eq!(info.total_size, Some(SIZE as u64));
+    assert_eq!(busy.load(Ordering::SeqCst), 1);
+
+    let url = server_busy(503, Head::Ok, 2, 0, Arc::default()).await;
+    let (r, file) = get_file(&url, "unavailable.bin").await;
+    assert!(matches!(r, Ok(DownloadOutcome::Completed)), "{r:?}");
+    assert!(file == Some(body()));
+}
+
+/// S-1: a server that keeps saying 503 still fails after its time, with the site's own answer.
+#[tokio::test]
+async fn s1_service_unavailable_gives_up_after_its_time() {
+    let url = server_busy(503, Head::Ok, usize::MAX, 0, Arc::default()).await;
+    let r = probe_for(&reqwest::Client::new(), &url, Duration::from_millis(500), |_| {}).await;
+    assert!(matches!(r, Err(WindmError::BadStatus(s, _)) if s.as_u16() == 503), "{r:?}");
 }

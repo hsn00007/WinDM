@@ -45,7 +45,9 @@ function iconQuery(t: Task): string | null {
   let ext = /\.([a-z0-9]{1,5})$/i.exec(t.fileName)?.[1]?.toLowerCase() ?? "";
   // A video's name has no extension until yt-dlp finishes; WinDM always saves
   // videos as .mp4 and "Audio only" as .mp3, so show that file type's icon from the start.
-  if (t.kind === "video" && !["mp4", "mp3"].includes(ext)) ext = t.quality?.startsWith("audio") ? (t.format && t.format !== "mp3" && t.format !== "original" ? t.format : t.format === "original" ? "m4a" : "mp3") : t.format && t.format !== "mp4" ? t.format : "mp4";
+  // NEXT_CHANGES 22: the add-on's "Download transcript" row saves only a .txt.
+  if (t.kind === "video" && t.quality === "transcript") ext = "txt";
+  else if (t.kind === "video" && !["mp4", "mp3"].includes(ext)) ext = t.quality?.startsWith("audio") ? (t.format && t.format !== "mp3" && t.format !== "original" ? t.format : t.format === "original" ? "m4a" : "mp3") : t.format && t.format !== "mp4" ? t.format : "mp4";
   if (["exe", "lnk", "ico"].includes(ext) && t.status === "completed") return t.path;
   return ext ? `file.${ext}` : "file";
 }

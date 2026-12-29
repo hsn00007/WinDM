@@ -74,6 +74,10 @@ function rememberQueue(id: string) {
 
 /** The limit picked in the Speed flyout before the download exists. The flyout is another window, so it's kept in
  *  localStorage under the start window's id and applied when the download is added. */
+/** Figma Speed flyout 280; T-9: 300, so the KB/s | MB/s buttons fit beside Maximum and its box (measured in the app:
+ *  label 57 + 8 + box 84 + 6 + buttons 103 = 258 px of content, 252 at 280 wide), with room for a wider font. */
+export const SPEED_WIDTH = 300;
+
 export interface PreSpeed {
   on: boolean;
   limit: number;
@@ -96,6 +100,14 @@ export function writePreSpeed(id: string, v: PreSpeed) {
     /* this window only */
   }
 }
+/** What the Speed flyout starts with: the choice already made in this window, else the limit saved for the link's site
+ *  (shown ticked, like a running download's flyout; full test N-3), else off. */
+export function firstPreSpeed(prev: PreSpeed | null, host: string, siteLimits: Record<string, number> | undefined): PreSpeed {
+  if (prev) return { ...prev, host };
+  const saved = host ? siteLimits?.[host.toLowerCase()] : undefined;
+  return saved ? { on: true, limit: saved, remember: true, host } : { on: false, limit: 512, remember: false, host };
+}
+
 /** Give the new downloads the limit picked in Speed ▾ (and remember it for the site when asked). */
 export async function applyPreSpeed(id: string, taskIds: string[]) {
   const p = readPreSpeed(id);
@@ -107,7 +119,7 @@ export async function applyPreSpeed(id: string, taskIds: string[]) {
   if (!p || (!p.on && !p.remember)) return;
   for (const t of taskIds) {
     await api
-      .setTaskOptions(t, { speedLimitKbps: p.on ? p.limit : 0, rememberForSite: p.remember, openWhenDone: false, revealWhenDone: false, shutdownWhenDone: false })
+      .setTaskOptions(t, { speedLimitKbps: p.on ? p.limit : 0, rememberForSite: p.remember || undefined, openWhenDone: false, revealWhenDone: false, shutdownWhenDone: false })
       .catch(() => {});
   }
 }
@@ -130,12 +142,13 @@ function SpeedButton({ id, url }: { id: string; url: string }) {
   useEffect(() => (open ? closeFlyoutsOnPress(id) : undefined), [open, id]);
   // Built hidden right away, so the click only shows it (2026-11-28). Its choice starts empty until Speed ▾ is used.
   useEffect(() => {
-    api.openFlyout("prespeed", id, 0, 0, 280, 120, false).catch(() => {});
+    api.openFlyout("prespeed", id, 0, 0, SPEED_WIDTH, 120, false).catch(() => {});
   }, [id]);
   const toggle = async () => {
     if (!btn.current) return;
-    writePreSpeed(id, { on: false, limit: 512, remember: false, ...readPreSpeed(id), host: hostOf(url) ?? "" });
-    openFlyoutUnder(btn.current, "prespeed", id, 280, 120).then((shown) => setOpen(!!shown), () => setOpen(false));
+    const sites = await api.getState().then((st) => st.settings.siteLimits, () => undefined);
+    writePreSpeed(id, firstPreSpeed(readPreSpeed(id), hostOf(url) ?? "", sites));
+    openFlyoutUnder(btn.current, "prespeed", id, SPEED_WIDTH, 120).then((shown) => setOpen(!!shown), () => setOpen(false));
   };
   return (
     <Button ref={btn} data-flyout-button="" className={mergeClasses(open && s.open)} icon={<I.Speed size={14} />} onClick={toggle}>
@@ -160,6 +173,22 @@ function writePick(id: string, queue: string) {
     localStorage.setItem(pickKey(id), queue);
   } catch {
     /* this window only */
+  }
+}
+
+/** S-11: a start window's Speed ▾ and Download later ▾ keys (above) are only needed while that window is open, but a
+ *  window closes without a word to its page, so they were never removed (565 `windm-later-pick-…` on one PC). They're
+ *  cleared once when WinDM starts: the main window is built before any start window. sessionStorage keeps the "done"
+ *  mark through a reload of the main window (Settings › Import), so an open start window keeps its pick then. */
+export function clearWindowKeys() {
+  try {
+    if (sessionStorage.getItem("windm-window-keys-cleared")) return;
+    sessionStorage.setItem("windm-window-keys-cleared", "1");
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith(pickKey("")) || k.startsWith(speedKey(""))) localStorage.removeItem(k);
+    }
+  } catch {
+    /* only tidying */
   }
 }
 
@@ -219,6 +248,7 @@ export function QueuesFlyout({ id, queues }: { id: string; queues: Queue[] }) {
   const [picked, setPicked] = useState(() => readPick(id) ?? lastQueue(queues));
   const [naming, setNaming] = useState(false);
   const [name, setName] = useState("");
+  const [error, setError] = useState("");
   // The start window writes its pick before showing the flyout.
   useEffect(() => {
     const sync = (e: StorageEvent) => e.key === pickKey(id) && e.newValue && setPicked(e.newValue);
@@ -234,9 +264,17 @@ export function QueuesFlyout({ id, queues }: { id: string; queues: Queue[] }) {
   const create = async () => {
     const n = name.trim();
     if (!n) return setNaming(false);
-    const q = await api.putQueue({ ...queues[0], id: "", name: n, running: false, nextRun: null, startEnabled: false, stopEnabled: false, repeatEnabled: false, onDone: "nothing" }).catch(() => null);
+    // 7.11: the engine refuses a name that's taken ("A queue with this name already exists"): say it here, keep the
+    // typed name (it silently made no queue).
+    let refused = "";
+    const q = await api.putQueue({ ...queues[0], id: "", name: n, running: false, nextRun: null, startEnabled: false, stopEnabled: false, repeatEnabled: false, onDone: "nothing" }).catch((e) => {
+      refused = String(e);
+      return null;
+    });
+    setError(refused);
+    if (!q) return;
     setName("");
-    if (q) pick(q.id);
+    pick(q.id);
   };
   return (
     <div className={s.queues} role="menu" aria-label="Queues">
@@ -255,12 +293,16 @@ export function QueuesFlyout({ id, queues }: { id: string; queues: Queue[] }) {
           placeholder="New queue name"
           aria-label="New queue name"
           value={name}
-          onChange={(_, d) => setName(d.value)}
+          onChange={(_, d) => {
+            setName(d.value);
+            setError("");
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") create();
             if (e.key === "Escape") {
               e.stopPropagation();
               setNaming(false);
+              setError("");
             }
           }}
           contentAfter={<Button look="icon" label="Create queue" icon={<I.Done size={14} />} onMouseDown={(e) => e.preventDefault()} onClick={create} />}
@@ -270,6 +312,11 @@ export function QueuesFlyout({ id, queues }: { id: string; queues: Queue[] }) {
           <I.Add size={16} />
           <span className={s.queueRowName}>New queue</span>
         </button>
+      )}
+      {naming && error && (
+        <span role="alert" style={{ padding: "4px 10px", fontSize: 12, lineHeight: "16px", color: c.critical }}>
+          {error}
+        </span>
       )}
     </div>
   );

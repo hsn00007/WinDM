@@ -13,6 +13,7 @@ const TYPE: Record<string, string> = {
   compressed: "Compressed",
   programs: "Programs",
   images: "Images",
+  torrent: "Torrents", // fix 4.14: they counted as "Other"
 };
 const STATUS: Record<Task["status"], string> = {
   downloading: "Downloading",

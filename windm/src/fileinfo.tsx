@@ -5,17 +5,18 @@
 import { useEffect, useRef, useState } from "react";
 import { makeStyles } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
-import { Radio, RadioGroup } from "./ui/Toggles";
+import { Checkbox, Radio, RadioGroup } from "./ui/Toggles";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, AppState, formatBytes, hostOf, mp3Size, typeFolder, isPlaylist, isSpotify, isUrl, linkKind, LinkInfo, normalizeUrl, Queue, Quality, Settings, statusLabel, Task, VideoInfo } from "./api";
+import { api, AppState, formatBytes, hostOf, mp3Size, typeFolder, isPlaylist, isSpotify, isYouTube, isUrl, linkKind, LinkInfo, LINK_WORDS, normalizeUrl, pasteOneLink, Queue, Quality, Settings, statusLabel, Task, VideoInfo } from "./api";
 import { I } from "./icons";
 import { NameIcon } from "./fileicon";
 import { pickFolder } from "./pages";
 import { Button } from "./ui/Button";
 import { Field } from "./ui/Field";
 import { Switcher } from "./ui/Switcher";
-import { FormRow, Note, RowError, WindowBody } from "./ui/Window";
+import { FormRow, Note, RowError, WindowBody, WindowFooter } from "./ui/Window";
+import { Grow } from "./ui/Card";
 import { applyPreSpeed, StartFooter } from "./startfooter";
 import { useExistsCheck } from "./exists";
 import { c } from "./theme";
@@ -89,6 +90,93 @@ function SaveTo({ directory, setDirectory, placeholder }: { directory: string; s
   );
 }
 
+/** 8.01 (owner, 2026-12-27): what a start window's X / Esc does instead of Cancel while it shows "Already downloaded"
+ *  (= Keep). Keyed by the window's id; `smallwindow.tsx` asks it before its own close rule. */
+export const closeAsKeep = new Map<string, () => Promise<unknown>>();
+
+/** 8.01: the download that started in the background (FEEDBACK #2) once it has finished while its window still asks,
+ *  else null. Read once when the window opens (it may already be done), then followed by "task-finished". */
+function useFinishedEarly(taskId?: string) {
+  const [done, setDone] = useState<Task | null>(null);
+  useEffect(() => {
+    if (!taskId) return;
+    let alive = true;
+    const un = listen<Task>("task-finished", (e) => alive && e.payload.id === taskId && e.payload.status === "completed" && setDone(e.payload));
+    api
+      .prestartedTask(taskId)
+      .then((t) => alive && t?.status === "completed" && setDone(t))
+      .catch(() => {});
+    return () => {
+      alive = false;
+      un.then((f) => f());
+    };
+  }, [taskId]);
+  return done;
+}
+
+/** 8.01 (owner, 2026-12-27): the file finished while its window still asked: "Already downloaded" with Open, Show in
+ *  folder, Keep (closes, the file stays; the window's X and Esc = Keep) and Delete file (red). No Cancel then.
+ *  Open and Show in folder keep it too and close the window, like Download complete does. `keep` puts the download in
+ *  the list; `remove` deletes it and its file (what Cancel did). */
+export function AlreadyDownloaded({ windowId, task, keep, remove }: { windowId: string; task: Task; keep: () => Promise<unknown>; remove: () => Promise<unknown> }) {
+  const s = useStyles();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    closeAsKeep.set(windowId, keep);
+    return () => void closeAsKeep.delete(windowId);
+  }, [windowId, keep]);
+  const run = (f: () => Promise<unknown>) => async () => {
+    setBusy(true);
+    await f().catch(() => {});
+  };
+  const folder = task.path.replace(/[\\/][^\\/]*$/, "");
+  return (
+    <WindowBody role="dialog" aria-label="Already downloaded">
+      <div className={s.head}>
+        <NameIcon name={task.fileName} category={task.category} size={32} />
+        <div className={s.headText}>
+          <span className={s.name} title={task.fileName}>
+            {task.fileName}
+          </span>
+          <span className={s.line} style={{ color: c.text2 }}>
+            {[task.total || task.downloaded ? formatBytes(task.total ?? task.downloaded) : null, "Already downloaded"].filter(Boolean).join(" · ")}
+          </span>
+        </div>
+      </div>
+      <FormRow label="Saved to">
+        <span className={s.line} style={{ color: c.text, flex: 1, minWidth: 0 }} title={folder}>
+          {folder}
+        </span>
+      </FormRow>
+      <WindowFooter>
+        {/* "Red" (owner): red text on the usual button, WinUI's critical color (owner, 2026-12-28: red text, not a red button). */}
+        <Button disabled={busy} icon={<I.Delete size={14} />} style={{ color: c.critical }} onClick={run(remove)}>
+          Delete file
+        </Button>
+        <Grow />
+        <Button disabled={busy} onClick={run(keep)}>
+          Keep
+        </Button>
+        <Button disabled={busy} icon={<I.Folder size={14} />} onClick={run(() => api.open(task.id, true).catch(() => {}).then(keep))}>
+          Show in folder
+        </Button>
+        <Button look="primary" disabled={busy} style={{ minWidth: 64 }} onClick={run(() => api.open(task.id, false).catch(() => {}).then(keep))}>
+          Open
+        </Button>
+      </WindowFooter>
+    </WindowBody>
+  );
+}
+
+/** Keep (8.01): the finished download goes into the list as it is (no new name or folder: the file stays where it
+ *  is); a browser download's window also tells the add-on it was taken. */
+async function keepEarly(windowId: string, taskId: string, browser: boolean) {
+  closeAsKeep.delete(windowId);
+  await applyPreSpeed(windowId, []);
+  await api.answerPrestarted(taskId, "start").catch(() => {});
+  if (browser) await api.confirmDownload(windowId, taskId, true).catch(() => {});
+}
+
 export function FileInfoDialog({ pending, settings, onDone, queues }: { pending: PendingDownload; settings: Settings; onDone: (started: Task | null) => void; queues?: Queue[] }) {
   const s = useStyles();
   const [info, setInfo] = useState<LinkInfo | null>(null);
@@ -147,7 +235,19 @@ export function FileInfoDialog({ pending, settings, onDone, queues }: { pending:
   const name = fileName || info?.fileName || "";
   const category = info?.category ?? "other";
   const host = hostOf(pending.url);
+  const early = useFinishedEarly(pending.taskId);
   if (exists.view) return exists.view;
+  if (early && pending.taskId) {
+    const taskId = pending.taskId;
+    return (
+      <AlreadyDownloaded
+        windowId={pending.id}
+        task={early}
+        keep={() => keepEarly(pending.id, taskId, true).then(() => onDone(null))}
+        remove={() => finish("cancel")}
+      />
+    );
+  }
   return (
     <WindowBody role="dialog" aria-label="Download file">
       <div className={s.head}>
@@ -202,7 +302,9 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   // Why the video couldn't be read, shown in the window instead of an empty quality list (owner, 2026-12-01). A link
   // with no video at all (an Instagram photo post) can't be started.
   const [lookupErr, setLookupErr] = useState("");
-  const noVideo = /no video formats found|there is no video in this post/i.test(lookupErr);
+  // 3.09 (owner, 2026-12-27): a video that doesn't exist (`media.rs` NOT_AVAILABLE) can't be started either.
+  const unavailable = /this video isn't available \(removed or private\)/i.test(lookupErr);
+  const noVideo = unavailable || /no video formats found|there is no video in this post/i.test(lookupErr);
   const [tab, setTab] = useState<"video" | "audio">(pending.quality.startsWith("audio") ? "audio" : "video");
   const [chosen, setChosen] = useState(pending.quality);
 
@@ -231,7 +333,10 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
     };
   }, [pending.url]);
 
-  const videos = (info?.qualities ?? []).filter((q) => q.id !== "best" && q.id !== "audio");
+  // "Best available" is left out next to the heights; a plain file link has no heights, so it stays as the one row
+  // (fix 8.04: the list was empty). A failed lookup keeps hiding the list, as before.
+  const anyVideo = (info?.qualities ?? []).filter((q) => q.id !== "audio");
+  const videos = lookupErr || anyVideo.some((q) => q.id !== "best") ? anyVideo.filter((q) => q.id !== "best") : anyVideo;
   // Audio from this window is saved in Settings › Music format (MP3 by default). An MP3's size comes from the length,
   // not the source stream (Edge test 2026-11-29); M4A / Opus keep about the stream's size.
   const musicFormat = (settings.musicFormat ?? "mp3").toUpperCase();
@@ -241,6 +346,12 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const pickedRow = chosen === "best" ? videos[0]?.id ?? "best" : chosen;
   const current = rows.find((q) => q.id === pickedRow) ?? [...videos, ...audios].find((q) => q.id === pickedRow);
   const unchanged = (q: string) => q === pending.quality || (pending.quality === "best" && q === videos[0]?.id);
+
+  // NEXT_CHANGES 22: "Also download the transcript" (YouTube only), off unless ticked; the tick is remembered for the
+  // next videos (owner, 2026-12-28).
+  const [transcript, setTranscript] = useState(!!settings.videoTranscript);
+  const offerTranscript = !streams && !noVideo && isYouTube(pending.url);
+  const wantTranscript = offerTranscript && transcript;
 
   const exists = useExistsCheck(settings);
   const start = async (later = false, queue?: string) => {
@@ -260,6 +371,7 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       if (choice === "skip") return cancel();
       const named = target ? { name: choice === "overwrite" ? target.base : target.existing ? target.renamed : target.base, overwrite: choice === "overwrite" } : {};
       if (pending.taskId && unchanged(chosen) && !newFolder && choice !== "overwrite") {
+        if (wantTranscript) await api.setTaskTranscript(pending.taskId, true);
         task = await api.answerPrestarted(pending.taskId, later ? "later" : "start", { queue: later ? queue : undefined });
       } else {
         // Another quality or folder: the early start is thrown away and the new one starts now.
@@ -274,7 +386,7 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
           directory: newFolder,
           start: !later,
           queue: later ? queue : undefined,
-          extras: streams ? { streams: pending.streams, size: pending.size ?? undefined } : named,
+          extras: streams ? { streams: pending.streams, size: pending.size ?? undefined } : { ...named, transcript: wantTranscript || undefined },
         });
       }
       await applyPreSpeed(pending.id, [task.id]);
@@ -295,7 +407,12 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
   const thumbnail = pending.thumbnail ?? info?.thumbnail ?? null;
   const site = pending.site ?? info?.site ?? null;
   const audio = chosen.startsWith("audio");
+  const early = useFinishedEarly(pending.taskId);
   if (exists.view) return exists.view;
+  if (early && pending.taskId) {
+    const taskId = pending.taskId;
+    return <AlreadyDownloaded windowId={pending.id} task={early} keep={() => keepEarly(pending.id, taskId, false).then(() => onDone(null))} remove={cancel} />;
+  }
   const headLine = noVideo ? "No video" : current ? [current.label, current.note?.split(" · ")[0], size(current)].filter(Boolean).join(" · ") : [pending.label ?? (audio ? `Audio only · ${musicFormat}` : "Best quality · MP4"), pending.size ? formatBytes(pending.size) : null].filter(Boolean).join(" · ");
   return (
     <WindowBody role="dialog" aria-label="Download video">
@@ -320,7 +437,7 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
         <Note tone="warning">This video is already in your list. Downloading it again saves a second copy.</Note>
       )}
       {lookupErr && (
-        <RowError>{noVideo ? "This post has no video, so there's nothing to download. WinDM saves videos, not photos." : lookupErr}</RowError>
+        <RowError>{noVideo && !unavailable ? "This post has no video, so there's nothing to download. WinDM saves videos, not photos." : lookupErr}</RowError>
       )}
       {!streams && !noVideo && !(lookupErr && rows.length === 0) && (
         <div className={s.quality}>
@@ -332,6 +449,10 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
             ]}
             value={tab}
             onChange={(t) => {
+              // Fix 3.06: the other kind is sorted into its own folder (Audio only → Music, see `start`), so an
+              // untouched Save to shows that folder (the field's placeholder), not the first kind's.
+              const opened = pending.quality.startsWith("audio") ? "audio" : "video";
+              if (directory === (tab === opened ? pending.folder ?? "" : "")) setDirectory(t === opened ? pending.folder ?? "" : "");
               setTab(t);
               const first = (t === "video" ? videos : info?.audios ?? [])[0];
               if (first) setChosen(first.id);
@@ -371,6 +492,16 @@ export function VideoConfirmDialog({ pending, settings, onDone, queues, tools, t
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <SaveTo directory={directory} setDirectory={setDirectory} placeholder={typeFolder(settings.downloadDir, tab === "audio" ? "music" : "video")} />
       </div>
+      {offerTranscript && (
+        <Checkbox
+          label="Also download the transcript"
+          checked={transcript}
+          onChange={(_, d) => {
+            setTranscript(!!d.checked);
+            api.setSettings({ ...settings, videoTranscript: !!d.checked }).catch(() => {});
+          }}
+        />
+      )}
       <StartFooter id={pending.id} url={pending.url} queues={queues} busy={busy} ready={!noVideo} onCancel={cancel} onLater={(q) => start(true, q)} onStart={() => start()} />
     </WindowBody>
   );
@@ -389,6 +520,7 @@ function openVideoWindow(url: string) {
 
 /** Add download (Figma pop-ups frame 25:12339 / 100:20809): a file link pasted in WinDM or + Add, in the same small
  *  window as a browser download (owner, 2026-11-28, pop-ups plan part 1). The heading appears once the link is read. */
+
 export function AddWindow({ pending, settings, queues, tasks, onDone }: { pending: PendingAdd; settings: Settings; queues?: Queue[]; tasks: Task[]; onDone: (started: Task | null) => void }) {
   const s = useStyles();
   const [url, setUrl] = useState(normalizeUrl(pending.url));
@@ -398,26 +530,37 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // S-3: "one" while the last paste had more than one link (or a second link next to the first).
+  const [notes, setNotes] = useState<"one" | null>(null);
 
-  const analyze = async (raw = url) => {
+  // Each read of the link gets a number: an older, slower answer never replaces a newer one (same race as fix 11).
+  const reading = useRef(0);
+  /** True once the link was read and can be downloaded (Q-1: Enter starts it only then). */
+  const analyze = async (raw = url): Promise<boolean> => {
+    const run = ++reading.current;
     const u = normalizeUrl(raw).trim();
     if (u !== raw) setUrl(u);
-    if (!u) return;
+    if (!u) return false;
     // A video page typed here: its own window opens instead (owner's pick, 2026-11-28).
     if (linkKind(u) === "video") {
       await openVideoWindow(u).catch(() => {});
-      return getCurrentWindow().destroy();
+      await getCurrentWindow().destroy();
+      return false;
     }
-    if (linkKind(u) !== "file") return;
+    // A torrent link goes on to the engine too: it answers with the link rule's words (Open in Torrents).
+    if (linkKind(u) !== "file" && linkKind(u) !== "torrent") return false;
     setChecking(true);
     setError("");
     try {
       const i = await api.analyzeUrl(u);
+      if (run !== reading.current) return false;
       // wrapped links and arXiv codes come back as the real link
       if (i.url && i.url !== u) setUrl(i.url);
       setInfo(i);
       setFileName(i.fileName);
+      return true;
     } catch (e) {
+      if (run !== reading.current) return false;
       setInfo(null);
       const msg = String(e);
       // A Drive file that needs the browser's Google sign-in: open it there; its Download comes back through the
@@ -426,8 +569,9 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
         api.openInBrowser(u).catch(() => {});
         setError("This file needs your Google sign-in, so it opened in your browser. Click Download there and WinDM takes over.");
       } else setError(msg);
+      return false;
     } finally {
-      setChecking(false);
+      if (run === reading.current) setChecking(false);
     }
   };
   useEffect(() => {
@@ -460,12 +604,44 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
       setBusy(false);
     }
   };
+  const changeUrl = (v: string) => {
+    setUrl(v);
+    setNotes(null);
+    // Fix 13 here too: another link drops the old answer and the name it gave (a name typed by hand stays).
+    reading.current++;
+    setChecking(false);
+    setError(""); // its message too, so Start download is back for the new link (fix 3.08)
+    if (info && fileName === info.fileName) setFileName("");
+    setInfo(null);
+    window.clearTimeout(readSoon.current);
+    if (isUrl(v)) readSoon.current = window.setTimeout(() => analyze(v), 400);
+  };
+  // `error &&`: before the engine's words are loaded they are "", which no message matches.
+  const ready = !!url.trim() && !(error && [LINK_WORDS.notALink, LINK_WORDS.webPage, LINK_WORDS.torrent].includes(error));
+  // Q-1 (owner, 2026-12-28): Enter in any of the window's boxes does what Start download does; a link not read yet is
+  // read first, and a link that can't be downloaded stays with its message. Nothing while Start download is greyed.
+  const enterStarts = async () => {
+    if (busy || !ready) return;
+    window.clearTimeout(readSoon.current);
+    if (!info && !(await analyze())) return;
+    submit(true);
+  };
   const dup = tasks.find((t) => t.url === normalizeUrl(url));
   const category = info?.category ?? "other";
   const shown = fileName || info?.fileName || "";
   if (exists.view) return exists.view;
   return (
-    <WindowBody role="dialog" aria-label="Add download">
+    <WindowBody
+      role="dialog"
+      aria-label="Add download"
+      onKeyDown={(e) => {
+        const t = e.target as HTMLElement;
+        if (e.key !== "Enter" || e.defaultPrevented || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.nativeEvent.isComposing) return;
+        if (t.tagName !== "INPUT" || t.closest("[role=listbox], [role=menu], [role=combobox]")) return;
+        e.preventDefault();
+        enterStarts();
+      }}
+    >
       {/* The header keeps its place while the link is read (owner, 2026-11-28: the window grew and shrank when the
           details arrived): the loading ring and "Reading the link…" first, then the file in the same space. */}
       {info ? (
@@ -500,26 +676,40 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
             value={url}
             placeholder="https://"
             autoFocus
-            onChange={(_, d) => {
-              setUrl(d.value);
-              setInfo(null);
-              window.clearTimeout(readSoon.current);
-              if (isUrl(d.value)) readSoon.current = window.setTimeout(() => analyze(d.value), 400);
+            onPaste={(e) => {
+              if (pasteOneLink(e, changeUrl)) setNotes("one");
             }}
+            onChange={(_, d) => changeUrl(d.value)}
             onBlur={() => {
               window.clearTimeout(readSoon.current);
               if (!info) analyze();
             }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                window.clearTimeout(readSoon.current);
-                analyze();
-              }
-            }}
           />
         </FormRow>
-        {error && <RowError>{error}</RowError>}
+        {error === LINK_WORDS.webPage || error === LINK_WORDS.torrent ? (
+          // The owner's link rule: another page's link says so, with a button to that page carrying the link.
+          <Note
+            tone="warning"
+            action={
+              <Button
+                onClick={() =>
+                  api
+                    .openLinkInMain(error === LINK_WORDS.webPage ? "site" : "torrents", normalizeUrl(url))
+                    .then(() => applyPreSpeed(pending.id, []))
+                    .then(() => onDone(null))
+                    .catch((e) => setError(String(e)))
+                }
+              >
+                {error === LINK_WORDS.webPage ? "Open in Site grabber" : "Open in Torrents"}
+              </Button>
+            }
+          >
+            {error}
+          </Note>
+        ) : (
+          error && <RowError>{error}</RowError>
+        )}
+        {notes === "one" && <RowError>{LINK_WORDS.oneLink}</RowError>}
         {dup && (
           // Duplicate check (PRD 6.2): the same link is already in the list.
           <Note tone="warning" action={dup.status === "completed" ? <Button onClick={() => api.open(dup.id, false)}>Open file</Button> : undefined}>
@@ -536,7 +726,7 @@ export function AddWindow({ pending, settings, queues, tasks, onDone }: { pendin
         url={url}
         queues={queues}
         busy={busy}
-        ready={!!url.trim()}
+        ready={ready}
         onCancel={() => applyPreSpeed(pending.id, []).then(() => onDone(null))}
         onLater={(q) => submit(false, q)}
         onStart={() => submit(true)}

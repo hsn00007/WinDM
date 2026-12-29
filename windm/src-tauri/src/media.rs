@@ -185,6 +185,9 @@ pub struct VideoExtras {
     /// file when it's done (`Task::replaces`).
     #[serde(default)]
     pub overwrite: bool,
+    /// NEXT_CHANGES 22: also save the English transcript as "<video name>.txt" next to the video.
+    #[serde(default)]
+    pub transcript: bool,
     /// Settings › Cover and tags: put the cover, title and artist into an "audio only" file (set by the engine).
     #[serde(skip)]
     pub tags: bool,
@@ -208,12 +211,22 @@ pub fn video_base(info: Option<&serde_json::Value>, number: Option<u32>, song: O
             let page = info["original_url"].as_str().and_then(page_info).and_then(|p| p.title);
             match page {
                 Some(title) => title,
-                None => format!("{} [{}]", info["title"].as_str().unwrap_or("video"), info["id"].as_str().unwrap_or("")),
+                None => title_with_id(info),
             }
         }
     };
     let base = clean_stem(&format!("{}{raw}", number_prefix(number)));
     Some(if base.is_empty() { "video".into() } else { base })
+}
+
+/// "Title [id]"; just "Title" when the id adds nothing: none, or the title again (a plain file link, where yt-dlp's
+/// generic reader uses the file's name for both, fix 8.05).
+pub fn title_with_id(info: &serde_json::Value) -> String {
+    let title = info["title"].as_str().unwrap_or("video");
+    match info["id"].as_str().map(str::trim) {
+        Some(id) if !id.is_empty() && id != title.trim() => format!("{title} [{id}]"),
+        _ => title.to_string(),
+    }
 }
 
 /// The extension the finished file gets: the container for a video, the audio format for "audio only".
@@ -237,10 +250,15 @@ pub fn video_ext(quality: &str, format: Option<&str>) -> Option<&'static str> {
 
 /// `base`, or "base (1)", "base (2)"… when that name is already in `dir`.
 pub fn free_stem(dir: &Path, base: &str, ext: &str) -> String {
-    let mut name = base.to_string();
+    // T-16 (b): shortened to fit a long folder on Windows (ending and " (n)" included).
+    let fit = |room: usize| {
+        let name = windm_core::ipc::fit_name(dir, &format!("{base}.{ext}"), room);
+        name.strip_suffix(&format!(".{ext}")).map(str::to_string).unwrap_or(name)
+    };
+    let mut name = fit(0);
     let mut n = 1;
     while dir.join(format!("{name}.{ext}")).exists() {
-        name = format!("{base} ({n})");
+        name = format!("{} ({n})", fit(format!(" ({n})").len()));
         n += 1;
     }
     name
@@ -316,11 +334,13 @@ pub async fn tag_audio(path: &Path, tags: &SongTags) -> Result<(), String> {
     if ext == "mp3" {
         cmd.args(["-id3v2_version", "3"]);
     }
-    let ok = cmd.arg(&tmp).status().await.map_err(|e| e.to_string())?.success();
+    let out = cmd.arg(&tmp).output().await.map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&cover);
-    if !ok {
+    if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
-        return Err("FFmpeg couldn't add the song details".into());
+        // FFmpeg's own reason goes to the Error log (second line, T-15).
+        let why = tool_error(&String::from_utf8_lossy(&out.stderr));
+        return Err(if why.is_empty() { "FFmpeg couldn't add the song details".into() } else { format!("FFmpeg couldn't add the song details.\n{why}") });
     }
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
@@ -546,6 +566,9 @@ fn add_common(cmd: &mut tokio::process::Command, cookies: Option<&Path>) {
 }
 
 /// yt-dlp's error in WinDM's words. YouTube's bot check gets `BOT_CHECK` in front.
+/// 3.09: a video that doesn't exist (any more) or is private.
+const NOT_AVAILABLE: &str = "This video isn't available (removed or private).";
+
 fn explain(err: &str) -> String {
     let lower = err.to_lowercase();
     if lower.contains("drm") {
@@ -570,6 +593,21 @@ fn explain(err: &str) -> String {
         )
     } else if lower.contains("ip address is blocked") || lower.contains("not available in your country") || lower.contains("geo restrict") {
         format!("{} doesn't allow this video from your internet connection right now. Try again later or on another network.", site_name(&lower))
+    } else if ["video is unavailable", "video unavailable", "private video", "video has been removed"].iter().any(|w| lower.contains(w)) {
+        // 3.09 (owner, 2026-12-27): plain words; the Download video window turns Start download / Download later off
+        // for this text (`fileinfo.tsx` `noVideo`, keep the two the same).
+        NOT_AVAILABLE.into()
+    } else if lower.contains("being used by another process") || lower.contains("winerror 32") {
+        // T-16 (d): the finished file stayed locked (yt-dlp already tried for ~30 s); its own words go to the Error log.
+        format!("The video is downloaded, but another program (often a virus scanner) kept it locked. Use Retry in a moment.\n{}", err.trim())
+    } else if lower.contains("file too large") || lower.contains("winerror 665") || lower.contains("file system limitation") {
+        // T-16 (e): the video reached 4 GB on a FAT32 USB stick.
+        format!("{}\n{}", crate::engine::runners::too_big_for_drive(None, u32::MAX as u64, "FAT32"), err.trim())
+    } else if lower.contains("no space left on device") || lower.contains("not enough space on the disk") {
+        format!("The disk is full. Free some space and use Retry.\n{}", err.trim())
+    } else if UNREADABLE.iter().any(|w| lower.contains(w)) {
+        // FFmpeg (T-15): the downloaded data isn't a video it can read; its own words go to the Error log.
+        format!("FFmpeg couldn't read the downloaded video data, so the video file wasn't made.\n{}", err.trim())
     } else if lower.contains("http error 404") {
         "The video wasn't found. It may have been deleted or made private.".into()
     } else if let Some(plain) = network_words(&lower) {
@@ -624,6 +662,22 @@ fn site_name(lower: &str) -> String {
             let mut c = other.chars();
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_else(|| "The site".into())
         }
+    }
+}
+
+/// The site's name for "from …" in the video window: yt-dlp's extractor key ("Youtube", "TikTok") with the brands'
+/// own spelling (full test N-4: "from Youtube"); other sites keep yt-dlp's name.
+fn site_brand(key: &str) -> String {
+    match key.to_ascii_lowercase().as_str() {
+        "youtube" | "youtubetab" => "YouTube".into(),
+        "tiktok" => "TikTok".into(),
+        "twitter" => "X".into(),
+        "soundcloud" => "SoundCloud".into(),
+        "facebook" => "Facebook".into(),
+        "instagram" => "Instagram".into(),
+        "reddit" => "Reddit".into(),
+        "vimeo" => "Vimeo".into(),
+        _ => key.to_string(),
     }
 }
 
@@ -770,7 +824,8 @@ async fn ytdlp_json(url: &str, cookies: Option<&Path>) -> Result<Vec<u8>, String
         let out = cmd.arg("--").arg(link).output().await.map_err(|e| e.to_string())?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this link").to_string());
+            let why = tool_error(&err);
+            return Err(if why.is_empty() { "Couldn't read this link".to_string() } else { why });
         }
         Ok(out.stdout)
     }
@@ -1032,7 +1087,7 @@ fn info_from(v: &serde_json::Value, formats: &[serde_json::Value]) -> VideoInfo 
         thumbnail: v["thumbnail"].as_str().map(String::from),
         duration: v["duration"].as_f64(),
         uploader: v["uploader"].as_str().or(v["channel"].as_str()).map(String::from),
-        site: v["extractor_key"].as_str().map(String::from),
+        site: v["extractor_key"].as_str().map(site_brand),
         qualities,
         audios,
         subtitles: {
@@ -1051,7 +1106,8 @@ pub async fn analyze_playlist(url: &str) -> Result<PlaylistInfo, String> {
     let out = cmd.arg("--").arg(ytdlp_url(url)?).output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("Couldn't read this playlist")));
+        let why = tool_error(&err);
+        return Err(explain(if why.is_empty() { "Couldn't read this playlist" } else { &why }));
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     let entries = v["entries"]
@@ -1079,7 +1135,7 @@ pub async fn analyze_playlist(url: &str) -> Result<PlaylistInfo, String> {
 pub async fn update_ytdlp() -> Result<(), String> {
     let exe = need(Tool::YtDlp)?;
     // Settings › Video tools: the old copy is kept, and comes back when the new one doesn't start (owner, 2026-11-29).
-    let backup = exe.with_extension("old.exe");
+    let backup = tools::backup_of(&exe);
     let kept = std::fs::copy(&exe, &backup).is_ok();
     let mut cmd = tools::command(&exe);
     cmd.arg("-U");
@@ -1174,6 +1230,8 @@ async fn run_video_once(
 ) -> Result<(), String> {
     let mut cmd = tools::command(&need(Tool::YtDlp)?);
     cmd.args(["--no-playlist", "--newline", "--no-colors", "--quiet", "--progress", "--no-warnings", "--encoding", "utf-8", "--no-simulate"])
+        // T-16 (d): a virus scanner holding the finished file when yt-dlp moves it: ~30 s of tries, like WinDM's own.
+        .args(["--file-access-retries", "30", "--retry-sleep", "file_access:1"])
         .args(["--progress-template", "download:WINDMP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s"])
         .args(["--print", "after_move:WINDMF %(filepath)s"])
         // Several pieces at once for HLS / DASH videos (X); plain files are WinDM's own job (FEEDBACK #18).
@@ -1190,6 +1248,10 @@ async fn run_video_once(
             Some(name) => format!("{}.%(ext)s", name.replace('%', "%%")),
             None => format!("{}{}.%(ext)s", number_prefix(extras.number), file_stem(extras.song.as_ref())),
         });
+    // T-16 (b): on Windows a long folder shortens yt-dlp's name, so the file and its half files stay openable.
+    if let Some(n) = trim_for(dir, work) {
+        cmd.arg("--trim-filenames").arg(n.to_string());
+    }
     if let Some(ff) = tools::exe(Tool::Ffmpeg) {
         cmd.arg("--ffmpeg-location").arg(ff);
     }
@@ -1261,6 +1323,144 @@ async fn run_video_once(
     .await
 }
 
+/// NEXT_CHANGES 22 (owner, 2026-12-27 / 28): the message when YouTube has no English captions at all.
+pub const NO_TRANSCRIPT: &str = "This video has no English transcript";
+/// The quality of a transcript-only download (the add-on's "Download transcript" row).
+pub const TRANSCRIPT: &str = "transcript";
+
+/// The English caption track a transcript is made from.
+#[derive(Debug, PartialEq)]
+pub struct TranscriptPick {
+    /// yt-dlp's language key ("en", "en-GB", "en-orig").
+    pub lang: String,
+    /// YouTube's automatic captions (`--write-auto-subs`), not ones written by people.
+    pub auto: bool,
+    /// YouTube translated it into English from this language ("Korean"); the file's first line says so (owner, 2026-12-28).
+    pub translated_from: Option<String>,
+}
+
+/// English written by people first; else YouTube's automatic English. For a video spoken in another language YouTube
+/// offers only a machine translation ("en" next to "ko-orig", checked with yt-dlp 2026.10.26): it is used, marked as
+/// a translation (owner, 2026-12-28).
+pub fn pick_transcript(info: &serde_json::Value) -> Option<TranscriptPick> {
+    let english = |k: &str| k == "en" || k.starts_with("en-");
+    if let Some(subs) = info["subtitles"].as_object() {
+        let mut keys: Vec<&String> = subs.keys().filter(|k| english(k)).collect();
+        keys.sort_by_key(|k| (k.as_str() != "en", k.len(), k.to_string()));
+        if let Some(k) = keys.first() {
+            return Some(TranscriptPick { lang: k.to_string(), auto: false, translated_from: None });
+        }
+    }
+    let auto = info["automatic_captions"].as_object()?;
+    let orig = auto.iter().find(|(k, _)| k.ends_with("-orig"));
+    if let Some((k, _)) = orig.filter(|(k, _)| english(k)) {
+        return Some(TranscriptPick { lang: k.clone(), auto: true, translated_from: None });
+    }
+    if auto.contains_key("en") {
+        let from = orig.map(|(k, v)| {
+            let name = v[0]["name"].as_str().unwrap_or("").replace("(Original)", "");
+            let name = name.trim();
+            if name.is_empty() { k.trim_end_matches("-orig").to_string() } else { name.to_string() }
+        });
+        return Some(TranscriptPick { lang: "en".into(), auto: true, translated_from: from });
+    }
+    None
+}
+
+/// A `.vtt` caption file as the owner's transcript: one line per caption, `[00:02:15] text` (owner, 2026-12-28).
+/// YouTube's automatic captions repeat the line before in every cue (rolling captions) and add 10 ms cues: only the
+/// new words are kept, each with the time it first shows.
+pub fn vtt_to_transcript(vtt: &str, translated_from: Option<&str>) -> String {
+    fn clean(line: &str) -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for c in line.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(c),
+                _ => {}
+            }
+        }
+        let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(lang) = translated_from {
+        lines.push(format!("(English made by YouTube's automatic translation from {lang})"));
+    }
+    let mut last = String::new();
+    let text = vtt.replace("\r\n", "\n");
+    for block in text.split("\n\n") {
+        let mut rows = block.lines();
+        let Some(start) = rows.by_ref().find(|l| l.contains("-->")).and_then(|l| l.split("-->").next()).map(str::trim) else { continue };
+        // "00:01:02.345" or "01:02.345" → "00:01:02"
+        let clock = start.split('.').next().unwrap_or(start);
+        let clock = if clock.matches(':').count() == 1 { format!("00:{clock}") } else { clock.to_string() };
+        let mut said: Vec<String> = rows.map(clean).filter(|l| !l.is_empty()).collect();
+        // The line before, shown again on top (rolling captions): only what's new.
+        while said.first().is_some_and(|l| *l == last) {
+            said.remove(0);
+        }
+        let joined = said.join(" ");
+        if joined.is_empty() || joined == last {
+            continue;
+        }
+        lines.push(format!("[{clock}] {joined}"));
+        last = said.last().cloned().unwrap_or_default();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Saves the video's English transcript as `out` (a `.txt`, NEXT_CHANGES 22). `info`: yt-dlp's lookup of the video.
+/// Err(`NO_TRANSCRIPT`) when YouTube has no English captions. `work`: an empty folder for yt-dlp's caption file.
+pub async fn save_transcript(url: &str, info: &serde_json::Value, out: &Path, work: &Path, cookies: Option<&Path>, cancel: CancellationToken) -> Result<(), String> {
+    let pick = pick_transcript(info).ok_or_else(|| NO_TRANSCRIPT.to_string())?;
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).map_err(|e| format!("Couldn't create the folder: {e}"))?;
+    let saved = info_path_for(work);
+    std::fs::write(&saved, info.to_string()).map_err(|e| e.to_string())?;
+    let mut result = Err(String::new());
+    // First from the lookup in hand; its caption links may have run out, so once more with a fresh read.
+    for fresh in [false, true] {
+        let mut cmd = tools::command(&need(Tool::YtDlp)?);
+        cmd.args(["--no-playlist", "--no-colors", "--quiet", "--no-warnings", "--encoding", "utf-8", "--skip-download"])
+            .arg(if pick.auto { "--write-auto-subs" } else { "--write-subs" })
+            .args(["--sub-langs", &pick.lang, "--sub-format", "vtt"])
+            .arg("-o")
+            .arg(format!("{}", work.join("transcript.%(ext)s").display()));
+        add_common(&mut cmd, cookies);
+        add_page(&mut cmd, url);
+        add_chrome(&mut cmd, url);
+        if fresh {
+            cmd.arg("--").arg(ytdlp_url(url)?);
+        } else {
+            cmd.arg("--load-info-json").arg(&saved);
+        }
+        result = run_process(cmd, cancel.clone(), |_| {}).await;
+        if result.is_ok() || cancel.is_cancelled() {
+            break;
+        }
+    }
+    let vtt = std::fs::read_dir(work).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "vtt"));
+    let done = match (result, vtt) {
+        (_, Some(vtt)) => {
+            let text = std::fs::read_to_string(&vtt).map_err(|e| e.to_string())?;
+            std::fs::write(out, vtt_to_transcript(&text, pick.translated_from.as_deref())).map_err(|e| format!("Couldn't save the transcript: {e}"))
+        }
+        (Err(e), None) if !e.is_empty() => Err(e),
+        _ => Err("YouTube didn't send the transcript. Try again in a few minutes.".into()),
+    };
+    let _ = std::fs::remove_dir_all(work);
+    done
+}
+
+fn info_path_for(work: &Path) -> PathBuf {
+    work.join("video.info.json")
+}
+
 /// One progress over the parts yt-dlp downloads one after the other (video, then audio), each counted from 0.
 pub struct PartsProgress {
     planned: Option<u64>,
@@ -1297,17 +1497,29 @@ async fn run_process(mut cmd: tokio::process::Command, cancel: CancellationToken
     let stderr = child.stderr.take().unwrap();
     let err_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        let mut last = String::new();
+        // The last ERROR line and the last few lines (FFmpeg's reasons have no "ERROR" in them, T-15).
+        let (mut error, mut tail) = (None::<String>, std::collections::VecDeque::new());
         while let Ok(Some(l)) = lines.next_line().await {
             if l.contains("ERROR") || l.contains("[error]") {
-                last = l;
+                error = Some(l.clone());
+            }
+            tail.push_back(l);
+            if tail.len() > 20 {
+                tail.pop_front();
             }
         }
-        last
+        match error {
+            Some(e) => e,
+            None => tool_error(&Vec::from(tail).join("\n")),
+        }
     });
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
+                #[cfg(target_os = "linux")]
+                if let Some(pid) = child.id() {
+                    crate::sys::linux::kill_group(pid);
+                }
                 let _ = child.kill().await;
                 return Ok(());
             }
@@ -1327,14 +1539,50 @@ async fn run_process(mut cmd: tokio::process::Command, cancel: CancellationToken
     }
 }
 
+/// Why FFmpeg or yt-dlp stopped, from what it wrote to stderr (T-15): its last ERROR line when it wrote one, else
+/// its last two lines (FFmpeg's reasons, e.g. "Could not write header …: Invalid argument", have no "ERROR" in them)
+/// without FFmpeg's "[name @ 0x…]" in front. Empty when it wrote nothing.
+pub(crate) fn tool_error(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Last message repeated") && !l.starts_with("WARNING:")).collect();
+    if let Some(l) = lines.iter().rev().find(|l| l.contains("ERROR") || l.contains("[error]")) {
+        return l.to_string();
+    }
+    let untagged = |l: &str| -> String {
+        match l.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+            Some((tag, rest)) if tag.contains(" @ ") => rest.to_string(),
+            _ => l.to_string(),
+        }
+    };
+    let n = lines.len();
+    lines[n.saturating_sub(2)..].iter().map(|l| untagged(l)).collect::<Vec<_>>().join(" / ")
+}
+
+/// T-16 (b): how long yt-dlp's file name (without its ending) may be on Windows so the finished file in `dir` stays
+/// within `MAX_FULL_PATH` and its half files in `work` (".f137.webm.part", 16 more) within Windows' old 259. None
+/// when the folders are short enough for any name yt-dlp makes (150 + the video's id) and on other systems.
+fn trim_for(dir: &Path, work: &Path) -> Option<usize> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let len = |p: &Path| p.to_string_lossy().encode_utf16().count() + 1;
+    trim_within(len(dir), len(work))
+}
+
+fn trim_within(dir_len: usize, work_len: usize) -> Option<usize> {
+    let n = windm_core::ipc::MAX_FULL_PATH.saturating_sub(dir_len + 6).min(259usize.saturating_sub(work_len + 16)).max(20);
+    (n < 180).then_some(n)
+}
+
 /// `<dir>/<title>.<ext>` with characters Windows can't use removed, " (n)" added when the name is taken.
 pub fn free_name(dir: &Path, title: &str, ext: &str) -> PathBuf {
     let clean: String = title.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(150).collect();
     let base = if clean.is_empty() { "video".to_string() } else { clean };
-    let mut out = dir.join(format!("{base}.{ext}"));
+    // T-16 (b): shortened to fit a long folder on Windows, room left for " (n)".
+    let fit = |room: usize| windm_core::ipc::fit_name(dir, &format!("{base}.{ext}"), room);
+    let mut out = dir.join(fit(0));
     let mut n = 1;
     while out.exists() {
-        out = dir.join(format!("{base} ({n}).{ext}"));
+        out = dir.join(windm_core::ipc::numbered_name(&fit(format!(" ({n})").len()), n));
         n += 1;
     }
     out
@@ -1361,30 +1609,18 @@ pub async fn join_streams(video: &Path, audio: Option<&Path>, out: &Path, cancel
 /// server and joins them without re-encoding. No login and no cookies: the
 /// links are the ones the page itself played.
 pub async fn run_streams(streams: &[String], dir: &Path, title: &str, ext: &str, total: Option<u64>, cancel: CancellationToken, emit: impl Fn(Event)) -> Result<(), String> {
-    let ffmpeg = tools::exe(Tool::Ffmpeg).ok_or("FFmpeg is missing")?;
+    let links: Vec<String> = streams.iter().take(2).map(|s| web_url(s).map(str::to_string)).collect::<Result<_, _>>()?;
     let out = free_name(dir, title, ext);
-    let mut cmd = tools::command(&ffmpeg);
-    cmd.args(["-y", "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1"]);
-    // Only web streams, and FFmpeg may only open web protocols (M1: no local files through a crafted stream link).
-    // Input options apply to the next `-i` only, so each stream gets the whitelist.
-    for s in streams.iter().take(2) {
-        cmd.args(["-protocol_whitelist", "http,https,tls,tcp,crypto", "-reconnect", "1", "-reconnect_streamed", "1", "-i", web_url(s)?]);
-    }
-    if streams.len() >= 2 {
-        cmd.args(["-map", "0:v:0", "-map", "1:a:0?"]);
-    }
-    cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(&out);
-    let start = std::time::Instant::now();
     emit(Event::Stage("Downloading".into()));
-    let result = run_process(cmd, cancel, |line| {
-        if let Some(v) = line.strip_prefix("total_size=") {
-            if let Ok(done) = v.trim().parse::<u64>() {
-                let speed = done as f64 / start.elapsed().as_secs_f64().max(0.5);
-                emit(Event::Progress { downloaded: done, total, speed });
-            }
+    let mut result = ffmpeg_streams(&links, &out, total, cancel.clone(), &emit).await;
+    // T-15 gap: FFmpeg couldn't read the data (stream pieces behind a fake picture): once more through WinDM's local
+    // relay, which strips the pictures like WinDM's own engine does.
+    if matches!(&result, Err(e) if unreadable(e)) && !cancel.is_cancelled() {
+        if let Ok(proxy) = crate::streamproxy::CleanProxy::start(crate::engine::client()).await {
+            let relayed: Vec<String> = links.iter().map(|l| proxy.link(l)).collect();
+            result = ffmpeg_streams(&relayed, &out, total, cancel, &emit).await;
         }
-    })
-    .await;
+    }
     match result {
         Ok(()) => {
             emit(Event::File(out));
@@ -1395,6 +1631,40 @@ pub async fn run_streams(streams: &[String], dir: &Path, title: &str, ext: &str,
             Err(e)
         }
     }
+}
+
+/// FFmpeg's words for data it can't read as a video (a fake picture in front of the pieces, T-15).
+const UNREADABLE: [&str; 4] = ["could not write header", "invalid data found when processing input", "invalid bmp header", "could not find codec parameters"];
+
+fn unreadable(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    UNREADABLE.iter().any(|w| lower.contains(w))
+}
+
+/// One FFmpeg run reading `links` (one or two web links: video, sound) into `out`.
+async fn ffmpeg_streams(links: &[String], out: &Path, total: Option<u64>, cancel: CancellationToken, emit: &impl Fn(Event)) -> Result<(), String> {
+    let ffmpeg = tools::exe(Tool::Ffmpeg).ok_or("FFmpeg is missing")?;
+    let mut cmd = tools::command(&ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1"]);
+    // Only web streams, and FFmpeg may only open web protocols (M1: no local files through a crafted stream link).
+    // Input options apply to the next `-i` only, so each stream gets the whitelist.
+    for l in links {
+        cmd.args(["-protocol_whitelist", "http,https,tls,tcp,crypto", "-reconnect", "1", "-reconnect_streamed", "1", "-i", l]);
+    }
+    if links.len() >= 2 {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0?"]);
+    }
+    cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(out);
+    let start = std::time::Instant::now();
+    run_process(cmd, cancel, |line| {
+        if let Some(v) = line.strip_prefix("total_size=") {
+            if let Ok(done) = v.trim().parse::<u64>() {
+                let speed = done as f64 / start.elapsed().as_secs_f64().max(0.5);
+                emit(Event::Progress { downloaded: done, total, speed });
+            }
+        }
+    })
+    .await
 }
 
 // ---- Quick quality list (NEXT_CHANGES §19 "Order from here" step 2, owner 2026-12-20: "working slow is better than
@@ -1679,6 +1949,35 @@ pub async fn full_answer<F: std::future::Future<Output = Result<VideoInfo, Strin
 
 #[cfg(test)]
 mod tests {
+    // T-15: FFmpeg's reason was lost ("Stopped with exit code -22"); its real last lines are kept, in plain words
+    // where WinDM knows them.
+    #[test]
+    fn t15_tool_errors_keep_ffmpegs_reason() {
+        let ffmpeg = "[bmp @ 00000244d11ae580] invalid BMP header\n    Last message repeated 8 times\n[mp4 @ 00000244d11c1d00] dimensions not set\n\
+                      [out#0/mp4 @ 00000244d11fd5c0] Could not write header (incorrect codec parameters ?): Invalid argument\n";
+        let why = super::tool_error(ffmpeg);
+        assert_eq!(why, "dimensions not set / Could not write header (incorrect codec parameters ?): Invalid argument");
+        let shown = super::explain(&why);
+        assert!(shown.starts_with("FFmpeg couldn't read the downloaded video data"), "{shown}");
+        assert!(shown.ends_with("Invalid argument"), "the reason stays for the Error log: {shown}");
+        // yt-dlp's ERROR line still wins over the lines after it.
+        assert_eq!(super::tool_error("[youtube] abc: Downloading\nERROR: [youtube] abc: Video unavailable\nsome trailer"), "ERROR: [youtube] abc: Video unavailable");
+        assert_eq!(super::tool_error(""), "");
+        assert!(super::explain("Error writing trailer of out.mp4: No space left on device").starts_with("The disk is full."));
+        assert!(super::explain("ERROR: Unable to rename file: [WinError 32] The process cannot access the file because it is being used by another process").starts_with("The video is downloaded, but another program"));
+        // Something WinDM has no words for is shown as the tool said it.
+        assert_eq!(super::explain("Unknown encoder 'x'"), "Unknown encoder 'x'");
+    }
+
+    // Full test N-4: the video window said "from Youtube".
+    #[test]
+    fn n4_site_brand_spelling() {
+        assert_eq!(super::site_brand("Youtube"), "YouTube");
+        assert_eq!(super::site_brand("TikTok"), "TikTok");
+        assert_eq!(super::site_brand("Twitter"), "X");
+        assert_eq!(super::site_brand("Dailymotion"), "Dailymotion");
+    }
+
     fn quick_master(text: &str) -> Vec<serde_json::Value> {
         let base = url::Url::parse("https://cdn.example.test/v/master.m3u8?token=1").unwrap();
         let windm_core::hls::Playlist::Master(m) = windm_core::hls::parse(text, &base).unwrap() else { panic!("master") };
@@ -1758,6 +2057,18 @@ mod tests {
     }
 
     #[test]
+    fn fix_8_05_plain_file_link_is_not_named_title_and_title_again() {
+        // yt-dlp's generic reader gives a plain MP4 link's file name as both title and id.
+        let plain = serde_json::json!({ "title": "p8clip", "id": "p8clip" });
+        assert_eq!(super::video_base(Some(&plain), None, None).as_deref(), Some("p8clip"));
+        assert_eq!(super::title_with_id(&plain), "p8clip");
+        let no_id = serde_json::json!({ "title": "A talk" });
+        assert_eq!(super::title_with_id(&no_id), "A talk");
+        let site = serde_json::json!({ "title": "A talk", "id": "xyz9" });
+        assert_eq!(super::title_with_id(&site), "A talk [xyz9]");
+    }
+
+    #[test]
     fn names_a_video_the_same_way_for_both_downloads() {
         let info = serde_json::json!({ "title": "How to cook: pasta?", "id": "abc123" });
         assert_eq!(super::video_base(Some(&info), None, None).as_deref(), Some("How to cook  pasta  [abc123]"));
@@ -1769,13 +2080,44 @@ mod tests {
     }
 
     #[test]
+    fn t16b_yt_dlp_names_are_trimmed_only_in_long_folders() {
+        assert_eq!(super::trim_within(40, 47), None);
+        // A 150-character folder: 84 left for the name (240 - 150 - 6), half files fit too (259 - 157 - 16 = 86).
+        assert_eq!(super::trim_within(150, 157), Some(84));
+        // A folder too long for any name still gets 20.
+        assert_eq!(super::trim_within(250, 257), Some(20));
+    }
+
+    /// T-16 (b): in a long folder on Windows a video's name is shortened so the whole path stays within 240, and a
+    /// second one gets " (1)" inside the limit too. Other systems keep the name.
+    #[test]
+    fn t16b_video_names_fit_a_long_folder() {
+        let dir = crate::test_dir::TempDir::new("windm-long-names");
+        let folder = dir.join("x".repeat(150));
+        std::fs::create_dir_all(&folder).unwrap();
+        let title = "t".repeat(140);
+        let first = super::free_name(&folder, &title, "mp4");
+        let stem = super::free_stem(&folder, &title, "mp4");
+        let len = |p: &std::path::Path| p.to_string_lossy().encode_utf16().count();
+        if cfg!(windows) {
+            assert!(len(&first) <= 240, "{}", len(&first));
+            assert!(first.to_string_lossy().ends_with(".mp4"));
+            assert_eq!(first.file_stem().unwrap().to_string_lossy(), stem);
+            std::fs::write(&first, b"").unwrap();
+            let second = super::free_name(&folder, &title, "mp4");
+            assert!(second.to_string_lossy().ends_with(" (1).mp4") && len(&second) <= 240);
+            assert!(super::free_stem(&folder, &title, "mp4").ends_with(" (1)"));
+        } else {
+            assert_eq!(stem, title);
+        }
+    }
+
+    #[test]
     fn picks_a_free_name_with_a_number() {
-        let dir = std::env::temp_dir().join(format!("windm-free-stem-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::test_dir::TempDir::new("windm-free-stem");
         assert_eq!(super::free_stem(&dir, "clip [x]", "mp4"), "clip [x]");
         std::fs::write(dir.join("clip [x].mp4"), b"").unwrap();
         assert_eq!(super::free_stem(&dir, "clip [x]", "mp4"), "clip [x] (1)");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1814,6 +2156,12 @@ mod tests {
         assert_eq!(gone, "The video wasn't found. It may have been deleted or made private.");
         // The photo-post text the Download video window looks for stays as it is.
         assert!(super::explain("ERROR: [Instagram] x: No video formats found!; please report this issue").contains("No video formats found"));
+        // 3.09: a video that doesn't exist, or a private one.
+        assert_eq!(super::explain("ERROR: [youtube] aaaaaaaaaaa: This video is unavailable"), super::NOT_AVAILABLE);
+        assert_eq!(super::explain("ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader"), super::NOT_AVAILABLE);
+        assert_eq!(super::explain("ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video"), super::NOT_AVAILABLE);
+        // A country block keeps its own words.
+        assert!(super::explain("ERROR: [youtube] x: This video is not available in your country").contains("internet connection"));
         // YouTube's bot check still wins.
         assert!(super::explain("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser").starts_with(super::BOT_CHECK));
     }
@@ -1850,6 +2198,48 @@ mod tests {
     }
 
     use super::*;
+
+    // NEXT_CHANGES 22: which English track the transcript comes from.
+    #[test]
+    fn transcript_track() {
+        let pick = |v: serde_json::Value| pick_transcript(&v);
+        // English written by people wins over the automatic one.
+        let p = pick(serde_json::json!({ "subtitles": { "de": [], "en": [] }, "automatic_captions": { "en-orig": [] } })).unwrap();
+        assert_eq!((p.lang.as_str(), p.auto, p.translated_from), ("en", false, None));
+        let p = pick(serde_json::json!({ "subtitles": { "en-GB": [] } })).unwrap();
+        assert_eq!(p.lang, "en-GB");
+        // Spoken English: YouTube's own automatic track.
+        let p = pick(serde_json::json!({ "subtitles": {}, "automatic_captions": { "en-orig": [], "en": [], "de": [] } })).unwrap();
+        assert_eq!((p.lang.as_str(), p.auto, p.translated_from), ("en-orig", true, None));
+        let p = pick(serde_json::json!({ "automatic_captions": { "en": [], "fr": [] } })).unwrap();
+        assert_eq!((p.lang.as_str(), p.translated_from), ("en", None));
+        // Spoken Korean (yt-dlp 2026.10.26 on a real video): the English is a translation, and says from what.
+        let p = pick(serde_json::json!({ "automatic_captions": { "ko-orig": [{ "ext": "vtt", "name": "Korean (Original)" }], "en": [{ "name": "English" }] } })).unwrap();
+        assert_eq!((p.lang.as_str(), p.translated_from.as_deref()), ("en", Some("Korean")));
+        // No English at all.
+        assert_eq!(pick(serde_json::json!({ "subtitles": { "de": [] }, "automatic_captions": { "ja-orig": [] } })), None);
+        assert_eq!(pick(serde_json::json!({ "subtitles": {"live_chat": []} })), None);
+    }
+
+    /// A real caption file from YouTube: `WINDM_VTT=<file.vtt> cargo test transcript_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn transcript_real() {
+        let path = std::env::var("WINDM_VTT").expect("WINDM_VTT");
+        println!("{}", vtt_to_transcript(&std::fs::read_to_string(path).unwrap(), None));
+    }
+
+    #[test]
+    fn transcript_text() {
+        // Captions written by people (YouTube's own file): one line per caption, the time in front.
+        let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.200 --> 00:00:03.360\nAll right, so here we are, in front of the\nelephants\n\n00:01:05.318 --> 00:01:07.974\nthe cool thing &amp; more\n";
+        assert_eq!(vtt_to_transcript(vtt, None), "[00:00:01] All right, so here we are, in front of the elephants\n[00:01:05] the cool thing & more\n");
+        // Automatic captions roll: each cue shows the line before again, plus 10 ms cues with the same text.
+        let auto = "WEBVTT\n\n00:00:00.320 --> 00:00:02.869 align:start position:0%\n \nhello<00:00:00.640><c> everyone</c>\n\n00:00:02.869 --> 00:00:02.879 align:start position:0%\nhello everyone\n \n\n00:00:02.879 --> 00:00:05.000 align:start position:0%\nhello everyone\nand<00:00:03.120><c> welcome</c>\n\n01:02:03.000 --> 01:02:04.000\nand welcome\nback\n";
+        assert_eq!(vtt_to_transcript(auto, None), "[00:00:00] hello everyone\n[00:00:02] and welcome\n[01:02:03] back\n");
+        // A translation says so on its first line (owner, 2026-12-28); minutes-only times get the hours.
+        assert_eq!(vtt_to_transcript("WEBVTT\n\n01:02.000 --> 01:03.000\nhi\n", Some("Korean")), "(English made by YouTube's automatic translation from Korean)\n[00:01:02] hi\n");
+    }
 
     // Round F: a caught stream's page details (from the add-on) are checked, and the page title names the file.
     #[test]

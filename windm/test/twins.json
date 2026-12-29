@@ -1,0 +1,39 @@
+{
+  "_": "A-3 / REVIEW 'Places most worth an automatic test' 3: rules the screen and the engine both keep. The same cases run in test/twins.test.ts (screen) and in Rust (control.rs clean_sites, site.rs hidden_count, site.rs page_folder).",
+  "siteNames": [
+    ["example.com", ["example.com"]],
+    ["  Example.COM  ", ["example.com"]],
+    ["https://www.example.com/path/file.zip?x=1#top", ["www.example.com"]],
+    ["ftp://files.example.org", ["files.example.org"]],
+    ["*.cdn.example.com", ["cdn.example.com"]],
+    [".example.net", ["example.net"]],
+    ["user@example.com", ["example.com"]],
+    ["user:pw@example.com:8080/x", ["example.com"]],
+    ["example.com:443", ["example.com"]],
+    ["[::1]:8080", ["[::1]"]],
+    ["http://[2001:db8::1]/a", ["[2001:db8::1]"]],
+    ["", []]
+  ],
+  "hidden": [
+    { "file": { "path": "a.png", "at": 5 }, "hidden": [], "off": false },
+    { "file": { "path": "a.png", "at": 5 }, "hidden": ["a.png"], "off": true },
+    { "file": { "path": "a.png", "at": 5 }, "hidden": ["b.png"], "off": false },
+    { "file": { "path": "a.png", "at": 5 }, "hidden": [{ "path": "a.png", "at": 5 }], "off": true },
+    { "file": { "path": "a.png", "at": 5 }, "hidden": [{ "path": "a.png", "at": 9 }], "off": true },
+    { "file": { "path": "a.png", "at": 10 }, "hidden": [{ "path": "a.png", "at": 9 }], "off": false },
+    { "file": { "path": "a.png", "at": 10 }, "hidden": [{ "path": "b.png", "at": 99 }], "off": false },
+    { "file": { "path": "a.png", "at": 10 }, "hidden": [{ "path": "a.png", "at": 9 }, "a.png"], "off": true }
+  ],
+  "pageFolder": [
+    ["https://example.com/", "home"],
+    ["https://example.com", "home"],
+    ["https://www.example.com/blog/my-post.html", "blog-my-post"],
+    ["https://example.com/blog/my-post/", "blog-my-post"],
+    ["https://example.com/a%20b/c?x=1#top", "a b-c"],
+    ["https://example.com/docs/v2.0/guide", "docs-v2.0-guide"],
+    ["https://example.com/what:is*this", "what_is_this"],
+    ["https://example.com/index.php", "index"],
+    ["https://example.com/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+    ["not a link", "home"]
+  ]
+}

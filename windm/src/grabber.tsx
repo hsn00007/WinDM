@@ -6,16 +6,20 @@
 // column says the format ("PNG image", "PDF document"), bigger thumbnails,
 // click a thumbnail to preview, no "At least" size box, no Download later.
 // Built only from Fluent UI React v9 components.
-import { notify } from "./ui/Toast";
-import { useEffect, useMemo, useState } from "react";
+import { sameNameRepeats } from "./samename";
+import { IS_LINUX } from "./platform";
+import { notify, useLinkNoteToast, type LinkNote } from "./ui/Toast";
+import { batchDone, openBatch, rememberOnSuccess } from "./grabbatch";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { listen } from "@tauri-apps/api/event";
 import { Body1, Button, Caption1, Input, makeStyles, mergeClasses, Table, TableBody, TableCell, TableCellLayout, TableHeader, TableHeaderCell, TableRow, TableSelectionCell, Text, tokens, Tooltip } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { DialogRoot, DialogShell } from "./ui/Dialog";
 import { DialogTitle as AnimateDialogTitle } from "@/components/animate-ui/ui/dialog";
 import { Checkbox } from "./ui/Toggles";
 import { writeText } from "./clipboard";
-import { api, AppState, formatBytes, GrabbedLink, hostOf, normalizeUrl } from "./api";
+import { api, AppState, formatBytes, GrabbedLink, hostOf, LINK_WORDS, normalizeUrl, pageFolder, pasteOneLink, rememberPage, windmPath } from "./api";
 import { useExistsMany } from "./exists";
 import { NameIcon } from "./fileicon";
 import { pickFolder } from "./pages";
@@ -90,8 +94,9 @@ const useStyles = makeStyles({
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
+    // 5.22: one fixed height (pictures centred in it), so Previous / Next stay in place from picture to picture.
+    height: "68vh",
     minHeight: "300px",
-    maxHeight: "68vh",
     borderRadius: tokens.borderRadiusLarge,
     backgroundColor: "var(--windm-card-secondary)",
     border: "1px solid var(--windm-card-stroke)",
@@ -121,6 +126,8 @@ const formatName = (l: GrabbedLink) => `${(l.ext || "file").toUpperCase()} ${nou
 export function previewKind(l: { ext: string }): "image" | "video" | "audio" | "pdf" | null {
   const e = l.ext;
   if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico"].includes(e)) return "image";
+  // Linux extras (owner, 2026-12-27): no MP4 previews on Linux (WebKitGTK needs an H.264 decoder installed); WebM plays.
+  if (IS_LINUX && (e === "mp4" || e === "m4v")) return null;
   if (["mp4", "webm", "m4v", "mov", "ogv"].includes(e)) return "video";
   if (["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"].includes(e)) return "audio";
   if (e === "pdf") return "pdf";
@@ -185,14 +192,24 @@ function usePreviewSrc(item: PreviewItem) {
 
 /** Big preview with previous / next (arrow keys too); `actions` are the buttons on the right (Download…). Used by
  * the grab page and, for saved files, the saved site page (owner, v1.8 test #76). */
-export function PreviewDialog({ items, index, setIndex, actions, onClose }: { items: PreviewItem[]; index: number; setIndex: (i: number) => void; actions: (item: PreviewItem) => React.ReactNode; onClose: () => void }) {
+/** 5.22: the files Previous / Next step through (those with a preview, and the one open). */
+export function previewOrder(items: { ext: string }[], index: number, canPreview?: (i: number) => boolean) {
+  return items.flatMap((it, i) => ((!!previewKind(it) && (canPreview?.(i) ?? true)) || i === index ? [i] : []));
+}
+
+export function PreviewDialog({ items, index, setIndex, actions, onClose, canPreview }: { items: PreviewItem[]; index: number; setIndex: (i: number) => void; actions: (item: PreviewItem) => React.ReactNode; onClose: () => void; canPreview?: (i: number) => boolean }) {
   const s = useStyles();
   const l = items[index];
   const kind = previewKind(l);
   const { src, failed, setFailed } = usePreviewSrc(l);
+  // 5.22 (phase B): Previous / Next step only through files that have a preview, and the count is of those too: the
+  // saved site said "1 of 10" while none of the other 9 could be shown, so Next did nothing. A button with nothing
+  // left that way is turned off.
+  const order = previewOrder(items, index, canPreview);
+  const at = order.indexOf(index);
   const go = (d: number) => {
-    // skip files without a preview
-    for (let i = index + d; i >= 0 && i < items.length; i += d) if (previewKind(items[i])) return setIndex(i);
+    const i = order[at + d];
+    if (i !== undefined) setIndex(i);
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -216,7 +233,7 @@ export function PreviewDialog({ items, index, setIndex, actions, onClose }: { it
           </AnimateDialogTitle>
           <div>
             <Caption1 block className={s.secondary} style={{ marginBottom: 8 }}>
-              {[formatName(l as GrabbedLink), l.size ? formatBytes(l.size) : "size unknown", l.where, `${index + 1} of ${items.length}`].filter(Boolean).join(" · ")}
+              {[formatName(l as GrabbedLink), l.size ? formatBytes(l.size) : "size unknown", l.where, `${at + 1} of ${order.length}`].filter(Boolean).join(" · ")}
             </Caption1>
             <div className={s.previewBox}>
               {failed || !kind ? (
@@ -234,10 +251,10 @@ export function PreviewDialog({ items, index, setIndex, actions, onClose }: { it
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Button icon={<I.Back />} onClick={() => go(-1)}>
+            <Button icon={<I.Back />} disabled={at <= 0} onClick={() => go(-1)}>
               Previous
             </Button>
-            <Button icon={<I.Forward />} iconPosition="after" onClick={() => go(1)}>
+            <Button icon={<I.Forward />} iconPosition="after" disabled={at >= order.length - 1} onClick={() => go(1)}>
               Next
             </Button>
             <span style={{ flex: 1 }} />
@@ -260,9 +277,13 @@ export interface HandedLinks {
 const useGrabStyles = makeStyles({
   // The title bar controls (FEEDBACK #105: a box of their own, so they can fold and open as one).
   controls: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "10px", alignSelf: "stretch" },
-  linkEmpty: { flex: 1, minWidth: "120px" },
-  linkShown: { width: "333px", minWidth: "120px", flexShrink: 1 },
-  grab: { minWidth: "80px" },
+  // Phase B (owner, 2026-12-28): the field fills the bar with a page too, as on the Downloader, so no empty gap is
+  // left between "…" and the speed pill.
+  link: { flex: 1, minWidth: "120px" },
+  // The buttons keep their width in a narrow window; only the link field gets narrower (5.23: Clear page was cut and
+  // How deep squeezed to 16 px while the field still had room to give).
+  grab: { minWidth: "80px", flexShrink: 0 },
+  keep: { flexShrink: 0 },
   drag: { flex: 1, alignSelf: "stretch", minWidth: "8px" },
   depthMenu: { width: "250px" },
   menuHead: { fontSize: "12px", lineHeight: "16px", color: c.text3, padding: "6px 10px 4px", height: "auto", fontWeight: tokens.fontWeightRegular },
@@ -307,6 +328,7 @@ const useGrabStyles = makeStyles({
   nameCell: { display: "flex", alignItems: "center", gap: "10px", minWidth: 0 },
   ell: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
   none: { padding: "48px 0", textAlign: "center", color: c.text2 },
+  grabbing: { display: "flex", flexDirection: "column", alignItems: "center", gap: "12px", marginTop: "24px" },
   // footer
   footer: { display: "flex", alignItems: "center", gap: "8px", padding: "10px 16px", backgroundColor: c.infoPanel, borderTop: `1px solid ${c.divider}`, flexShrink: 0, flexWrap: "wrap" },
   count: { fontSize: "13px", lineHeight: "18px", color: c.text2 },
@@ -347,8 +369,18 @@ export function GrabberPage({
   onSvgs,
   onSaved,
   onCover,
+  paste,
+  onOpenDownloader,
+  onOpenTorrent,
+  fresh,
 }: {
+  /** T-6: changes when the sidebar's Site grabber or Grab a new page is clicked: the page starts empty. */
+  fresh?: number;
+  onOpenDownloader?: (url: string, route: "file" | "video") => void;
+  onOpenTorrent?: (url: string) => void;
   onCover?: (on: boolean) => void;
+  /** Ctrl+V on this page (1.03): the link goes into the page link field, like the Downloader's. */
+  paste?: { url: string; nonce: number; more?: boolean } | null;
   titleSlot: HTMLElement | null;
   state: AppState;
   handed: HandedLinks | null;
@@ -365,10 +397,21 @@ export function GrabberPage({
   const [grabbedAt, setGrabbedAt] = useState(0);
   const [depth, setDepth] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
+  // The owner's link rule (2026-12-27): a link that isn't a web page (a file, a video, a torrent) or isn't a link is
+  // said in a pop-up at the bottom (useLinkNoteToast), with a button to its page; S-3's "one link at a time" too. Never
+  // in the Error log.
+  const [note, setNote] = useState<LinkNote>(null);
   // Errors are toasts like everything else (owner, 2026-12-20: no bar at the top); the full text is one click away.
   const failed = (title: string, e: unknown) => notify.error(title, String(e), { label: "Copy details", onClick: () => void writeText(String(e)).catch(() => {}) });
   const [links, setLinks] = useState<GrabbedLink[]>([]);
   const [pages, setPages] = useState(0);
+  // 5.08: "Pages checked: N, files found: M" while a grab that follows links runs; how it ended (Stop, the limit).
+  const [progress, setProgress] = useState<{ pages: number; files: number } | null>(null);
+  const [ended, setEnded] = useState<string | null>(null);
+  useEffect(() => {
+    const un = listen<{ pages: number; files: number }>("grab-progress", (e) => setProgress(e.payload));
+    return () => void un.then((f) => f());
+  }, []);
   const [format, setFormat] = useState("all");
   const [text, setText] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -376,6 +419,19 @@ export function GrabberPage({
   const [preview, setPreview] = useState<number | null>(null);
   const [bigPage, setBigPage] = useState(false);
   const shot = usePageShot(page);
+  // Fix 11: only the newest grab's answer counts (a slower, older one arriving later is dropped).
+  const grabRun = useRef(0);
+  // Fix 10: a new page starts with an empty list, so the last page's files are never shown or saved under its name.
+  // 5.03: a folder picked or typed in Save to is for that site only: another site starts with its own folder again.
+  const startGrab = (next: string) => {
+    if ((hostOf(next) ?? "") !== (hostOf(page ?? "") ?? "")) setDirectory("");
+    setLinks([]);
+    setPicked(new Set());
+    setPages(0);
+    setProgress(null);
+    setEnded(null);
+    return ++grabRun.current;
+  };
 
   const show = (found: GrabbedLink[]) => {
     setLinks(found);
@@ -391,37 +447,65 @@ export function GrabberPage({
     setUrl(handed.page);
     setPage(handed.page);
     setBusy("grab");
-    setPages(0);
+    const run = startGrab(handed.page);
     api
       .describeLinks(handed.links.map((l) => l.url))
-      .then(show)
-      .catch((e) => failed("Couldn't read these links", e))
-      .finally(() => setBusy(null));
+      .then((found) => run === grabRun.current && show(found))
+      .catch((e) => run === grabRun.current && failed("Couldn't read these links", e))
+      .finally(() => run === grabRun.current && setBusy(null));
   }, [handed]);
 
   // A website link pasted or copied anywhere in WinDM: grab it right away.
   useEffect(() => {
     if (!auto) return;
     setUrl(auto.url);
-    find(auto.url);
+    setNote(null);
+    // Already known to be a page (the Downloader's box, the browser's Grab page, Grab again): no second question.
+    find(auto.url, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auto?.nonce]);
 
-  const find = async (address = url) => {
+  const find = async (address = url, check = true) => {
     const target = normalizeUrl(address.trim());
     if (!target) return;
     setUrl(target);
-    setPage(target);
+    setNote(null);
+    if (check) {
+      const r = await api.linkRoute(target);
+      if (!r.link) return setNote({ text: LINK_WORDS.notALink });
+      const route = r.route;
+      if (route === "torrent" && onOpenTorrent)
+        return setNote({ text: LINK_WORDS.torrentNotAPage, label: "Open in Torrents", run: () => (setUrl(""), setNote(null), onOpenTorrent(target)) });
+      if ((route === "file" || route === "video") && onOpenDownloader)
+        return setNote({ text: LINK_WORDS.notAPage, label: "Open in Downloader", run: () => (setUrl(""), setNote(null), onOpenDownloader(target, route)) });
+    }
+    // 1.07: a link that isn't a web address (grabber.rs says so) never becomes the page: no "0 files found" page and
+    // no page picture (its failure was a second Error log entry) behind the message.
+    let web = true;
+    try {
+      new URL(target);
+    } catch {
+      web = false;
+    }
+    setPage(web ? target : null);
     setBusy("grab");
+    const run = startGrab(target);
     try {
       const r = await api.grabPage(target, depth);
+      if (run !== grabRun.current) return;
       setPages(r.pages);
+      // 5.08: say where it stopped (WinDM reads at most 100 pages or 2000 files).
+      setEnded(r.stopped ? "stopped" : r.capped ? (r.pages >= 100 ? "stopped at 100 pages" : "stopped at 2000 files") : null);
       show(r.links);
     } catch (e) {
+      if (run !== grabRun.current) return;
       failed("Couldn't open this page", e);
       setLinks([]);
+      // 5.11: a page that couldn't be read shows only the error, never "0 files found" and Save buttons behind it:
+      // no answer, a broken own proxy (Part B), and (owner, 2026-12-27 evening) a 404 / 403 answer too.
+      setPage(null);
     } finally {
-      setBusy(null);
+      if (run === grabRun.current) setBusy(null);
     }
   };
 
@@ -430,8 +514,9 @@ export function GrabberPage({
     setBusy(fmt);
     try {
       const path = await api.savePage(page, fmt);
-      // Owner (#129, Q12): a toast "Saved · Open folder" (files go to Downloads\WinDM\Link Grabber\<site>).
+      // Owner (#129, Q12): a toast "Saved · Open folder" (T-4: files go to WinDM\Site grabber\<site>\<page>).
       notify.success("Saved", path.split(/[\\/]/).pop(), { label: "Open folder", onClick: () => void api.openFolder(path).catch(() => {}) });
+      rememberPage(page);
       onSaved();
     } catch (e) {
       failed(`Couldn't save the page as ${fmt.toUpperCase()}`, e);
@@ -444,6 +529,7 @@ export function GrabberPage({
     setBusy("svgs");
     try {
       const grab = (await api.grabSvgs(page)) as SvgGrab;
+      // 5.02 (phase B): only finding SVGs saves nothing, so it isn't the saved site's Grab again page.
       onSaved();
       onSvgs(grab);
     } catch (e) {
@@ -479,21 +565,50 @@ export function GrabberPage({
   const exists = useExistsMany(state.settings);
   const download = async (list: GrabbedLink[]) => {
     let first: string | null = null;
+    // 5.13: a Save to folder WinDM can't save in started every download, and each one failed; say why first instead.
+    const problem = directory ? await api.saveToProblem(directory).catch((e) => String(e)) : null;
+    if (problem) return failed("Couldn't download to this folder", problem);
     // Owner: link grabber files go to Downloads\WinDM\Link Grabber\<site> unless another folder is picked.
-    const dir = directory || (await api.grabFolder("Link Grabber", site || hostOf(list[0]?.url ?? "") || "other"));
+    // T-4: the grabbed page's own folder (Site grabber\<site>\<page>), so another page of the site never clashes.
+    const dir = directory || (await api.grabFolder("Link Grabber", site || hostOf(list[0]?.url ?? "") || "other", page ?? undefined));
     // Names already in the folder: one question for all (owner, 2026-11-28 late; Settings › When a file already exists).
     const found = await Promise.all(list.map((l) => api.fileExists(l.url, undefined, dir).catch(() => null)));
+    // Fix 5: links with the same name are all kept (photo.png, photo (1).png). The second one stands for "photo (1).png",
+    // the name the first Download gave it, so Overwrite on a repeat replaces that file instead of adding photo (3).png.
+    const names: (string | undefined)[] = [];
+    for (const [k, n] of sameNameRepeats(found)) {
+      found[k] = await api.fileExists(list[k].url, undefined, dir, undefined, n).catch(() => null);
+      names[k] = found[k]?.name;
+    }
     const choice = await exists.decide(found.flatMap((f) => (f ? [f] : [])), list.length);
     if (choice === null) return;
     let added = 0;
-    for (const [k, l] of list.entries()) {
-      if (found[k] && choice === "skip") continue;
-      const t = await api.addTask({ url: l.url, directory: dir, start: true, overwrite: !!found[k] && choice === "overwrite" });
-      first ??= t.id;
-      added++;
+    // Item 1: several files = one batch with one "Download complete" pop-up and one sound (grabbatch.ts); one file
+    // keeps its own.
+    const batch = list.length > 1 ? openBatch(dir) : null;
+    let ended: { count: number; dir: string } | null = null;
+    let ok = false;
+    try {
+      for (const [k, l] of list.entries()) {
+        const f = found[k];
+        if (f && choice === "skip") continue;
+        const overwrite = !!f && choice === "overwrite";
+        // T-3: marked as the Site grabber's, so it never shows on the Downloader page.
+        const t = await api.addTask({ url: l.url, directory: dir, start: true, overwrite, fileName: overwrite ? names[k] : undefined, grabber: true });
+        first ??= t.id;
+        batch?.add(t.id);
+        rememberOnSuccess(t.id, page); // 5.02: Grab again's page only once this file downloaded fine
+        added++;
+      }
+      ok = true;
+    } finally {
+      ended = batch?.seal() ?? null;
+      if (!ok && ended && added > 0) batchDone(ended);
     }
+    // Phase B: "N files downloading" first, so a batch that already ended shows "Download complete" on top of it.
+    if (added > 0) notify.success(`${added} ${added === 1 ? "file" : "files"} downloading`, added === 1 ? "See it in the Site grabber." : "See them in the Site grabber.", { label: "Open folder", onClick: () => void api.openFolder(dir).catch(() => {}) });
+    if (ended && added > 0) batchDone(ended);
     if (added === 0) return;
-    notify.success(`${added} ${added === 1 ? "file" : "files"} downloading`, "See them in the Downloader.", { label: "Open folder", onClick: () => void api.openFolder(dir).catch(() => {}) });
     onSaved();
     if (first && list.length === 1) onStarted(first);
   };
@@ -540,17 +655,37 @@ export function GrabberPage({
 
   // Figma 175036-9440: link field, Grab, Clear page (only with results), How deep — in the title bar.
   const clear = () => {
+    // 5.10: a grab still running is dropped (its answer is ignored, like an older grab's in fix 11) and Grab works
+    // again at once instead of turning until it ends. Saves and Grab SVGs keep running as before.
+    grabRun.current++;
+    if (busy === "grab") void api.stopGrab().catch(() => {}); // 5.08: no need to keep reading its pages
+    setBusy((b) => (b === "grab" ? null : b));
     setUrl("");
     setPage(null);
     setLinks([]);
     setPicked(new Set());
     setText("");
     setBigPage(false);
+    setDirectory(""); // 5.03
   };
+  // T-6 (owner, 2026-12-29): Site grabber and Grab a new page always open an empty Grab a new page (the last grab
+  // stayed). Its downloads keep going; their progress line stays.
+  useEffect(() => {
+    if (fresh) {
+      clear();
+      setNote(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fresh]);
   // Narrow window (owner, FEEDBACK #105): like the Downloader's link field, the page link field and Grab fold into a
   // globe icon; the icon opens them across the title bar; Enter, Esc or clicking away folds them again.
   const [open, setOpen] = useState(false);
   const folded = useFolded(titleSlot, page ? 400 : 280, open);
+  // After a refused link the box stays open with the focus in it (owner, 2026-12-28: Ctrl+A then picked the table).
+  useLinkNoteToast(note, setNote, () => {
+    setOpen(true);
+    setTimeout(() => document.querySelector<HTMLInputElement>('input[placeholder="Paste a page link"]')?.focus(), 0);
+  });
   useEffect(() => {
     if (!folded) setOpen(false);
   }, [folded]);
@@ -558,6 +693,14 @@ export function GrabberPage({
     onCover?.(folded && open && !!titleSlot);
     return () => onCover?.(false);
   }, [folded, open, titleSlot, onCover]);
+  useEffect(() => {
+    if (!paste) return;
+    setUrl(paste.url);
+    setNote(paste.more ? { text: LINK_WORDS.oneLink } : null);
+    if (folded) setOpen(true);
+    setTimeout(() => (document.querySelector('input[placeholder="Paste a page link"]') as HTMLInputElement | null)?.focus(), 50);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paste?.nonce]);
   const controls = folded && !open ? (
     <>
       <V2Button look="icon" label="Paste a page link" icon={<I.Globe size={14} />} onClick={() => setOpen(true)} />
@@ -575,11 +718,15 @@ export function GrabberPage({
     >
       <Field
         autoFocus={open}
-        className={page ? g.linkShown : g.linkEmpty}
+        className={g.link}
         value={url}
         placeholder="Paste a page link"
         contentBefore={<I.Globe size={14} />}
-        onChange={(_, d) => setUrl(d.value)}
+        onPaste={(e) => pasteOneLink(e, setUrl) && setNote({ text: LINK_WORDS.oneLink })}
+        onChange={(_, d) => {
+          setUrl(d.value);
+          setNote(null);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && url.trim()) {
             e.preventDefault();
@@ -595,13 +742,13 @@ export function GrabberPage({
         Grab
       </V2Button>
       {page && (
-        <V2Button icon={<I.Close size={14} />} onClick={clear}>
+        <V2Button className={g.keep} icon={<I.Close size={14} />} onClick={clear}>
           Clear page
         </V2Button>
       )}
       <Menu checkedValues={{ depth: [String(depth)] }} onCheckedValueChange={(_, d) => setDepth(Number(d.checkedItems[0] ?? 0))}>
         <MenuTrigger disableButtonEnhancement>
-          <V2Button look="icon" label={`How deep: ${depths[depth]}`} icon={<I.More size={16} />} />
+          <V2Button look="icon" className={g.keep} label={`How deep: ${depths[depth]}`} icon={<I.More size={16} />} />
         </MenuTrigger>
         <MenuSurface className={g.depthMenu}>
           <MenuList>
@@ -614,7 +761,6 @@ export function GrabberPage({
           </MenuList>
         </MenuSurface>
       </Menu>
-      {page && <div className={g.drag} data-tauri-drag-region />}
     </motion.div>
   );
 
@@ -647,7 +793,7 @@ export function GrabberPage({
             <div className={g.siteInfo}>
               <span className={g.siteName}>{site.replace(/^www\./, "")}</span>
               <span className={g.siteLine}>
-                {[page, busy === "grab" ? "finding files…" : `${links.length} ${links.length === 1 ? "file" : "files"} found${pages > 1 ? ` on ${pages} pages` : ""}`].join(" · ")}
+                {[page, busy === "grab" ? (progress && depth > 0 ? `Pages checked: ${progress.pages}, files found: ${progress.files}` : "finding files…") : `${links.length} ${links.length === 1 ? "file" : "files"} found${pages > 1 ? ` on ${pages} pages` : ""}`, busy !== "grab" && ended].filter(Boolean).join(" · ")}
               </span>
               <div className={g.siteActions}>
                 {saveBtn("png", "Save as PNG", <I.Image size={14} />)}
@@ -669,7 +815,15 @@ export function GrabberPage({
 
           <div className={g.tableArea}>
             {links.length === 0 ? (
-              busy === "grab" ? <Spinner size="small" style={{ marginTop: 24 }} /> : <div className={g.none}>This page doesn't link to any files.</div>
+              busy === "grab" ? (
+                <div className={g.grabbing}>
+                  <Spinner size="small" />
+                  {/* 5.08: a grab that follows links can read up to 100 pages: Stop keeps the files found so far. */}
+                  {depth > 0 && <V2Button onClick={() => void api.stopGrab().catch(() => {})}>Stop</V2Button>}
+                </div>
+              ) : (
+                <div className={g.none}>This page doesn't link to any files.</div>
+              )
             ) : (
               <V2Table
                 label="Files found"
@@ -696,7 +850,7 @@ export function GrabberPage({
                 contentBefore={<I.Folder size={14} />}
                 value={directory}
                 // The real folder (owner, 2026-11-29: it said "Downloads\…" when the download folder was elsewhere).
-                placeholder={`${state.settings.downloadDir.replace(/[\\/]+$/, "")}\\WinDM\\Site grabber\\${site.replace(/^www\./, "") || "site"}`}
+                placeholder={windmPath(state.settings.downloadDir, "Site grabber", site.replace(/^www\./, "") || "site", pageFolder(page ?? ""))}
                 aria-label="Save to"
                 onChange={(_, d) => setDirectory(d.value)}
               />

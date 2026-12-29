@@ -2,15 +2,16 @@
 // Downloader — toolbar, ui/Table, information panel (torrentpanel.tsx) — plus the Add torrent dialog and the
 // right-click menu. The magnet / .torrent link field sits in the title bar (App.tsx). Values: docs/plans/phase-5.md.
 import { useLiveTask, useLiveTasks } from "./taskstore";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { makeStyles } from "@fluentui/react-components";
 import { Spinner } from "./ui/Spinner";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeText } from "./clipboard";
-import { api, AppState, formatBytes, Task, timeLeft, TorrentInfo, windmPath } from "./api";
+import { notify } from "./ui/Toast";
+import { api, AppState, compareText, formatBytes, Task, timeLeft, TorrentInfo, windmPath } from "./api";
 import { ExplorerMenu } from "./menu";
 import { MenuDivider, MenuGroupHeader, MenuItem } from "./ui/Menu";
-import { ColumnsButton, ColumnsContextMenu, useHiddenColumns } from "./columns";
+import { ColumnsButton, ColumnsContextMenu, useHiddenColumns, useSavedSort } from "./columns";
 import { RemoveDialog } from "./pages";
 import { ProgressCell } from "./home";
 import { I } from "./icons";
@@ -21,7 +22,7 @@ import { CardToolbar, Grow, ToolbarSep } from "./ui/Card";
 import { Dialog, DialogRow } from "./ui/Dialog";
 import { DownloadLater } from "./startfooter";
 import { Field } from "./ui/Field";
-import { Column, nextSort, Sort, SortTitle, Table, usePageKeys } from "./ui/Table";
+import { Column, CutText, nextSort, SortTitle, Table, usePageKeys } from "./ui/Table";
 import { pressed } from "./shortcuts";
 import { FileList, TorrentPanel } from "./torrentpanel";
 import type { Prefill } from "./App";
@@ -70,11 +71,11 @@ const ratio = (t: Task) => (t.total ? t.uploaded / t.total : 0);
 
 type SortKey = "name" | "size" | "progress" | "down" | "status" | "seeds" | "peers" | "up" | "ratio";
 const sorters: Record<SortKey, (a: Task, b: Task) => number> = {
-  name: (a, b) => a.fileName.localeCompare(b.fileName),
+  name: (a, b) => compareText(a.fileName, b.fileName),
   size: (a, b) => (a.total ?? 0) - (b.total ?? 0),
   progress: (a, b) => pct(a) - pct(b),
   down: (a, b) => a.speed - b.speed,
-  status: (a, b) => statusText(a).localeCompare(statusText(b)),
+  status: (a, b) => compareText(statusText(a), statusText(b)),
   seeds: (a, b) => (a.seeds ?? 0) - (b.seeds ?? 0),
   peers: (a, b) => (a.peers ?? 0) - (b.peers ?? 0),
   up: (a, b) => a.upSpeed - b.upSpeed,
@@ -106,7 +107,7 @@ export function TorrentsPage({
   const [adding, setAdding] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Task[] | null>(null);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
-  const [sort, setSort] = useState<Sort<SortKey>>(null);
+  const [sort, setSort] = useSavedSort("torrents", Object.keys(sorters) as SortKey[]);
   const [hidden, setHidden] = useHiddenColumns("torrents");
 
   // A link from the title bar or the copied-link offer opens the Add dialog once, then is used up.
@@ -117,8 +118,10 @@ export function TorrentsPage({
     }
   }, [prefill?.nonce]);
 
-  // Sorted by a live value (progress, speeds, peers, ratio): follow the task store so the order keeps up (M6 part 2).
-  const liveSort = !!sort && !["name", "size", "status"].includes(sort.key);
+  // Sorted by a live value (progress, speeds, peers, ratio, size, status): follow the task store so the order keeps
+  // up (M6 part 2). Size and the status text ("Checking", "Finding peers", "Getting file list") come from progress
+  // values too (fix 2.03).
+  const liveSort = !!sort && sort.key !== "name";
   const live = useLiveTasks(state.tasks, liveSort);
   const torrents = live.filter((t) => t.kind === "torrent");
   const shown = useMemo(() => {
@@ -131,8 +134,10 @@ export function TorrentsPage({
   const picked = shown.filter((t) => selected.has(t.id));
   useEffect(() => onCount?.(shown.length), [shown.length]);
   useReveal((id) => {
+    if (!torrents.some((t) => t.id === id)) return false;
     setSelected(new Set([id]));
     setActive(id);
+    return true;
   });
   const current = shown.find((t) => t.id === active) ?? (picked.length === 1 ? picked[0] : undefined);
   const startable = picked.filter((t) => t.status === "paused" || t.status === "failed" || t.status === "completed");
@@ -166,7 +171,7 @@ export function TorrentsPage({
       cell: (t) => (
         <span className={s.name}>
           <I.Magnet size={16} />
-          <span className={s.ell}><Highlight text={t.fileName} q={query} /></span>
+          <CutText full={t.fileName} className={s.ell}><Highlight text={t.fileName} q={query} /></CutText>
         </span>
       ),
     },
@@ -191,8 +196,16 @@ export function TorrentsPage({
     if (!list.length) return;
     // Keys from Settings › Keyboard shortcuts (shortcuts.ts).
     if (pressed("delete", e)) setRemoving(list);
-    else if (pressed("copyLink", e) && !window.getSelection()?.toString()) writeText(list.map((t) => t.url).join("\n"));
-    else return;
+    // Enter, as the right-click menu shows it: like a double-click (fix 4.04).
+    else if (pressed("open", e) && list.length === 1) openTorrent(list[0]);
+    else if (pressed("copyLink", e) && !window.getSelection()?.toString()) copyMagnets(list);
+    else if (pressed("pauseResume", e)) {
+      // Space, as on the Downloader and like the right-click menu: anything running (or seeding) stops; otherwise the
+      // stopped ones start (7.15: it did nothing here).
+      const running = list.filter((t) => t.status === "downloading" || t.status === "seeding" || t.status === "queued");
+      if (running.length) running.forEach((t) => api.pause(t.id));
+      else list.filter((t) => t.status === "paused" || t.status === "failed" || t.status === "completed").forEach((t) => api.resume(t.id));
+    } else return;
     e.preventDefault();
   };
   usePageKeys(onKeys);
@@ -224,6 +237,7 @@ export function TorrentsPage({
       <div className={s.tableArea}>
         <Table
           label="Torrents"
+          sidewaysBar
           animateKey={query.trim().toLowerCase()}
           memoKey={query}
           live={useLiveTask}
@@ -240,11 +254,12 @@ export function TorrentsPage({
           onSelect={(sel, id) => {
             setSelected(sel);
             // Nothing selected any more: the info panel and the row's icons go too (owner, v1.8 test #58).
-            if (id) setActive(id);
-            else if (!sel.size) setActive(null);
+            // The panel and row buttons follow a selected row: a Ctrl+click that takes the clicked row out keeps the
+            // last one still selected, or none (then a single selected row fills the panel) (fix 2.02).
+            setActive((a) => (id && sel.has(id) ? id : a && sel.has(a) ? a : null));
           }}
           // Double-click: open a finished torrent, or the download window of one that isn't (owner, v1.9.2 #89).
-          onOpen={(t) => (t.status === "completed" || t.status === "seeding" ? api.open(t.id, false) : api.openDownloadWindow(t.id).catch(() => {}))}
+          onOpen={openTorrent}
           onMenu={(t, e) => {
             setActive(t.id);
             setMenu({ task: t, x: e.clientX, y: e.clientY });
@@ -270,19 +285,25 @@ function AddTorrentDialog({ state, initial, onClose }: { state: AppState; initia
   const [dir, setDir] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Fix 13: the file list belongs to the link it was read from. Each read gets a number; a changed link or a newer
+  // read makes an older answer count for nothing.
+  const reading = useRef(0);
   const inspect = async (from = src) => {
     if (!from.trim()) return;
+    const run = ++reading.current;
     setBusy(true);
     setError("");
     setInfo(null);
     try {
       const i = await api.torrentInspect(from.trim());
+      if (run !== reading.current) return;
       setInfo(i);
       setSel(new Set(i.files.map((f) => f.index)));
     } catch (e) {
-      setError(String(e));
+      // 4.09: no file list in 30 seconds: the engine's answer says the link isn't working; nothing is added.
+      if (run === reading.current) setError(String(e));
     } finally {
-      setBusy(false);
+      if (run === reading.current) setBusy(false);
     }
   };
   useEffect(() => {
@@ -292,7 +313,8 @@ function AddTorrentDialog({ state, initial, onClose }: { state: AppState; initia
   const add = async (start: boolean, queue?: string) => {
     if (!info) return;
     try {
-      const t = await api.addTorrent({ src: src.trim(), name: info.name, onlyFiles: sel.size === info.files.length ? undefined : [...sel], directory: dir || undefined, start });
+      // The pick is always sent, all files too: for a torrent already in the list it replaces the old pick (S-33).
+      const t = await api.addTorrent({ src: src.trim(), name: info.name, onlyFiles: [...sel], directory: dir || undefined, start });
       if (!start && queue) await api.setTaskQueue([t.id], queue);
       // Like files: its download window opens when "Show the download window" is on (owner, v1.9.2 #89).
       if (start && state.settings.showDownloadWindow) api.openDownloadWindow(t.id).catch(() => {});
@@ -326,7 +348,14 @@ function AddTorrentDialog({ state, initial, onClose }: { state: AppState; initia
           value={src}
           placeholder="magnet:?xt=urn:btih:…"
           contentBefore={<I.Magnet size={14} />}
-          onChange={(_, d) => setSrc(d.value)}
+          onChange={(_, d) => {
+            setSrc(d.value);
+            // another link: the old file list and name go (Next reads the new one)
+            reading.current++;
+            setInfo(null);
+            setBusy(false);
+            setError("");
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -359,6 +388,21 @@ function AddTorrentDialog({ state, initial, onClose }: { state: AppState; initia
   );
 }
 
+/** Open a finished torrent, or the download window of one that isn't (double-click, Enter). */
+function openTorrent(t: Task) {
+  if (t.status === "completed" || t.status === "seeding") api.open(t.id, false);
+  else api.openDownloadWindow(t.id).catch(() => {});
+}
+
+/** Copy magnet link (menu, Ctrl+C): a torrent's own link is a file path or web link when it came from a .torrent, so
+ *  WinDM makes the magnet links (fix 25). */
+function copyMagnets(tasks: Task[]) {
+  api
+    .torrentMagnets(tasks.map((t) => t.id))
+    .then((links) => writeText(links.join("\n")))
+    .catch((e) => notify.error("Couldn't copy", String(e)));
+}
+
 /** Right-click menu (Figma 175016-7805): Show in folder | Stop / Start | Copy magnet link | Delete…. */
 function TorrentMenu({ task, tasks, x, y, onDelete, onClose }: { task: Task; tasks: Task[]; x: number; y: number; onDelete: (t: Task[]) => void; onClose: () => void }) {
   const many = tasks.length > 1;
@@ -389,17 +433,17 @@ function TorrentMenu({ task, tasks, x, y, onDelete, onClose }: { task: Task; tas
       )}
       {(startable.length > 0 || stoppable.length > 0) && <MenuDivider />}
       {startable.length > 0 && (
-        <MenuItem icon={<I.Play />} onClick={run(() => startable.forEach((t) => api.resume(t.id)))}>
+        <MenuItem icon={<I.Play />} secondaryContent={stoppable.length ? undefined : "Space"} onClick={run(() => startable.forEach((t) => api.resume(t.id)))}>
           {startable.every((t) => t.status === "completed") ? "Start seeding" : "Start"}
         </MenuItem>
       )}
       {stoppable.length > 0 && (
-        <MenuItem icon={<I.Pause />} onClick={run(() => stoppable.forEach((t) => api.pause(t.id)))}>
+        <MenuItem icon={<I.Pause />} secondaryContent="Space" onClick={run(() => stoppable.forEach((t) => api.pause(t.id)))}>
           {stoppable.every((t) => t.status === "seeding") ? "Stop seeding" : "Stop"}
         </MenuItem>
       )}
       <MenuDivider />
-      <MenuItem icon={<I.Copy />} secondaryContent="Ctrl+C" onClick={run(() => writeText(tasks.map((t) => t.url).join("\n")))}>
+      <MenuItem icon={<I.Copy />} secondaryContent="Ctrl+C" onClick={run(() => copyMagnets(tasks))}>
         {many ? "Copy magnet links" : "Copy magnet link"}
       </MenuItem>
       <MenuDivider />

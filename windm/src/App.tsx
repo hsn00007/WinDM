@@ -14,9 +14,9 @@ import {
   Tooltip,
   useId,
 } from "@fluentui/react-components";
-import { ask, closeToast, notify, Toaster, updateToast } from "./ui/Toast";
+import { ask, closeToast, notify, Toaster, toastJustClosed, updateToast, useLinkNoteToast, type LinkNote } from "./ui/Toast";
 import { ThemeButton } from "./ui/ThemeButton";
-import { api, AppState, formatBytes, hostOf, listenMainTasks, isPlaylist, isSpotify, isUrl, isWrappedLink, LinkRoute, normalizeUrl, routeLink, sureRoute, Queue, SavedGif, SavedSite, Settings, Task } from "./api";
+import { api, AppState, downloaderTasks, firstLink, formatBytes, hostOf, listenMainTasks, isPlaylist, isSpotify, isUrl, isWrappedLink, LINK_WORDS, linkKind, LinkRoute, normalizeUrl, pasteOneLink, routeLink, sureRoute, Queue, SavedGif, SavedSite, Settings, Task } from "./api";
 import { accentVars, applyRootTheme, applyText, buildTheme, captionCloseHover, Mode as ThemeMode, resolveTheme, themeVars, winui } from "./theme";
 import { SettingsPopup as SettingsPopupInner } from "./settings";
 import { UpdateWindow } from "./appupdate";
@@ -27,18 +27,20 @@ import { useFolded, useNarrower } from "./page";
 import { SpeedPanel } from "./speedpanel";
 import type { SvgGrab } from "./svggrabber";
 import { HandedLinks } from "./grabber";
+import { batchDone, dropGone, taskFinished } from "./grabbatch";
 import { SiteGrabber } from "./sitegrabber";
 import { SchedulerPopup } from "./scheduler";
 import { TorrentsPage } from "./torrents";
 import { startSpeedSampler } from "./speedstore";
 import { taskStore, useLiveNumber } from "./taskstore";
 
-import { DownloaderLists, Mode, progressOf, TorrentLists } from "./home";
+import { DownloaderLists, Mode, progressOf, ProgressLine, TorrentLists } from "./home";
 import { FileIcon } from "./fileicon";
 import { revealRow, type SearchGroup } from "./search";
 import { DownloaderHome } from "./downloader";
+import { WelcomeCard } from "./welcome";
 import { Brand, Section, Sidebar, SidebarButton, SoundButton } from "./sidebar";
-import { cue, startSound } from "./sound";
+import { startSound } from "./sound";
 import { useTitleButtons } from "./titlebar";
 import { keysOf, pressed, useShortcuts } from "./shortcuts";
 import { Keys } from "./ui/Keys";
@@ -51,6 +53,7 @@ import { winuiStyleHooks } from "./controls";
 import { ErrorLogPage, errorText, useErrorLog } from "./errorlog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { motion, MotionConfig } from "motion/react";
+import { clearWindowKeys } from "./startfooter";
 
 // The speed box reads the speeds from the task store, so a running download re-renders only it (M6 part 2).
 const downSpeed = (ts: Task[]) => ts.filter((t) => t.status === "downloading").reduce((a, t) => a + t.speed, 0);
@@ -167,15 +170,22 @@ function shortError(place: string, message: string) {
 export function App() {
   // Cuelume interface sounds (motion test build, sound.ts).
   useEffect(() => startSound(), []);
+  // Old start windows' keys go once WinDM starts (S-11).
+  useEffect(() => clearWindowKeys(), []);
   // Settings › Appearance can hide the title bar's sound and theme buttons (owner, 2026-11-28 late).
   const titleButtons = useTitleButtons();
   const s = useStyles();
   const [titleSlot, setTitleSlot] = useState<HTMLDivElement | null>(null);
   const [state, setState] = useState<AppState | null>(null);
+  // Item 1: downloads of a Site grabber batch removed before they ended don't hold its pop-up back.
+  useEffect(() => {
+    if (state) dropGone(new Set(state.tasks.map((t) => t.id))).forEach(batchDone);
+  }, [state?.tasks]);
   // Background errors (downloads, video, torrents, browser) show one toast; all errors go to the Error log.
-  const [errors, setErrors] = useErrorLog((e, toast) => {
+  const [errors, setErrors] = useErrorLog((e, toast, own) => {
     if (!toast) return;
-    const title = e.area === "Downloader" || e.area === "Video" || e.area === "Music" ? "Download failed" : `${e.area} error`;
+    // S-15: some errors bring a title of their own ("Couldn't unpack <file>").
+    const title = own ?? (e.area === "Downloader" || e.area === "Video" || e.area === "Music" ? "Download failed" : `${e.area} error`);
     // Animate UI toast (ui/Toast), with the error icon; the Error log keeps the details and Copy.
     // One short line, no links (owner, FEEDBACK #162 / #163): the full message stays in the Error log.
     notify.error(title, shortError(e.place, e.message), { label: "Error log", onClick: () => setShowErrors(true) });
@@ -186,6 +196,9 @@ export function App() {
   const nav = navStack.list[navStack.i];
   const [showErrors, setShowErrors] = useState(false);
   const [link, setLink] = useState("");
+  // The owner's link rule (2026-12-27): a link that belongs to another page (or isn't a link) is said under the box,
+  // with a button to the right page that carries the link; S-3's "one link at a time" too. Never in the Error log.
+  const [linkNote, setLinkNote] = useState<LinkNote>(null);
   const go = useCallback((n: Partial<Nav>) => {
     setShowErrors(false);
     setNavStack((st) => {
@@ -228,6 +241,12 @@ export function App() {
   const [linkRowEl, setLinkRowEl] = useState<HTMLDivElement | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
   const linkFold = useFolded(linkRowEl, LINK_MIN, linkOpen);
+  // A refused link is said in a pop-up at the bottom (owner, 2026-12-28), and the box keeps the focus (it was lost, so
+  // Ctrl+A then picked every row of the table).
+  useLinkNoteToast(linkNote, setLinkNote, () => {
+    setLinkOpen(true);
+    setTimeout(() => document.querySelector<HTMLInputElement>('input[placeholder^="Paste"]')?.focus(), 0);
+  });
   // The Site grabber's page link field folds the same way (grabber.tsx); while it's open it covers the title bar.
   const [siteCover, setSiteCover] = useState(false);
   useEffect(() => {
@@ -271,6 +290,11 @@ export function App() {
   const [dlFilter, setDlFilter] = useState("all");
   /** The queue the Scheduler opens on (More → Queue settings…). */
   const [schedulerQueue, setSchedulerQueue] = useState<string | undefined>(undefined);
+  // The sidebar's "+ New queue" (S-28); cleared whenever the Scheduler isn't open, however it was closed.
+  const [schedulerNew, setSchedulerNew] = useState(false);
+  useEffect(() => {
+    if (popup !== "scheduler") setSchedulerNew(false);
+  }, [popup]);
   const [tFilter, setTFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [shownCount, setShownCount] = useState<number | null>(null);
@@ -315,6 +339,8 @@ export function App() {
   };
   const [handed, setHanded] = useState<HandedLinks | null>(null);
   const [grabAuto, setGrabAuto] = useState<{ url: string; nonce: number } | null>(null);
+  // Ctrl+V on the Site grabber page fills its own page link field (1.03).
+  const [sitePaste, setSitePaste] = useState<{ url: string; nonce: number; more?: boolean } | null>(null);
   const [svgGrab, setSvgGrab] = useState<SvgGrab | null>(null);
   useEffect(() => {
     api.lastSvgs().then((g) => g && setSvgGrab(g)).catch(() => {});
@@ -326,25 +352,43 @@ export function App() {
   const tasksRef = useRef<Task[]>([]);
   useEffect(() => startSpeedSampler(taskStore.get), []);
 
-  const refresh = useCallback(
-    () =>
-      api.getState().then((s) => {
-        taskStore.set(s.tasks);
-        setState(s);
-      }),
-    [],
-  );
+  // Counts "queues" messages: a reload's answer can be older than one that came while it was on its way (fix 22: a
+  // finished queue showed Running again, Start now stayed grey).
+  const queuesSeen = useRef(0);
+  const refresh = useCallback(() => {
+    const seen = queuesSeen.current;
+    return api.getState().then((s) => {
+      taskStore.set(s.tasks);
+      setState((old) => (old && queuesSeen.current !== seen ? { ...s, queues: old.queues } : s));
+    });
+  }, []);
 
   useEffect(() => {
     refresh();
+    // Row 19: a repeating queue that was running when WinDM closed started again by itself: say so once.
+    const sayResumed = () =>
+      api
+        .takeResumedQueues()
+        .then((names) => names.forEach((n) => notify.info(`Queue "${n}" started again`)))
+        .catch(() => {});
+    sayResumed();
     const subs = [
+      listen("queues-resumed", sayResumed),
       // The extension's "Download video" button / right-click: open the video window.
       listen<string>("open-video", (e) => openVideo(normalizeUrl(e.payload))),
-      listen<Queue[]>("queues", (e) => setState((st) => (st ? { ...st, queues: e.payload } : st))),
+      listen<Queue[]>("queues", (e) => {
+        queuesSeen.current++;
+        setState((st) => (st ? { ...st, queues: e.payload } : st));
+      }),
       // A queue or a download finished and WinDM will close / sleep / shut down: show a countdown with Cancel.
       listen<{ title: string; action: string; seconds: number }>("pending-action", (e) =>
         setPending({ title: e.payload.title, action: e.payload.action, until: Date.now() + e.payload.seconds * 1000 }),
       ),
+      // A new or resumed download cancelled that countdown (owner's decision for fix 1): say so in a short message.
+      listen<string>("pending-action-cancelled", (e) => {
+        setPending(null);
+        notify.onTop("info", "Countdown cancelled", e.payload);
+      }),
       listen<SvgGrab>("open-svgs", (e) => {
         setSvgGrab(e.payload);
         setPopup(null);
@@ -372,13 +416,17 @@ export function App() {
       listen<string>("open-torrent", (e) => openTorrent(e.payload)),
       // Add download (its own window) started a download with the download window turned off.
       listen<string>("windm-added", (e) => notify.success("Added to Downloads", e.payload)),
+      // NEXT_CHANGES 22: the video downloaded, but YouTube has no English captions for it (owner: a bottom warning pop-up).
+      listen<string>("transcript-missing", (e) => notify.warning("This video has no English transcript", e.payload)),
+      // Settings › If a file already exists: Skip the download (6.15): the window closed, or the browser's download
+      // was taken, without a question; the words WinDM already gives the add-on for it.
+      listen<string>("windm-skipped", (e) => notify.info("Skipped: the file is already there", e.payload)),
+      // 5.17: several files at once (a page's files, SVGs, a playlist) that are all already there.
+      listen<number>("windm-skipped-many", (e) => notify.info("Skipped: the files are already there", `${e.payload} files`)),
       listen<Task>("task-finished", (e) => {
-        const t = e.payload;
-        // Cuelume (motion test build): one cue when a download ends.
-        if (t.status === "completed") cue("success");
-        else if (t.status === "failed") cue("error");
-        // failures show the error toast (errors.rs → error-logged)
-        if (t.status === "completed") notify.success("Download complete", t.fileName, { label: "Open", onClick: () => api.open(t.id, false).catch(() => {}) });
+        // Item 1: one pop-up and one sound per download, and only one of each for a Site grabber batch ("Download
+        // all"); failures show the error toast (errors.rs → error-logged). All in grabbatch.ts.
+        taskFinished(e.payload);
         refresh();
       }),
     ];
@@ -420,6 +468,25 @@ export function App() {
     setState((old) => (old ? { ...old, settings: st } : old));
     api.setSettings(st);
   }, []);
+  // Q-9: the welcome card of a new install. Decided once when the state first arrives; when it's done (a browser
+  // connected and the tools ready) it is saved but stays up until the first download or the next start; "Don't show
+  // this again" takes it away at once.
+  const [welcomeOn, setWelcomeOn] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (state && welcomeOn === null) setWelcomeOn(state.settings.welcomeDone === false);
+  }, [state, welcomeOn]);
+  const welcomeSaved = useCallback(() => {
+    setState((old) => {
+      if (!old || old.settings.welcomeDone) return old;
+      const settings = { ...old.settings, welcomeDone: true };
+      api.setSettings(settings);
+      return { ...old, settings };
+    });
+  }, []);
+  const welcomeHide = useCallback(() => {
+    welcomeSaved();
+    setWelcomeOn(false);
+  }, [welcomeSaved]);
   // Built-in themes or the owner's Custom one (Appearance page): one rule for every window (theme.ts resolveTheme).
   const resolved = resolveTheme(settings, systemDark, state?.accent ?? null);
   const themeMode: ThemeMode = resolved.mode;
@@ -538,6 +605,40 @@ export function App() {
     if (pendingText) updateToast("pending-action", pendingText);
   }, [pendingText]);
 
+  /** The Downloader / Torrents box's Enter and Download / Add (the owner's link rule): each page takes only its own
+   *  links (links.rs `Route`). What the engine can't tell keeps what the box did before. */
+  const submitBox = async (text: string) => {
+    const url = normalizeUrl(text);
+    const torrents = nav.section === "torrents";
+    const done = () => {
+      setLink("");
+      setLinkOpen(false);
+      setLinkNote(null);
+    };
+    const toSite = () => {
+      done();
+      go({ section: "site", site: "links" });
+      setGrabAuto({ url, nonce: Date.now() });
+    };
+    // A magnet or .torrent name on Torrents needs no question (a .torrent file's path too).
+    if (torrents && linkKind(url) === "torrent") return done(), openTorrent(url);
+    const r = await api.linkRoute(url);
+    if (torrents) {
+      if (r.route === "site") return setLinkNote({ text: LINK_WORDS.pageNotATorrent, label: "Open in Site grabber", run: toSite });
+      // Only when the link's own text says it's a file or a video: a .torrent can come as application/octet-stream.
+      if ((r.route === "file" || r.route === "video") && r.byName) {
+        const route = r.route;
+        return setLinkNote({ text: LINK_WORDS.fileNotATorrent, label: "Open in Downloader", run: () => (done(), switchSection("downloader"), startLink(url, route)) });
+      }
+      return done(), openTorrent(url);
+    }
+    if (!r.link) return setLinkNote({ text: LINK_WORDS.notALink });
+    if (r.route === "site") return setLinkNote({ text: LINK_WORDS.webPage, label: "Open in Site grabber", run: toSite });
+    if (r.route === "torrent") return setLinkNote({ text: LINK_WORDS.torrent, label: "Open in Torrents", run: () => (done(), openTorrent(url)) });
+    done();
+    startLink(url, r.route ?? "file");
+  };
+
   function openTorrent(src: string) {
     setPopup(null);
     go({ section: "torrents" });
@@ -555,7 +656,8 @@ export function App() {
     const hit = (id: Parameters<typeof pressed>[0], run: () => void) => pressed(id, e) && (e.preventDefault(), run(), true);
     const field = (start: string) => (document.querySelector(`input[placeholder^="${start}"]`) as HTMLInputElement | null)?.focus();
     hit("add", () => openAdd("")) ||
-      hit("search", () => field("Search")) ||
+      // The search box is in the side bar: a hidden side bar opens first, as with its button (1.02).
+      hit("search", () => (showSidebar ? field("Search") : (toggleSidebar(), setTimeout(() => field("Search"), 50)))) ||
       hit("settings", () => setPopup("settings")) ||
       hit("downloader", () => switchSection("downloader")) ||
       hit("torrents", () => switchSection("torrents")) ||
@@ -564,8 +666,15 @@ export function App() {
         readText()
           .then((t) => {
             if (!t?.trim()) return;
+            // On the Error log the link box is hidden: the page behind it comes back with the link in its box, as a list
+            // picked there shows that list (7.04: it went into the hidden Downloader box).
+            setShowErrors(false);
+            // S-3: several links copied together: the first one only, and a word that the others were left out.
+            const one = firstLink(t);
+            if (nav.section === "site" && nav.site === "links") return setSitePaste({ url: one.link, nonce: Date.now(), more: one.more });
             setLinkOpen(true);
-            setLink(t.trim());
+            setLink(one.link);
+            setLinkNote(one.more ? { text: LINK_WORDS.oneLink } : null);
             setTimeout(() => field("Paste"), 50);
           })
           .catch(() => {}),
@@ -573,18 +682,30 @@ export function App() {
   });
   // Esc closes Settings / Scheduler wherever the focus is (owner, 2026-11-28 late: opened with Ctrl+, the focus wasn't
   // inside, so Esc did nothing). An open drop-down or menu inside closes first; editing a shortcut catches Esc itself.
+  // This is the only Esc that closes them (6.05): the dimmed layer's own Esc also closed them when a drop-down or the
+  // time picker had already taken that Esc (it marks it defaultPrevented), as their pop-ups sit inside it.
   useEffect(() => {
     if (!popup) return;
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="menu"], [role="listbox"]')) return;
+      // 6.02: typed text is saved when its field is left (download folder, proxy address, browser name, file types):
+      // leave it first, as a click on X does, so Esc doesn't lose it.
+      (document.activeElement as HTMLElement | null)?.blur?.();
       setPopup(null);
     };
     window.addEventListener("keydown", esc);
     return () => window.removeEventListener("keydown", esc);
   }, [popup]);
+  // A link box's message belongs to its page: another page (or the Error log) drops it.
+  useEffect(() => setLinkNote(null), [nav.section, showErrors]);
+  // T-6 (owner, 2026-12-29): Site grabber always opens Grab a new page, empty (it kept the last saved site / grab).
+  const [freshGrab, setFreshGrab] = useState(0);
   const switchSection = (sec: Section) => {
     setQuery("");
-    go({ section: sec });
+    if (sec === "site") {
+      go({ section: sec, site: "links" });
+      setFreshGrab(Date.now());
+    } else go({ section: sec });
     setPeek(false);
   };
 
@@ -603,14 +724,17 @@ export function App() {
     applyText(settings?.fontFamily, settings?.uiSize);
   }, [settings?.fontFamily, settings?.uiSize]);
 
-  const tasks = state?.tasks ?? [];
-  tasksRef.current = tasks;
+  const allTasks = state?.tasks ?? [];
+  tasksRef.current = allTasks;
+  // T-3 (owner, 2026-12-27 and 2026-12-29): nothing from the Site grabber on the Downloader page (list, counts, status
+  // filters, search, "Started again"); those files show on the Site grabber page.
+  const tasks = useMemo(() => downloaderTasks(allTasks), [allTasks]);
 
   // A failed download that is tried again jumps to Downloading without a sign: say so (FEEDBACK #165).
   const lastStatus = useRef(new Map<string, Task["status"]>());
   useEffect(() => {
     const before = lastStatus.current;
-    const again = state?.tasks.filter((t) => t.kind !== "torrent" && before.get(t.id) === "failed" && (t.status === "queued" || t.status === "downloading")) ?? [];
+    const again = state?.tasks.filter((t) => t.kind !== "torrent" && !t.grabber && before.get(t.id) === "failed" && (t.status === "queued" || t.status === "downloading")) ?? [];
     lastStatus.current = new Map((state?.tasks ?? []).map((t) => [t.id, t.status]));
     if (!again.length) return;
     const show = () => {
@@ -643,7 +767,7 @@ export function App() {
   // when a search starts.
   const ql = query.trim().toLowerCase();
   const has = (x: string) => x.toLowerCase().includes(ql);
-  const taskItem = (t: Task) => ({ key: t.id, name: t.fileName, sub: progressOf(t).label + (t.total ? ` · ${formatBytes(t.total)}` : ""), icon: <FileIcon task={t} size={16} /> });
+  const taskItem = (t: Task) => ({ key: t.id, name: t.fileName, sub: <ProgressLine task={t} />, icon: <FileIcon task={t} size={16} /> });
   const searchGroups: SearchGroup[] = !ql
     ? []
     : [
@@ -679,7 +803,10 @@ export function App() {
         queues={state?.queues ?? []}
         value={dlFilter}
         onSelect={(v) => {
-          if (v === "new-queue") setPopup("scheduler");
+          if (v === "new-queue") {
+            setSchedulerNew(true);
+            setPopup("scheduler");
+          }
           else {
             setDlFilter(v);
             setShowErrors(false); // a list picked while the Error log is open shows that list (owner, v1.9.5 test #3)
@@ -703,11 +830,16 @@ export function App() {
         query={query}
         onSelect={(v) => {
           go({ site: v });
+          if (v === "links") setFreshGrab(Date.now()); // T-6
           closeSide();
         }}
       />
     );
 
+  // With Settings or the Scheduler open (the dimmed layer covers the window, so nothing behind can be clicked), Tab
+  // stays in it: the side bar and the page behind are inert, as Animate UI's dialogs keep the focus inside (7.08, 8.06:
+  // Tab walked through the main window behind, and Enter there hid the info panel).
+  const behindPopup = (popup && !!state) || undefined;
   return (
     <FluentProvider theme={theme} customStyleHooks_unstable={winuiStyleHooks} style={{ ...vars, background, height: "100vh" }}>
       <MotionConfig reducedMotion="user">
@@ -716,7 +848,7 @@ export function App() {
       <QueueConfirm />
       <div className={s.shell} style={{ gridTemplateColumns: showSidebar && !narrow ? "240px 1fr" : "1fr" }}>
         {showSidebar && (
-          <div className={mergeClasses(s.sideWrap, narrow && s.sideOverlay)}>
+          <div className={mergeClasses(s.sideWrap, narrow && s.sideOverlay)} inert={behindPopup}>
             <Sidebar
               top={
                 <>
@@ -753,7 +885,7 @@ export function App() {
             </Sidebar>
           </div>
         )}
-        <div className={s.mainCol} onClick={() => narrow && peek && setPeek(false)}>
+        <div className={s.mainCol} inert={behindPopup} onClick={() => narrow && peek && setPeek(false)}>
           <div className={s.titleBar} data-tauri-drag-region>
             {!showSidebar && !covering && (
               <div className={s.titleLeft} data-tauri-drag-region>
@@ -801,29 +933,32 @@ export function App() {
                   contentBefore={nav.section === "torrents" ? <I.Magnet size={14} /> : <I.Link />}
                   // A small hint of the shortcut while the field is empty (owner, 2026-11-28 late: minimal).
                   contentAfter={link ? undefined : <Keys keys={keysOf("paste")} hint />}
-                  onChange={(_, d) => setLink(d.value)}
+                  onPaste={(e) => pasteOneLink(e, setLink) && setLinkNote({ text: LINK_WORDS.oneLink })}
+                  onChange={(_, d) => {
+                    setLink(d.value);
+                    setLinkNote(null);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && link.trim()) {
                       // FEEDBACK #31: the same Enter would otherwise reach the window that opens and close it again.
                       e.preventDefault();
                       e.stopPropagation();
-                      nav.section === "torrents" ? openTorrent(link.trim()) : startLink(link.trim());
-                      setLink("");
-                      setLinkOpen(false);
-                    } else if (e.key === "Escape" && linkOpen) {
-                      e.preventDefault();
-                      setLinkOpen(false);
+                      submitBox(link.trim());
+                    } else if (e.key === "Escape") {
+                      if (linkOpen) {
+                        e.preventDefault();
+                        setLinkOpen(false);
+                      }
+                      // Esc also leaves the box (the text stays), so the shortcuts and list keys work again (7.04: after
+                      // Ctrl+V only a click got out of it).
+                      (e.currentTarget as HTMLElement).blur();
                     }
                   }}
                 />
                 {(!tiny || covering) && (
                   <V2Button
                     disabled={!link.trim()}
-                    onClick={() => {
-                      nav.section === "torrents" ? openTorrent(link.trim()) : startLink(link.trim());
-                      setLink("");
-                      setLinkOpen(false);
-                    }}
+                    onClick={() => submitBox(link.trim())}
                   >
                     {nav.section === "torrents" ? "Add" : "Download"}
                   </V2Button>
@@ -872,12 +1007,15 @@ export function App() {
                 view={nav.site}
                 titleSlot={(nav.site === "links" || nav.site === "svgs") && !showErrors ? titleSlot : null}
                 onCover={setSiteCover}
+                fresh={freshGrab}
                 state={state}
                 handed={handed}
                 auto={grabAuto}
+                paste={sitePaste}
                 svgGrab={svgGrab}
-                query={query}
                 onOpenSite={(site) => go({ site })}
+                onOpenDownloader={(url, route) => (switchSection("downloader"), startLink(url, route))}
+                onOpenTorrent={openTorrent}
                 onSvgs={(g) => {
                   setSvgGrab(g);
                   go({ site: "svgs" });
@@ -887,7 +1025,8 @@ export function App() {
                   go({ site: "links" });
                 }}
                 onBack={() => (canBack ? setNavStack((st) => ({ ...st, i: Math.max(0, st.i - 1) })) : go({ site: "links" }))}
-                onStarted={(id) => (state.settings.showDownloadWindow ? setWindowId(id) : notify.success("Added to Downloads", state.tasks.find((t) => t.id === id)?.fileName))}
+                // T-3: one file's "1 file downloading · See it in the Site grabber" already said it; no "Added to Downloads".
+                onStarted={(id) => state.settings.showDownloadWindow && setWindowId(id)}
               />
             ) : mode === "downloader" ? (
               <DownloaderHome
@@ -904,6 +1043,7 @@ export function App() {
                   setPopup("scheduler");
                 }}
                 onQueueDeleted={() => setDlFilter("all")}
+                welcome={welcomeOn ? <WelcomeCard tools={state.tools} onReady={welcomeSaved} onHide={welcomeHide} /> : undefined}
               />
             ) : (
               <TorrentsPage state={state} prefill={prefill} onPrefillUsed={() => setPrefill(null)} filter={tFilter} query={query} showPanel={panels.torrents} openSettings={() => openSettings()} onCount={setShownCount} />
@@ -914,14 +1054,14 @@ export function App() {
           <div
             className={s.dim}
             onClick={(e) => {
-              if (e.target === e.currentTarget) setPopup(null);
+              // Fix 6.08: not a click meant for a toast that has just slid away (ui/Toast.tsx).
+              if (e.target === e.currentTarget && !toastJustClosed()) setPopup(null);
             }}
-            onKeyDown={(e) => e.key === "Escape" && setPopup(null)}
           >
             {popup === "settings" ? (
               <SettingsPopup state={settingsState ?? state} refresh={refresh} initialPage={settingsPage} onClose={closeSettings} save={saveSettings} />
             ) : (
-              <SchedulerPopup state={state} refresh={refresh} initialQueue={schedulerQueue} onClose={() => {
+              <SchedulerPopup state={state} refresh={refresh} initialQueue={schedulerQueue} startNew={schedulerNew} onClose={() => {
                 setPopup(null);
                 setSchedulerQueue(undefined);
               }} />

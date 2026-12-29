@@ -11,14 +11,33 @@ export function areaOf(cmd: string) {
   return "Downloader";
 }
 
+/** Answers to what was typed, shown in that window (Rename; the proxy login, 6.13; refused links): not errors, so not
+ *  in the Error log (fix 2.07). A-3: the engine's own list (commands/tasks.rs `TYPED_ANSWERS`), see `loadEngineWords`. */
+const TYPED_ANSWERS = new Set<string>();
+
+/** A-3 (owner, 2026-12-27 evening: "the screen asks the engine", one place per rule): the engine's words the screen
+ *  compares with or shows itself, loaded once before the first screen (main.tsx). */
+export async function loadEngineWords() {
+  const w = await tauriInvoke<{ notALink: string; webPage: string; torrent: string; missingFolder: string; typedAnswers: string[] }>("engine_words");
+  LINK_WORDS.notALink = w.notALink;
+  LINK_WORDS.webPage = w.webPage;
+  LINK_WORDS.torrent = w.torrent;
+  LINK_WORDS.missingFolder = w.missingFolder;
+  for (const a of w.typedAnswers) TYPED_ANSWERS.add(a);
+}
+
 /** Every command goes through here: a failure is added to the Error log (no toast: the screen that called it shows
  * it), then rejected to the caller as before. */
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return await tauriInvoke<T>(cmd, args);
   } catch (e) {
-    if (cmd !== "log_error") {
-      const place = String(args?.url ?? args?.name ?? args?.path ?? args?.id ?? cmd);
+    if (cmd !== "log_error" && !TYPED_ANSWERS.has(String(e))) {
+      // A download is named by its file name, not its internal id (fix 2.07).
+      const task = typeof args?.id === "string" ? taskStore.get().find((t) => t.id === args.id) : undefined;
+      // A queue's setting is named by the queue, a setting by "Settings" (7.14: "Downloader · put_queue").
+      const setting = (args?.queue as { name?: string } | undefined)?.name ?? (cmd === "set_settings" ? "Settings" : undefined);
+      const place = String(args?.url ?? args?.name ?? args?.src ?? args?.path ?? task?.fileName ?? setting ?? args?.id ?? cmd);
       tauriInvoke("log_error", { area: areaOf(cmd), place, message: String(e) }).catch(() => {});
     }
     // A message's first line is for the screen; lines under it are technical detail for the Error log only (#162).
@@ -79,7 +98,12 @@ export interface Task {
   checksum: string | null;
   /** What happened after it finished (checksum, extraction). */
   post: string | null;
+  /** T-3: a Site grabber file (Download all / picked): never on the Downloader page. */
+  grabber?: boolean;
 }
+
+/** T-3: what the Downloader page lists and counts: every download except the Site grabber's files. */
+export const downloaderTasks = (tasks: Task[]) => tasks.filter((t) => !t.grabber);
 
 /** Extra choices from the Download video window. */
 export interface VideoExtras {
@@ -95,6 +119,8 @@ export interface VideoExtras {
   song?: { id: string; title: string; artists: string; album?: string; track?: number; cover?: string };
   /** The file name without extension WinDM gives it (File already exists answered), and Overwrite. */
   name?: string;
+  /** NEXT_CHANGES 22: also save the English transcript as "<video name>.txt". */
+  transcript?: boolean;
   overwrite?: boolean;
 }
 
@@ -157,6 +183,8 @@ export interface Existing {
   name: string;
   folder: string;
   renamed: string;
+  /** The file's type (engine `category_of`), for its icon (fix 3.13). */
+  category?: string;
 }
 
 export interface Segments {
@@ -169,7 +197,8 @@ export interface Segments {
 
 export interface TaskOptions {
   speedLimitKbps: number;
-  rememberForSite: boolean;
+  /** Left out = not touched: the site's remembered limit stays (fix 18). */
+  rememberForSite?: boolean;
   openWhenDone: boolean;
   revealWhenDone: boolean;
   shutdownWhenDone: boolean;
@@ -271,6 +300,8 @@ export interface Settings {
   musicFormat: "mp3" | "m4a" | "opus";
   playlistFolder: boolean;
   coverTags: boolean;
+  /** NEXT_CHANGES 22: "Also download the transcript", remembered for the next video. */
+  videoTranscript?: boolean;
   /** Browser (kept in WinDM, copied by the add-on): send browser downloads here, video button, sites to skip. */
   browserTakeover: boolean;
   videoButton: boolean;
@@ -299,6 +330,8 @@ export interface Settings {
   toolsAutoUpdate: boolean;
   /** About › Update automatically (default on): new WinDM versions download in the background. */
   appAutoUpdate: boolean;
+  /** Q-9: the welcome card on the empty Downloader page was finished or dismissed (off only on a new install). */
+  welcomeDone?: boolean;
   ytdlpUpdated: string;
 }
 
@@ -307,6 +340,8 @@ export interface ToolsStatus {
   ffmpeg: boolean;
   deno: boolean;
   folder: string;
+  /** The day the yt-dlp program in use was written (fetched or updated), "YYYY-MM-DD" (S-21). */
+  ytDlpDate?: string | null;
 }
 
 /** Settings › Video tools › Check tools: one tool's version, or why it doesn't start. */
@@ -357,6 +392,16 @@ export interface LinkInfo {
   category: string;
 }
 
+/** Where a saved site's page keeps the files taken off its list (sitegrabber.tsx). */
+export const HIDDEN_SITE_FILES = "windm-hidden-site-files";
+const hiddenSiteFiles = (): unknown[] => {
+  try {
+    return JSON.parse(localStorage.getItem(HIDDEN_SITE_FILES) ?? "[]");
+  } catch {
+    return [];
+  }
+};
+
 export const api = {
   errorLog: () => invoke<ErrorEntry[]>("error_log"),
   clearErrors: (solved: boolean) => invoke("clear_errors", { solved }),
@@ -392,7 +437,7 @@ export const api = {
   openAddWindow: (url: string) => invoke("open_add_window", { url }),
   /** The file a new download would replace (File already exists), or null when the name is free. */
   /** `except`: the download this window already started in the background (its own file doesn't count). */
-  fileExists: (url: string, fileName?: string, directory?: string, except?: string) => invoke<Existing | null>("file_exists", { url, fileName, directory, except }),
+  fileExists: (url: string, fileName?: string, directory?: string, except?: string, nth?: number) => invoke<Existing | null>("file_exists", { url, fileName, directory, except, nth }),
   answerExists: (id: string, choice: string) => invoke("answer_exists", { id, choice }),
   videoTarget: (url: string, quality: string, directory?: string, extras?: VideoExtras, except?: string) => invoke<VideoTarget | null>("video_target", { url, quality, directory, extras, except }),
   /** Opens a web link in the default browser (only http / https). */
@@ -413,19 +458,27 @@ export const api = {
   savePage: (url: string, format: "html" | "pdf" | "png") => invoke<string>("save_page", { url, format }),
   copyFiles: (paths: string[]) => invoke("copy_files", { paths }),
   copyFilesTo: (paths: string[], dir: string) => invoke<number>("copy_files_to", { paths, dir }),
-  /** `onExists`: what to do with a name already in the folder ("rename" = "name (1)", the default). */
-  saveFiles: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string, files: { name: string; data: string; base64: boolean }[], onExists?: "rename" | "overwrite" | "skip") =>
-    invoke<string>("save_files", { kind, site, files, onExists }),
+  /** `onExists`: what to do with a name already in the folder ("rename" = "name (1)", the default). Answers the folder
+   * and the names the files really got (5.06). */
+  /** `page` (T-4): the page's address or a page folder's name: that page's own folder. */
+  saveFiles: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string, files: { name: string; data: string; base64: boolean }[], onExists?: "rename" | "overwrite" | "skip", page?: string) =>
+    invoke<{ folder: string; names: string[] }>("save_files", { kind, site, files, onExists, page }),
   /** Which of these names are already in that folder (File already exists for saved files). */
-  existingNames: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string, names: string[]) => invoke<Existing[]>("existing_names", { kind, site, names }),
-  grabFolder: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string) => invoke<string>("grab_folder", { kind, site }),
-  openFolder: (path: string) => invoke("open_folder", { path }),
+  existingNames: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string, names: string[], page?: string) => invoke<Existing[]>("existing_names", { kind, site, names, page }),
+  grabFolder: (kind: "SVG Grabber" | "Link Grabber" | "GIFs" | "GIFs & Stickers", site: string, page?: string) => invoke<string>("grab_folder", { kind, site, page }),
+  /** Open folder / Show in folder: a file is shown selected in its folder, a folder opens. */
+  openFolder: (path: string) => invoke("open_folder", { path, reveal: true }),
   listGifs: () => invoke<SavedGif[]>("list_gifs"),
   readMedia: (path: string) => invoke<string>("read_media", { path }),
   confirmDownload: (id: string, taskId: string | null, started: boolean) => invoke("confirm_download", { id, taskId, started }),
   /** FEEDBACK #2: answer a Download file / video window whose download already started in the background. */
+  prestartedTask: (id: string) => invoke<Task | null>("prestarted_task", { id }),
+  /** NEXT_CHANGES 22: "Also download the transcript" for a video that started early (hidden). */
+  setTaskTranscript: (id: string, on: boolean) => invoke("set_task_transcript", { id, on }),
   answerPrestarted: (id: string, action: "start" | "later" | "cancel", o: { fileName?: string; directory?: string; queue?: string } = {}) => invoke<Task>("answer_prestarted", { id, action, ...o }),
   grabPage: (url: string, depth: number) => invoke<GrabResult>("grab_page", { url, depth }),
+  /** 5.08: the running grab ends and answers with the files found so far (`stopped`). */
+  stopGrab: () => invoke<void>("stop_grab"),
   describeLinks: (urls: string[]) => invoke<GrabbedLink[]>("describe_links", { urls }),
   installTools: (force: boolean) => invoke<ToolsStatus>("install_tools", { force }),
   checkTools: () => invoke<ToolCheck[]>("check_tools"),
@@ -436,18 +489,25 @@ export const api = {
   appUpdateInstall: () => invoke("app_update_install"),
   torrentInspect: (src: string) => invoke<TorrentInfo>("torrent_inspect", { src }),
   addTorrent: (a: { src: string; name?: string; onlyFiles?: number[]; directory?: string; start: boolean }) => invoke<Task>("add_torrent", a),
-  torrentFiles: (id: string) => invoke<TorrentFile[]>("torrent_files", { id }),
-  torrentDetails: (id: string) => invoke<TorrentDetails>("torrent_details", { id }),
+  /** null: the torrent is no longer in the list (just deleted, fix 4.10). */
+  torrentFiles: (id: string) => invoke<TorrentFile[] | null>("torrent_files", { id }),
+  torrentDetails: (id: string) => invoke<TorrentDetails | null>("torrent_details", { id }),
   torrentSetFiles: (id: string, files: number[]) => invoke("torrent_set_files", { id, files }),
-  linkType: (url: string) => invoke<string>("link_type", { url }),
+  /** Copy magnet link: a magnet link per torrent, also for one added from a .torrent file or web link. */
+  torrentMagnets: (ids: string[]) => invoke<string[]>("torrent_magnets", { ids }),
+  /** The owner's link rule (links.rs `Route`): which page a link belongs to; never fails. */
+  linkRoute: (url: string) => invoke<{ route: LinkRoute | null; byName: boolean; link: boolean }>("link_route", { url }).catch(() => ({ route: null, byName: false, link: true })),
+  /** A small window's "Open in Site grabber" / "Open in Torrents": the main window on that page with the link. */
+  openLinkInMain: (page: "site" | "torrents", url: string) => invoke("open_link_in_main", { page, url }),
   resolveLink: (url: string) => invoke<{ url: string; fileName: string | null }>("resolve_link", { url }),
   pageShot: (url: string) => invoke<string>("page_shot", { url }),
   grabSvgs: (url: string) => invoke<unknown>("grab_svgs", { url }),
-  savedSites: () => invoke<SavedSite[]>("saved_sites"),
+  // 5.14: the counts leave out the files taken off a site's page, as the page does.
+  savedSites: () => invoke<SavedSite[]>("saved_sites", { hidden: hiddenSiteFiles() }),
   siteFiles: (site: string) => invoke<SiteFile[]>("site_files", { site }),
   hideSite: (site: string) => invoke("hide_site", { site }),
   analyzeUrl: (url: string, confirmId?: string, fileName?: string) => invoke<LinkInfo>("analyze_url", { url, confirmId, fileName }),
-  addTask: (a: { url: string; fileName?: string; directory?: string; connections?: number; start: boolean; queue?: string; checksum?: string; confirmId?: string; overwrite?: boolean }) =>
+  addTask: (a: { url: string; fileName?: string; directory?: string; connections?: number; start: boolean; queue?: string; checksum?: string; confirmId?: string; overwrite?: boolean; grabber?: boolean }) =>
     invoke<Task>("add_task", a),
   pause: (id: string) => invoke("pause_task", { id }),
   resume: (id: string) => invoke("resume_task", { id }),
@@ -463,6 +523,12 @@ export const api = {
   /** Settings › Proxy login, kept in Windows' password store: [user name, a password is saved] (never the password). */
   proxyLogin: () => invoke<[string, boolean] | null>("proxy_login"),
   setProxyLogin: (user: string, password: string) => invoke("set_proxy_login", { user, password }),
+  /** Why WinDM can't save downloads in this folder (6.03), or null. */
+  downloadDirProblem: (path: string) => invoke<string | null>("download_dir_problem", { path }),
+  /** A-3: the engine's own proxy address check (engine/net.rs `proxy_url_problem`); "" = it can be used. */
+  proxyProblem: (url: string) => invoke<string | null>("proxy_problem", { url }).then((why) => why ?? ""),
+  /** Site grabber › Save to: why WinDM can't save the files in this folder, or null (5.13). */
+  saveToProblem: (path: string) => invoke<string | null>("save_to_problem", { path }),
   /** aria2 RPC: "Ready on port 6800", or why not, or "" (off). */
   rpcState: () => invoke<string>("rpc_state"),
   missingFiles: () => invoke<string[]>("missing_files"),
@@ -485,6 +551,8 @@ export const api = {
   setTaskQueue: (ids: string[], queue: string | null) => invoke("set_task_queue", { ids, queue }),
   moveTask: (id: string, delta: number) => invoke("move_task", { id, delta }),
   cancelQueueAction: () => invoke("cancel_queue_action"),
+  /** Repeating queues that started again by themselves after a restart (row 19), each given once. */
+  takeResumedQueues: () => invoke<string[]>("take_resumed_queues"),
   taskSegments: (id: string) => invoke<Segments | null>("task_segments", { id }),
   setTaskOptions: (id: string, options: TaskOptions) => invoke("set_task_options", { id, options }),
   /** A flyout as a window of its own at (x, y) on the screen (logical px), so it can reach past the window (#55). */
@@ -658,6 +726,8 @@ export interface SpeedStats {
   connections: number;
   freeSpace: number | null;
   downloadDir: string;
+  /** The download limit in use now (KB/s, 0 = none): the slower speed while its switch or schedule applies (S-17). */
+  limitKbps: number;
 }
 
 /** A file found by the page grabber or handed over by the browser extension. */
@@ -673,6 +743,10 @@ export interface GrabbedLink {
 export interface GrabResult {
   links: GrabbedLink[];
   pages: number;
+  /** 5.08: Stop was pressed. */
+  stopped: boolean;
+  /** 5.08: it ended at the 100-page (or 2000-file) limit with pages left. */
+  capped: boolean;
 }
 
 export interface TorrentFile {
@@ -741,8 +815,8 @@ export function linkKind(url: string): Kind {
 export type LinkRoute = "file" | "video" | "torrent" | "site";
 
 /** Where a pasted or copied link should open (owner §4): a website → Site grabber, a video site → the video
- *  window, magnet/.torrent → Torrents, a direct file → Download file. A link whose name has no file extension is
- *  asked about (content type) before deciding. */
+ *  window, magnet/.torrent → Torrents, a direct file → Download file. The engine decides (links.rs `route_by_name`,
+ *  else the server's content type); a link it can't tell about opens the Download file window. */
 export async function routeLink(url: string): Promise<LinkRoute> {
   return (await sureRoute(url)) ?? "file";
 }
@@ -750,31 +824,48 @@ export async function routeLink(url: string): Promise<LinkRoute> {
 /** routeLink, but null when it can't tell (the link didn't answer, or answered with an error). The copied-link toast
  *  only offers links it is sure will download (owner, 2026-11-29: not for web pages such as a meeting link). */
 export async function sureRoute(url: string): Promise<LinkRoute | null> {
-  // A wrapped link can hide any link (a magnet, a video page…): look at the real one. arXiv codes are PDFs.
-  if (isArxivCode(url)) return "file";
-  // A Drive file's share link is a file (its page is HTML), FEEDBACK #33.
-  if (/^https:\/\/drive\.google\.com\/(file\/d\/|open\?|uc\?)/i.test(url)) return "file";
-  if (isWrappedLink(url)) {
-    try {
-      url = (await api.resolveLink(url)).url;
-    } catch {
-      return null;
-    }
+  return (await api.linkRoute(url)).route;
+}
+
+/** The owner's link rule: words for a link that belongs to another page. The first three are the engine's (links.rs),
+ *  filled in by `loadEngineWords` (A-3). */
+export const LINK_WORDS = {
+  notALink: "",
+  webPage: "",
+  torrent: "",
+  /** Q-3: the engine's words for a download whose folder is gone (commands/tasks.rs MISSING_FOLDER). */
+  missingFolder: "",
+  notAPage: "This is a download link, not a web page.",
+  torrentNotAPage: "This is a torrent link, not a web page.",
+  pageNotATorrent: "This is a web page, not a torrent.",
+  fileNotATorrent: "This is a download link, not a torrent.",
+  oneLink: "Only one link can be added at a time.",
+};
+
+/** S-3: two or more links pasted at once: only the first is kept (`more`: others were left out). Links are split
+ *  where the pasted text has spaces or line breaks; a link inside another link's address stays one link. */
+export function firstLink(text: string): { link: string; more: boolean } {
+  const links = text.split(/\s+/).filter((t) => t && isUrl(normalizeUrl(t)));
+  return links.length > 1 ? { link: links[0], more: true } : { link: text.trim(), more: false };
+}
+
+/** S-3 in a link box: a paste of several links puts only the first in; a link pasted next to a link already in the
+ *  box is refused. Returns true when it said no (the caller shows `LINK_WORDS.oneLink`). */
+export function pasteOneLink(e: { clipboardData: DataTransfer; currentTarget: HTMLInputElement; preventDefault(): void }, set: (v: string) => void): boolean {
+  const text = e.clipboardData.getData("text");
+  const el = e.currentTarget;
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? el.value.length;
+  const rest = (el.value.slice(0, start) + el.value.slice(end)).trim();
+  const one = firstLink(text);
+  if (rest && isUrl(normalizeUrl(rest)) && text.split(/\s+/).some((t) => isUrl(t))) {
+    e.preventDefault();
+    return true;
   }
-  const kind = linkKind(url);
-  if (kind === "torrent") return "torrent";
-  if (kind === "video" || kind === "social") return "video";
-  let last = "";
-  try {
-    last = decodeURIComponent(new URL(url).pathname.split("/").pop() ?? "");
-  } catch {
-    return null;
-  }
-  if (/\.[a-z0-9]{1,5}$/i.test(last) && !/\.(html?|xhtml|php\d?|aspx?|jsp|cfm|shtml)$/i.test(last)) return "file";
-  // can't tell (null): routeLink opens the Download file window, which shows what the server says
-  const type = await api.linkType(url).catch(() => "");
-  if (!type) return null;
-  return type === "text/html" || type === "application/xhtml+xml" ? "site" : "file";
+  if (!one.more) return false;
+  e.preventDefault();
+  set(el.value.slice(0, start) + one.link + el.value.slice(end));
+  return true;
 }
 
 export function isUrl(text: string) {
@@ -798,22 +889,85 @@ export function timeLeft(t: Task) {
   return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min left`;
 }
 
-/** A folder inside `<Download folder>\WinDM` (owner, 2026-11-28), e.g. windmPath(dir, "Downloader", "Video"). */
+/** The folder separator a path already uses: "/" on Linux, "\\" on Windows. */
+export const pathSep = (dir: string) => (dir.includes("/") && !dir.includes("\\") ? "/" : "\\");
+
+/** A folder inside `<Download folder>\WinDM` (owner, 2026-11-28), e.g. windmPath(dir, "Video"). */
 export function windmPath(downloadDir: string, ...parts: string[]) {
-  const sep = downloadDir.includes("/") && !downloadDir.includes("\\") ? "/" : "\\";
+  const sep = pathSep(downloadDir);
   return [downloadDir.replace(/[\\/]+$/, ""), "WinDM", ...parts].join(sep);
 }
-/** Where a download of this type goes: WinDM\Downloader\<type> (same names as the backend's folders). */
+/** Where a download of this type goes: WinDM\<type> (owner, 2026-12-28: no Downloader level; same names as the
+ *  backend's folders, engine/mod.rs `type_dir`). */
 export function typeFolder(downloadDir: string, category: string) {
   const name: Record<string, string> = { video: "Video", music: "Music", documents: "Documents", compressed: "Compressed", programs: "Programs", images: "Images" };
-  return windmPath(downloadDir, "Downloader", name[category] ?? "Other");
+  return windmPath(downloadDir, name[category] ?? "Other");
 }
+
+/** Fix 2.10: names sorted by the system's language. Linux started with LANG=C / C.UTF-8 / POSIX gives the page ICU's
+ *  POSIX order ("en-US-u-va-posix": every capital before every small letter, "Me…" before "alpine…"); that locale
+ *  is used without its POSIX part. Any other language (Windows, Linux in a real language) stays as it was. */
+const SORT_LOCALE = new Intl.Collator().resolvedOptions().locale.replace(/-u-va-posix$/, "");
+export const compareText = (a: string, b: string, options?: Intl.CollatorOptions) => a.localeCompare(b, SORT_LOCALE, options);
 
 export function hostOf(url: string) {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
   } catch {
     return url;
+  }
+}
+
+/** T-4: the folder name of a grabbed page (WinDM\Site grabber\<site>\<page>): its address path without a short
+ *  ending, "/" as "-" (example.com/blog/my-post.html → "blog-my-post"); the home page is "home". The twin of site.rs
+ *  `page_folder` (test/twins.json runs the same cases on both). */
+export function pageFolder(url: string): string {
+  let path = "";
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    return "home";
+  }
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    /* kept as it is */
+  }
+  path = path.replace(/^\/+|\/+$/g, "");
+  const dot = path.lastIndexOf(".");
+  if (dot >= 0 && path.length - dot - 1 <= 5 && !path.slice(dot + 1).includes("/")) path = path.slice(0, dot);
+  let clean = [...path].map((ch) => (ch === "/" ? "-" : /[<>:"\\|?*\u0000-\u001f\u007f-\u009f]/.test(ch) ? "_" : ch)).join("");
+  clean = clean.split(/\s+/).filter(Boolean).join(" ");
+  clean = [...clean].slice(0, 80).join("").replace(/^[.\- ]+|[.\- ]+$/g, "");
+  return clean || "home";
+}
+
+/** 5.02: the page each saved site was last saved from, for its "Grab again" (it opened https://<site>/). Kept in this
+ * PC's WinDM data (localStorage), keyed like the site's folder (engine `grab_folder`); without user name or password. */
+const SITE_PAGES = "windm-site-pages";
+export function rememberPage(page: string | null | undefined) {
+  try {
+    const u = new URL(page ?? "");
+    if (u.protocol !== "http:" && u.protocol !== "https:") return;
+    u.username = "";
+    u.password = "";
+    u.hash = "";
+    const all = JSON.parse(localStorage.getItem(SITE_PAGES) ?? "{}");
+    const site = hostOf(u.href).replace(/[<>:"/\\|?*]/g, "_").trim();
+    all[site] = u.href;
+    all[`${site}/${pageFolder(u.href)}`] = u.href; // T-4: a saved page's own Grab again
+    localStorage.setItem(SITE_PAGES, JSON.stringify(all));
+  } catch {
+    /* only this session */
+  }
+}
+/** `site`, or "site/page folder" for one page (T-4). */
+export function rememberedPage(site: string): string | undefined {
+  try {
+    const v = JSON.parse(localStorage.getItem(SITE_PAGES) ?? "{}")[site];
+    return typeof v === "string" ? v : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -835,6 +989,16 @@ export function normalizeUrl(text: string) {
 }
 
 /** Playlist or channel pages (yt-dlp reads them as a list of videos). */
+/** A YouTube link: only YouTube videos get a transcript (NEXT_CHANGES 22). */
+export function isYouTube(url: string) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return ["youtube.com", "youtu.be", "youtube-nocookie.com"].some((d) => host === d || host.endsWith("." + d));
+  } catch {
+    return false;
+  }
+}
+
 export function isPlaylist(url: string) {
   return /[?&]list=|\/playlist\b|\/@[^/]+\/(videos|shorts|streams)\b|\/channel\/|\/c\/[^/]+\/videos/i.test(url);
 }
@@ -856,6 +1020,8 @@ export interface SavedSite {
   count: number;
   size: number;
   at: number;
+  /** T-4: its pages (one folder each), newest first. */
+  pages?: { page: string; count: number; at: number }[];
 }
 
 /** A file saved from a site, with the folder it's in. */
@@ -865,6 +1031,8 @@ export interface SiteFile {
   size: number;
   at: number;
   kind: "Link Grabber" | "SVG Grabber" | "GIFs";
+  /** T-4: the page folder it is in; none = saved in the site's own folder (before T-4, or a GIF). */
+  page?: string;
 }
 
 /** One site folder in WinDM\Link Grabber (Site grabber > Links & images table). */

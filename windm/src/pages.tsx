@@ -67,6 +67,13 @@ const useRemoveStyles = makeStyles({
 export function RemoveDialog({ task, tasks, onClose }: { task?: Task | null; tasks?: Task[] | null; onClose: () => void }) {
   const [deleteFile, setDeleteFile] = useState(false);
   const list = tasks ?? (task ? [task] : []);
+  // The dialog stays mounted between deletes: start every new delete unticked (fix 4).
+  const open = list.length > 0;
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setDeleteFile(false);
+  }
   const torrents = list.every((t) => t.kind === "torrent");
   // Every kind can delete its file: videos too (owner, 2026-11-28: deleted videos stayed on the drive, the box only
   // showed for files and torrents). A download with nothing on disk yet just gets its parts removed.
@@ -74,7 +81,7 @@ export function RemoveDialog({ task, tasks, onClose }: { task?: Task | null; tas
   const s = useRemoveStyles();
   return (
     <V2Dialog
-      open={list.length > 0}
+      open={open}
       onClose={onClose}
       width={480}
       title={list.length > 1 ? `Delete ${list.length} ${torrents ? "torrents" : "downloads"}?` : "Delete this download?"}

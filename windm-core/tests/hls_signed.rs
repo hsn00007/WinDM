@@ -2,6 +2,8 @@
 //! pieces' links in it don't, and the server refuses a piece without the signature. WinDM gives the pieces the list's
 //! signature and the stream downloads whole; a server that accepts unsigned pieces gets them unchanged.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -72,16 +74,12 @@ async fn fetch(url: &str, name: &str) -> Vec<u8> {
 }
 
 async fn fetch_from(url: &str, from: Option<&str>, name: &str) -> Vec<u8> {
-    let dir = std::env::temp_dir().join(format!("windm-hls-signed-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new(&format!("windm-hls-signed-{name}"));
     let out = dir.join(name);
     let client = reqwest::Client::new();
     let r = download_hls_from(&client, url, from, &out, &DownloadOptions::default(), CancellationToken::new(), None).await.unwrap();
     assert!(matches!(r, DownloadOutcome::Completed), "{r:?}");
-    let data = std::fs::read(&out).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    data
+    std::fs::read(&out).unwrap()
 }
 
 #[tokio::test]

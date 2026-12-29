@@ -8,6 +8,7 @@ import { Dialog as AnimateDialog, DialogContent as AnimateDialogContent, DialogF
 import { cn } from "@/lib/utils";
 import type { CSSProperties, ReactNode } from "react";
 import { c } from "../theme";
+import { toastJustClosed } from "./Toast";
 
 const useStyles = makeStyles({
   // Long names without spaces wrap inside the dialog instead of scrolling sideways (FEEDBACK #35).
@@ -63,10 +64,16 @@ export function Dialog({
 
 /** Animate UI's dialog surface with Fluent's theme class (for the Fluent controls inside). Use inside `Dialog` from
  * @/components/animate-ui/ui/dialog for custom dialogs (previews, editors). */
+/** Fix 9: a click on a toast (its Open folder, its close) isn't a click outside: the dialog stays open, its changes kept.
+ *  Fix 6.08: nor is a click where a toast was a moment ago (it slides away as it closes). */
+const keepOpenForToasts = (e: { target: EventTarget | null; preventDefault: () => void }) => {
+  if ((e.target instanceof Element && e.target.closest("[data-windm-toast]")) || toastJustClosed()) e.preventDefault();
+};
+
 export function DialogShell({ className, style, children, "aria-label": ariaLabel, showCloseButton = true }: { className?: string; style?: CSSProperties; children: ReactNode; "aria-label"?: string; showCloseButton?: boolean }) {
   const theme = useThemeClassName();
   return (
-    <AnimateDialogContent className={cn(theme, className)} style={style} aria-label={ariaLabel} aria-describedby={undefined} showCloseButton={showCloseButton}>
+    <AnimateDialogContent className={cn(theme, className)} style={style} aria-label={ariaLabel} aria-describedby={undefined} showCloseButton={showCloseButton} onInteractOutside={keepOpenForToasts}>
       {children}
     </AnimateDialogContent>
   );

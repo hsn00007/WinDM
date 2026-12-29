@@ -43,7 +43,18 @@ impl Page {
     async fn read(&mut self) -> Result<Value, String> {
         loop {
             match self.ws.next().await {
-                Some(Ok(Message::Text(t))) => return serde_json::from_str(t.as_str()).map_err(|e| e.to_string()),
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(t.as_str()).map_err(|e| e.to_string())?;
+                    // A page's alert / confirm / prompt holds the page until it's answered, and nobody sees it here: it's
+                    // closed with Cancel (S-36: Save as PNG waited 90 s for an alert).
+                    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog
+                    if v["method"].as_str() == Some("Page.javascriptDialogOpening") {
+                        self.next += 1;
+                        let msg = json!({ "id": self.next, "method": "Page.handleJavaScriptDialog", "params": { "accept": false } }).to_string();
+                        self.ws.send(Message::text(msg)).await.map_err(|e| format!("Edge stopped answering: {e}"))?;
+                    }
+                    return Ok(v);
+                }
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(format!("Edge stopped answering: {e}")),
                 None => return Err("Edge closed the connection".into()),
@@ -158,6 +169,22 @@ pub async fn page_pdf(exe: &Path, profile: &Path, url: &str, extra: &[String]) -
     .await
 }
 
+/// The page as a PNG at desktop width in a 12,000 px tall window, as Edge's `--screenshot` made it (site.rs cuts the
+/// empty part below the page off). Through DevTools since S-36: the switch can't close a page's alert.
+/// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
+pub async fn page_png(exe: &Path, profile: &Path, url: &str, extra: &[String]) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    with_page(exe, profile, url, extra, async |page| {
+        page.call("Emulation.setDeviceMetricsOverride", json!({ "width": DESKTOP_WIDTH, "height": 12000, "deviceScaleFactor": 1, "mobile": false })).await?;
+        // The page lays itself out again at the new height first.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let r = page.call("Page.captureScreenshot", json!({ "format": "png" })).await?;
+        let data = r["data"].as_str().ok_or("Edge made no picture")?;
+        base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// The page as one MHTML file: the page as the browser built it, with every picture and style inside, so it opens
 /// offline in Edge looking like the site (owner, v1.8 test #71: the plain HTML was only 70–80 % right).
 pub async fn page_mhtml(exe: &Path, profile: &Path, url: &str, extra: &[String]) -> Result<String, String> {
@@ -168,14 +195,37 @@ pub async fn page_mhtml(exe: &Path, profile: &Path, url: &str, extra: &[String])
     .await
 }
 
+/// The page's HTML as the browser built it (for Grab SVGs). Through DevTools like `page_png`: Edge's `--dump-dom`
+/// switch waits forever on a page's alert() (full test N-9: ~90 s until WinDM's time-out on the test page).
+pub async fn page_dom(exe: &Path, profile: &Path, url: &str, extra: &[String]) -> Result<String, String> {
+    with_page(exe, profile, url, extra, async |page| {
+        let r = page.call("Runtime.evaluate", json!({ "expression": "document.documentElement.outerHTML", "returnByValue": true })).await?;
+        r["result"]["value"].as_str().map(str::to_string).filter(|d| d.contains('<')).ok_or_else(|| "Edge gave no page".to_string())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
+    /// Full test N-9: a page that calls alert() still gives its HTML (the alert is closed). Runs the real Edge:
+    /// `cargo test -p windm n9 -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn n9_page_with_alert_gives_its_html() {
+        let exe = std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+        let work = crate::test_dir::TempDir::new("WinDM-cdp-test-dom");
+        let started = std::time::Instant::now();
+        let html = super::page_dom(&exe, &work.join("profile"), "data:text/html,<script>alert(1)</script><svg id=s></svg><p>after</p>", &[]).await.unwrap();
+        assert!(html.contains("id=\"s\"") && html.contains("after"), "{html}");
+        assert!(started.elapsed().as_secs() < 30, "took {:?}", started.elapsed());
+    }
+
     /// Runs the real Edge: `cargo test -p windm cdp -- --ignored`. Writes the PDF to the temp folder.
     #[tokio::test]
     #[ignore]
     async fn pdf_is_desktop_width() {
         let exe = std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
-        let work = std::env::temp_dir().join(format!("WinDM-cdp-test-{}", uuid::Uuid::new_v4().simple()));
+        let work = crate::test_dir::TempDir::new("WinDM-cdp-test-pdf");
         let pdf = super::page_pdf(&exe, &work.join("profile"), "https://www.rust-lang.org/", &[]).await.unwrap();
         let out = std::env::temp_dir().join("windm-cdp-test.pdf");
         std::fs::write(&out, &pdf).unwrap();
@@ -184,7 +234,6 @@ mod tests {
         assert!(text.contains("/MediaBox [0 0 1025"), "page size: {:?}", text.find("/MediaBox").map(|i| &text[i..i + 40]));
         assert_eq!(text.matches("/Type /Page
 ").count() + text.matches("/Type /Page/").count() + text.matches("/Type /Page ").count(), 1, "one page");
-        let _ = std::fs::remove_dir_all(work);
     }
 
     /// A very long page (taller than a PDF page can be) still comes out as one page.
@@ -192,21 +241,19 @@ mod tests {
     #[ignore]
     async fn very_long_page_is_one_pdf_page() {
         let exe = std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
-        let work = std::env::temp_dir().join(format!("WinDM-cdp-test-{}", uuid::Uuid::new_v4().simple()));
+        let work = crate::test_dir::TempDir::new("WinDM-cdp-test-long");
         let pdf = super::page_pdf(&exe, &work.join("profile"), "https://doc.rust-lang.org/std/vec/struct.Vec.html", &[]).await.unwrap();
         let text = String::from_utf8_lossy(&pdf);
         let pages = text.matches("/Type /Page\n").count() + text.matches("/Type /Page/").count() + text.matches("/Type /Page ").count() + text.matches("/Type /Page\r").count();
         assert_eq!(pages, 1, "one page");
-        let _ = std::fs::remove_dir_all(work);
     }
 
     #[tokio::test]
     #[ignore]
     async fn mhtml_has_the_page() {
         let exe = std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
-        let work = std::env::temp_dir().join(format!("WinDM-cdp-test-{}", uuid::Uuid::new_v4().simple()));
+        let work = crate::test_dir::TempDir::new("WinDM-cdp-test-mhtml");
         let m = super::page_mhtml(&exe, &work.join("profile"), "https://example.com/", &[]).await.unwrap();
         assert!(m.contains("Content-Type: multipart/related") && m.contains("Example Domain"));
-        let _ = std::fs::remove_dir_all(work);
     }
 }

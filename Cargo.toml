@@ -7,3 +7,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["WinDM"]
 license = "MIT"
+
+# librqbit's UDP tracker client with one WinDM change (IPv4 when the PC has no IPv6), see third_party/README.md.
+[patch.crates-io]
+librqbit-tracker-comms = { path = "third_party/librqbit-tracker-comms" }

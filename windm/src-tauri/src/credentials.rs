@@ -1,6 +1,8 @@
 //! The proxy's user name and password in Windows' own password store (Credential Manager), owner's choice
 //! (Round H, 2026-11-30): never in settings.json. One generic credential, "WinDM proxy", for this Windows user.
+//! On Linux: the desktop's Secret Service (`sys::linux`).
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const TARGET: &str = "WinDM proxy";
 
 #[cfg(windows)]
@@ -51,7 +53,26 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: one Secret Service entry (service "WinDM", name "proxy") holding the user name and password.
+#[cfg(target_os = "linux")]
+mod imp {
+    use crate::sys::linux;
+
+    pub fn save(user: &str, password: &str) -> Result<(), String> {
+        linux::secret_set("proxy", &serde_json::json!({ "user": user, "password": password }).to_string())
+    }
+
+    pub fn load() -> Option<(String, String)> {
+        let v: serde_json::Value = serde_json::from_str(&linux::secret_get("proxy")?).ok()?;
+        Some((v["user"].as_str()?.to_string(), v["password"].as_str().unwrap_or("").to_string()))
+    }
+
+    pub fn delete() {
+        linux::secret_delete("proxy");
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn save(_: &str, _: &str) -> Result<(), String> {
         Err("Only on Windows".into())
@@ -60,6 +81,30 @@ mod imp {
         None
     }
     pub fn delete() {}
+}
+
+/// 6.13's answer under the password box (not logged, `commands::tasks::engine_words`).
+pub const USER_FOR_PASSWORD: &str = "Type the user name for this password too. A password alone isn't saved.";
+
+/// Why a proxy login can't be saved as typed, or None. `typed_password` is the password box as typed (empty = keep
+/// the saved one).
+pub fn login_problem(user: &str, typed_password: &str) -> Option<&'static str> {
+    // 6.13: an empty user name means "remove the login", which dropped a password typed alone without a word.
+    (user.trim().is_empty() && !typed_password.is_empty()).then_some(USER_FOR_PASSWORD)
+}
+
+#[cfg(test)]
+mod login_tests {
+    /// 6.13: a password typed without a user name was dropped ("Removed"); now it says what's missing.
+    #[test]
+    fn fix_6_13_a_password_without_a_user_name_is_refused() {
+        assert!(super::login_problem("", "secret").is_some());
+        assert!(super::login_problem("   ", "secret").is_some());
+        // Unchanged: a user name with or without a new password saves, and both empty removes the login.
+        assert_eq!(super::login_problem("me", "secret"), None);
+        assert_eq!(super::login_problem("me", ""), None);
+        assert_eq!(super::login_problem("", ""), None);
+    }
 }
 
 /// Saves the proxy login; an empty user name removes it.

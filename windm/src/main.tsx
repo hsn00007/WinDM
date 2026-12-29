@@ -11,6 +11,7 @@ import { watchScrollBars } from "./scrollnear";
 import { watchPress } from "./press";
 import "./tailwind.css";
 import { AnimateUIProvider } from "@animate-ui/react/provider";
+import { loadEngineWords } from "./api";
 
 // The same page serves WinDM's small windows: index.html?w=<kind>&id=<id>.
 const params = new URLSearchParams(location.search);
@@ -43,11 +44,17 @@ window.addEventListener(
   },
   { capture: true },
 );
+// 3.17 (owner, 2026-12-27): switches, check boxes, round choices and drop-downs show their focus ring only while the
+// keyboard moves the focus (Tab), like Windows Settings; a mouse click (and a key such as Ctrl after it) shows none.
+// global.css keeps every other focus box hidden (v1.9.8).
+window.addEventListener("keydown", (e) => e.key === "Tab" && document.documentElement.setAttribute("data-keyboard", ""), { capture: true });
+window.addEventListener("pointerdown", () => document.documentElement.removeAttribute("data-keyboard"), { capture: true });
 window.addEventListener("mouseup", (e) => {
   if (e.button === 3 || e.button === 4) e.preventDefault(); // mouse back / forward buttons
 });
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
+// A-3: the engine's words (refused links, typed answers) are known before any screen shows.
+loadEngineWords().catch(() => {}).finally(() => ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     {/* Animate UI's motion settings for every window: ticks draw in like on animate-ui.com; Windows' "Animation
         effects" off is followed (reducedMotion "user"). */}
@@ -55,4 +62,4 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       <Suspense fallback={null}>{small ? <SmallWindow kind={small} id={params.get("id") ?? ""} /> : <App />}</Suspense>
     </AnimateUIProvider>
   </React.StrictMode>,
-);
+));

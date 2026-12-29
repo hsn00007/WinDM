@@ -1,6 +1,8 @@
 //! FEEDBACK #42 / #46: unfinished downloads live in a hidden `.windm` folder and only the finished file appears in
 //! the save folder; a server that reports a new version of a file with the same size keeps the downloaded bytes.
 
+mod common;
+
 use windm_core::state::{part_path_for, work_dir_for};
 use windm_core::{download, DownloadOptions, DownloadOutcome, DownloadState, WindmError, Segment};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,11 +63,11 @@ async fn server(etag: &'static str, size: usize) -> String {
     format!("http://{addr}/file.bin")
 }
 
-fn out_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("windm-work-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+/// A folder of the test's own (removed when the test ends, also on failure) and the file in it.
+fn out_path(name: &str) -> (common::TempDir, std::path::PathBuf) {
+    let dir = common::TempDir::new(&format!("windm-work-{name}"));
+    let p = dir.join(name);
+    (dir, p)
 }
 
 /// A paused download from an earlier run: the first half done, saved with ETag "old".
@@ -95,7 +97,7 @@ fn half_done(out: &std::path::Path, url: &str) {
 #[tokio::test]
 async fn finished_file_appears_and_the_work_folder_goes() {
     let url = server("v1", SIZE).await;
-    let out = out_path("fresh.bin");
+    let (_dir, out) = out_path("fresh.bin");
     let r = download(&reqwest::Client::new(), &url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert_eq!(r.unwrap(), DownloadOutcome::Completed);
     assert_eq!(std::fs::read(&out).unwrap(), body());
@@ -105,7 +107,7 @@ async fn finished_file_appears_and_the_work_folder_goes() {
 #[tokio::test]
 async fn new_version_with_the_same_size_continues() {
     let url = server("new", SIZE).await;
-    let out = out_path("same-size.bin");
+    let (_dir, out) = out_path("same-size.bin");
     half_done(&out, "http://old-link.invalid/file.bin"); // Change: a new link too
     assert!(!out.exists(), "nothing in the save folder while unfinished");
     let r = download(&reqwest::Client::new(), &url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
@@ -116,7 +118,7 @@ async fn new_version_with_the_same_size_continues() {
 #[tokio::test]
 async fn new_version_with_another_size_is_a_changed_file() {
     let url = server("new", SIZE + 10).await;
-    let out = out_path("other-size.bin");
+    let (_dir, out) = out_path("other-size.bin");
     half_done(&out, &url);
     let r = download(&reqwest::Client::new(), &url, &out, &DownloadOptions::default(), CancellationToken::new(), None).await;
     assert!(matches!(r, Err(WindmError::ContentChanged)));
@@ -125,7 +127,7 @@ async fn new_version_with_another_size_is_a_changed_file() {
 #[tokio::test]
 async fn a_download_from_before_the_hidden_folder_moves_in() {
     let url = server("old", SIZE).await;
-    let out = out_path("legacy.bin");
+    let (_dir, out) = out_path("legacy.bin");
     half_done(&out, &url);
     // Put it where v1.7 kept it: next to the output.
     std::fs::rename(part_path_for(&out), &out).unwrap();
@@ -142,7 +144,7 @@ async fn a_download_from_before_the_hidden_folder_moves_in() {
 async fn a_download_paused_under_the_old_name_resumes() {
     // Phase 8 rename: `.windm/<name>.oxidm.json` from v1.9.12 and older is picked up as `.windm.json`.
     let url = server("old", SIZE).await;
-    let out = out_path("renamed.bin");
+    let (_dir, out) = out_path("renamed.bin");
     half_done(&out, &url);
     let mut old = part_path_for(&out).into_os_string();
     old.push(".oxidm.json");

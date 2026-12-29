@@ -5,6 +5,11 @@ use super::*;
 
 impl Engine {
     pub(super) async fn run(self: Arc<Self>, task: Task, cancel: CancellationToken) {
+        // Fix 14: "My own proxy" with an empty or wrong address stops the download with a clear error, before anything
+        // goes out (it used to go out without the proxy, without a word).
+        if let Some(why) = proxy_stop_message() {
+            return self.finish(&task.id, Err(why));
+        }
         if task.kind != Kind::File {
             return self.run_media(task, cancel).await;
         }
@@ -116,7 +121,28 @@ impl Engine {
             }
         };
 
-        self.finish(&id, result.map(|o| o == DownloadOutcome::Completed));
+        self.finish_checked(&id, result.map(|o| o == DownloadOutcome::Completed)).await;
+    }
+
+    /// [`finish`](Self::finish) for a file, after its checksum (when one was given) is checked: a wrong checksum is a
+    /// failed download, so "Download complete" never shows first (S-5), and a bad file never replaces the old one
+    /// (Overwrite). The match is noted under the download ("SHA-256 checksum matches").
+    pub(super) async fn finish_checked(self: &Arc<Self>, id: &str, result: Result<bool, String>) {
+        let result = match (result, self.task(id)) {
+            (Ok(true), Some(t)) if t.kind == Kind::File && not_a_file(&t.path).is_none() && t.checksum.is_some() => {
+                self.update(id, |x| x.stage = Some("Checking checksum".into()));
+                let (p, expected) = (t.path.clone(), t.checksum.clone().unwrap_or_default());
+                match tauri::async_runtime::spawn_blocking(move || crate::post::verify_checksum(&p, &expected)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(algo) => {
+                        self.update(id, |x| x.post = Some(format!("{algo} checksum matches")));
+                        Ok(true)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            (r, _) => r,
+        };
+        self.finish(id, result);
     }
 
     pub(super) async fn run_media(self: Arc<Self>, task: Task, cancel: CancellationToken) {
@@ -129,6 +155,7 @@ impl Engine {
         let kept_cookies = self.restore_page_session(&task);
         let cookie_text = self.yt_cookies_for(&task.url).or(kept_cookies);
         let quality = task.quality.clone().unwrap_or_else(|| "best".into());
+        let link = task.url.clone();
         let result = async {
             // Pause while the video tools come in stops the wait (the run counts as paused below); the tools'
             // half download is kept and continues on the next try.
@@ -139,6 +166,10 @@ impl Engine {
             std::fs::create_dir_all(&task.path).map_err(|e| format!("Couldn't create the folder: {e}"))?;
             if task.kind != Kind::Video {
                 return Err("Photo posts aren't supported any more. Paste the link again to save its video.".to_string());
+            }
+            // T-15: everything was downloaded and only the join failed: join again from the saved files, no new lookup.
+            if let Some(r) = self.join_saved(&task, &cancel).await {
+                return r;
             }
             // Keep the last progress on screen while yt-dlp starts again (it
             // continues its .part files and then reports real progress).
@@ -157,6 +188,31 @@ impl Engine {
                     }
                 })
             };
+            // NEXT_CHANGES 22: the add-on's "Download transcript" row: only "<video name>.txt", no video.
+            if quality == media::TRANSCRIPT {
+                let cookies = cookie_text.as_deref().and_then(|t| media::CookieFile::new(t, &task.url));
+                let cookies = cookies.as_ref().map(|c| c.path());
+                let info_cache = data_dir().join("cache").join(format!("{id}.info.json"));
+                media::prime_info_cache(&task.url, &info_cache);
+                let info = media::info_json(&task.url, &info_cache, cookies).await?;
+                let name = match task.video_name.clone() {
+                    Some(n) => n,
+                    None => {
+                        let n = media::free_stem(&task.path, &media::video_base(Some(&info), task.number, None).unwrap_or_else(|| "video".into()), "txt");
+                        self.update(&id, |t| t.video_name = Some(n.clone()));
+                        n
+                    }
+                };
+                let out = task.path.join(format!("{name}.txt"));
+                emit(Event::Stage("Saving transcript".into()));
+                let work = data_dir().join("cache").join(format!("transcript-{id}"));
+                media::save_transcript(&task.url, &info, &out, &work, cookies, cancel.clone()).await?;
+                let _ = std::fs::remove_file(&info_cache);
+                let size = out.metadata().map(|m| m.len()).unwrap_or(0);
+                emit(Event::Progress { downloaded: size, total: Some(size), speed: 0.0 });
+                emit(Event::File(out));
+                return Ok(());
+            }
             if let Some(streams) = task.streams.as_ref().filter(|s| !s.is_empty()) {
                 let total = task.total;
                 let ext = if quality.starts_with("audio") { "m4a" } else { "mp4" };
@@ -230,7 +286,7 @@ impl Engine {
                     }
                 }
             }
-            let extras = media::VideoExtras { clip: task.clip.clone(), subs: task.subs.clone(), format: task.format.clone(), streams: None, size: task.total.filter(|_| task.clip.is_none()), number: task.number, song: task.song.clone(), name: task.video_name.clone(), overwrite: false, tags: self.settings().cover_tags };
+            let extras = media::VideoExtras { clip: task.clip.clone(), subs: task.subs.clone(), format: task.format.clone(), streams: None, size: task.total.filter(|_| task.clip.is_none()), number: task.number, song: task.song.clone(), name: task.video_name.clone(), overwrite: false, transcript: false, tags: self.settings().cover_tags };
             // FEEDBACK #18: plain video + audio streams with WinDM's own engine (several connections each).
             // (Not for a server that lets only a browser in: WinDM's own requests would be refused; yt-dlp acts like Chrome.)
             let plain = task.clip.is_none() && task.subs.is_none() && matches!(task.format.as_deref(), None | Some("mp4")) && !media::needs_chrome(&task.url);
@@ -278,16 +334,76 @@ impl Engine {
             Ok(())
         }
         .await;
+        // T-1: the bot check without cookies while the add-on is fetching youtube.com's cookies for this link (the
+        // quality was picked before its second lookup finished): once more, with them.
+        if cookie_text.is_none() && media::is_youtube(&link) && !cancel.is_cancelled() && matches!(&result, Err(e) if e.starts_with(media::BOT_CHECK)) {
+            let cookies = tokio::select! {
+                c = self.wait_yt_cookies(&link) => c,
+                _ = cancel.cancelled() => None,
+            };
+            if let (Some(_), Some(again)) = (cookies, self.task(&id)) {
+                self.update(&id, |t| t.stage = Some("Connecting".into()));
+                return Box::pin(self.run_media(again, cancel)).await;
+            }
+        }
         let result = match result {
             Err(e) if e.starts_with(media::BOT_CHECK) => Err(self.bot_check_text(cookie_text.is_some(), true)),
             other => other,
         };
+        // NEXT_CHANGES 22: "Also download the transcript" (it may be ticked after the hidden early start began).
+        if result.is_ok() && !cancel.is_cancelled() && quality != media::TRANSCRIPT && self.task(&id).is_some_and(|t| t.transcript) {
+            self.save_transcript_for(&id, cookie_text.as_deref(), &cancel).await;
+        }
         let outcome = match result {
             _ if cancel.is_cancelled() => Ok(false),
             Ok(()) => Ok(true),
             Err(e) => Err(e),
         };
         self.finish(&id, outcome);
+        // T-10 (owner, 2026-12-29): the add-on's "Download transcript" has no progress window (the file is small), but
+        // when it ends the download window opens straight at its end: "Download complete" with Open / Open folder, or
+        // the same window with the error. Follows Settings › "Show Download complete window".
+        if quality == media::TRANSCRIPT && !cancel.is_cancelled() && self.settings().show_complete_window {
+            if let Some(t) = self.task(&id).filter(|t| matches!(t.status, Status::Completed | Status::Failed)) {
+                crate::open_small_window(&self.app, "dl", &id, &format!("{} · WinDM", t.file_name), 460.0, 440.0);
+            }
+        }
+    }
+
+    /// The finished video's English transcript as "<its name>.txt" beside it (NEXT_CHANGES 22; a renamed video
+    /// "name (1).mp4" gets "name (1).txt"). It never fails the video: no English → the warning pop-up, any other
+    /// problem → the Error log's pop-up.
+    pub(super) async fn save_transcript_for(self: &Arc<Self>, id: &str, cookie_text: Option<&str>, cancel: &CancellationToken) {
+        use crate::media;
+        use tauri::Emitter;
+        let Some(task) = self.task(id) else { return };
+        if !task.path.is_file() {
+            return;
+        }
+        let out = task.path.with_extension("txt");
+        let cookies = cookie_text.and_then(|t| media::CookieFile::new(t, &task.url));
+        let cookies = cookies.as_ref().map(|c| c.path());
+        let stage = task.stage.clone();
+        self.update(id, |t| t.stage = Some("Saving transcript".into()));
+        let info_cache = data_dir().join("cache").join(format!("{id}.info.json"));
+        let work = data_dir().join("cache").join(format!("transcript-{id}"));
+        let result = match media::info_json(&task.url, &info_cache, cookies).await {
+            Ok(info) => media::save_transcript(&task.url, &info, &out, &work, cookies, cancel.clone()).await,
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&info_cache);
+        self.update(id, |t| t.stage = stage.clone());
+        match result {
+            Ok(()) => {
+                let name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.update(id, |t| t.post = Some(format!("Transcript saved: {name}")));
+            }
+            Err(_) if cancel.is_cancelled() => {}
+            Err(e) if e == media::NO_TRANSCRIPT => {
+                let _ = self.app.emit("transcript-missing", &task.file_name);
+            }
+            Err(e) => crate::errors::report_titled(&self.app_handle(), "Video", &task.url, &e, "Couldn't save the transcript"),
+        }
     }
 
     /// FEEDBACK #18 / #16: a video whose video and sound are plain https files (YouTube) is downloaded by WinDM's
@@ -314,7 +430,7 @@ impl Engine {
             let path = work.join(format!("{name}.{ext}"));
             files.push((f, path));
         }
-        let title = format!("{}{} [{}]", media::number_prefix(task.number), info["title"].as_str().unwrap_or("video"), info["id"].as_str().unwrap_or(""));
+        let title = format!("{}{}", media::number_prefix(task.number), media::title_with_id(info));
         let out = match task.video_name.as_deref() {
             Some(name) => task.path.join(format!("{name}.mp4")),
             None => media::free_name(&task.path, &title, "mp4"),
@@ -464,29 +580,75 @@ impl Engine {
                 }
             }
         }
+        let paths: Vec<PathBuf> = files.into_iter().map(|(_, p)| p).collect();
+        // Everything is downloaded: noted, so a failed join is tried again from these files (T-15).
+        if let Some(work) = paths[0].parent() {
+            let _ = std::fs::write(work.join(JOIN_NOTE), serde_json::to_vec(&JoinNote { files: paths.clone(), out: out.clone() }).unwrap_or_default());
+        }
+        Some(self.join_files(task, &paths, &out, info_cache, cancel).await)
+    }
+
+    /// FFmpeg joins the downloaded `files` (video, then sound) into `out`. A stream file that starts with a fake
+    /// picture (a download from before T-15, or a site WinDM's piece check missed) is cleaned into a copy first; the
+    /// downloaded file stays as it is until the join worked.
+    async fn join_files(self: &Arc<Self>, task: &Task, files: &[PathBuf], out: &Path, info_cache: Option<&Path>, cancel: &CancellationToken) -> Result<(), String> {
+        let id = task.id.clone();
         self.update(&id, |t| {
             t.stage = Some("Joining".into());
             t.speed = 0.0;
         });
-        let r = media::join_streams(&files[0].1, files.get(1).map(|(_, p)| p.as_path()), &out, cancel.clone()).await;
+        let mut inputs = Vec::new();
+        let mut cleaned = Vec::new();
+        for f in files {
+            let is_stream = f.extension().is_some_and(|e| e == "stream");
+            let clean = if is_stream {
+                let f2 = f.clone();
+                tokio::task::spawn_blocking(move || windm_core::cover::clean_file(&f2)).await.ok().and_then(|r| r.ok()).flatten()
+            } else {
+                None
+            };
+            match clean {
+                Some((c, _)) => {
+                    inputs.push(c.clone());
+                    cleaned.push(c);
+                }
+                None => inputs.push(f.clone()),
+            }
+        }
+        let r = crate::media::join_streams(&inputs[0], inputs.get(1).map(PathBuf::as_path), out, cancel.clone()).await;
+        for c in &cleaned {
+            let _ = std::fs::remove_file(c);
+        }
         if cancel.is_cancelled() {
-            return Some(Ok(()));
+            return Ok(());
         }
         if let Err(e) = r {
-            return Some(Err(format!("Couldn't join the video and sound: {e}")));
+            return Err(format!("Couldn't join the video and sound: {e}"));
         }
         remove_video_work(&task.path, &task.id);
         if let Some(c) = info_cache {
             let _ = std::fs::remove_file(c);
         }
-        let size = out.metadata().map(|m| m.len()).unwrap_or(before);
+        let size = out.metadata().map(|m| m.len()).unwrap_or(0);
         self.update(&id, |t| {
             t.file_name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            t.path = out.clone();
+            t.path = out.to_path_buf();
             t.downloaded = size;
             t.total = Some(size);
         });
-        Some(Ok(()))
+        Ok(())
+    }
+
+    /// A video whose files were all downloaded and only the join failed (its work folder has the join note, see
+    /// `note_failed_join`): joined again from them. None = nothing saved to join (the usual run goes on).
+    async fn join_saved(self: &Arc<Self>, task: &Task, cancel: &CancellationToken) -> Option<Result<(), String>> {
+        let work = task.path.join(".windm").join(&task.id);
+        let note: JoinNote = serde_json::from_slice(&std::fs::read(work.join(JOIN_NOTE)).ok()?).ok()?;
+        if note.files.is_empty() || !note.files.iter().all(|f| f.is_file()) {
+            let _ = std::fs::remove_file(work.join(JOIN_NOTE));
+            return None;
+        }
+        Some(self.join_files(task, &note.files, &note.out, None, cancel).await)
     }
 
     /// Record how a run ended: Ok(true) completed, Ok(false) paused.
@@ -501,7 +663,7 @@ impl Engine {
         // download (owner: Drive "Download complete · 0 B"). The site usually wanted a sign-in
         // or a confirmation that only the browser has.
         let result = match (result, self.task(id)) {
-            (Ok(true), Some(t)) if t.kind == Kind::File => match not_a_file(&t.path) {
+            (Ok(true), Some(t)) if t.kind == Kind::File => match failed_file_check(&t.path) {
                 Some(why) => Err(why),
                 None => Ok(true),
             },
@@ -563,7 +725,7 @@ impl Engine {
         // Activity (owner, #144): site only, no file names or links.
         match finished.status {
             Status::Completed => {
-                let size = finished.total.map(|n| format!(" ({:.1} MB)", n as f64 / 1e6)).unwrap_or_default();
+                let size = finished.total.map(|n| format!(" ({})", format_bytes(n))).unwrap_or_default();
                 crate::errors::note(&self.app, super::queues::area_of(finished.kind), &finished.url, &format!("Download finished{size}"));
             }
             Status::Failed => crate::errors::note(&self.app, super::queues::area_of(finished.kind), &finished.url, &format!("Download failed: {}", finished.error.as_deref().unwrap_or("unknown error"))),
@@ -574,15 +736,18 @@ impl Engine {
         }
         self.save();
         self.schedule();
+        // Unzipping runs after this; "Remove finished downloads: Right away" waits for it (S-15: the row went before
+        // the unzip, so its "Couldn't extract" note was never seen).
+        let extracting = finished.status == Status::Completed && self.settings().extract_archives;
         if matches!(finished.status, Status::Completed | Status::Failed) {
             self.check_all_done();
-            if finished.status == Status::Completed {
+            if finished.status == Status::Completed && !extracting {
                 self.sweep_finished();
             }
         }
-        if finished.status == Status::Completed && (finished.checksum.is_some() || self.settings().extract_archives) {
-            // Checksum and extraction run first; the "when
-            // finished" choices follow once they're done.
+        if extracting {
+            // Extraction runs first (the checksum was checked before, `finish_checked`); the "when finished" choices
+            // follow once it's done.
             let engine = self.clone();
             let t = finished.clone();
             tauri::async_runtime::spawn(async move { engine.after_download(t).await });
@@ -606,31 +771,23 @@ impl Engine {
         }
     }
 
-    /// After a download finishes: verify its checksum, extract an archive — as Settings and the task say.
+    /// After a download finishes: extract an archive, as Settings say. The checksum's note (`finish_checked`) stays
+    /// first.
     pub(super) async fn after_download(self: Arc<Self>, t: Task) {
         let s = self.settings();
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = t.checksum.as_ref().and(t.post.clone()).into_iter().collect();
         let path = t.path.clone();
-        if let Some(expected) = t.checksum.clone() {
-            self.update(&t.id, |x| x.stage = Some("Checking checksum".into()));
-            let p = path.clone();
-            match tauri::async_runtime::spawn_blocking(move || crate::post::verify_checksum(&p, &expected)).await.unwrap_or_else(|e| Err(e.to_string())) {
-                Ok(algo) => notes.push(format!("{algo} checksum matches")),
-                Err(e) => {
-                    self.report_error(&t, &e);
-                    self.update(&t.id, |x| {
-                        x.status = Status::Failed;
-                        x.error = Some(e.clone());
-                        x.stage = None;
-                    });
-                    self.save();
-                    return;
-                }
-            }
-        }
         if s.extract_archives && path.is_file() && crate::post::is_archive(&path) {
             self.update(&t.id, |x| x.stage = Some("Extracting".into()));
-            notes.push(crate::post::extract(&path).await);
+            match crate::post::extract(&path).await {
+                Ok(done) => notes.push(done),
+                // S-15: a failed unzip is said in the Error log too, not only in the row's note, and a toast of its
+                // own says so with the Error log button (owner, 2026-12-27).
+                Err(why) => {
+                    crate::errors::report_titled(&self.app, super::queues::area_of(t.kind), &t.file_name, &why, &unpack_failed_title(&t.file_name));
+                    notes.push(why);
+                }
+            }
         }
         let note = notes.join(" · ");
         self.update(&t.id, |x| {
@@ -638,6 +795,7 @@ impl Engine {
             x.post = (!note.is_empty()).then(|| note.clone());
         });
         self.save();
+        self.sweep_finished();
         if t.open_when_done {
             open_path(&t.path, false);
         } else if t.reveal_when_done {
@@ -649,6 +807,48 @@ impl Engine {
     }
 }
 
+/// In a video's work folder once all its files are downloaded: what FFmpeg joins, into which file (T-15).
+const JOIN_NOTE: &str = "join.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct JoinNote {
+    files: Vec<PathBuf>,
+    out: PathBuf,
+}
+
+/// A video that failed with "Couldn't join the video and sound" before the join note existed (before T-15): its
+/// downloaded files are all in its work folder (`video.*`, then `audio.*`), so Retry joins them again instead of
+/// downloading. Called when Retry / Resume starts it; does nothing when the note is there or nothing was saved.
+pub(super) fn note_failed_join(t: &Task) {
+    if !matches!(t.kind, Kind::Video | Kind::Social) || !t.error.as_deref().is_some_and(|e| e.starts_with("Couldn't join the video and sound")) {
+        return;
+    }
+    let work = t.path.join(".windm").join(&t.id);
+    if work.join(JOIN_NOTE).exists() {
+        return;
+    }
+    let Ok(dir) = std::fs::read_dir(&work) else { return };
+    let found: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let pick = |stem: &str| found.iter().find(|p| p.file_stem().is_some_and(|s| s == stem) && !p.extension().is_some_and(|e| e == "json" || e == "clean" || e == "part")).cloned();
+    let files: Vec<PathBuf> = [pick("video"), pick("audio")].into_iter().flatten().collect();
+    // A half-downloaded part left (pieces, a part file) means a download didn't finish: leave it to the usual run.
+    let unfinished = std::fs::read_dir(work.join(".windm")).is_ok_and(|mut d| d.next().is_some());
+    if files.is_empty() || unfinished {
+        return;
+    }
+    let ext = if files.len() == 1 && files[0].file_stem().is_some_and(|s| s == "audio") { "m4a" } else { "mp4" };
+    let out = match t.video_name.as_deref() {
+        Some(name) => t.path.join(format!("{name}.{ext}")),
+        None => crate::media::free_name(&t.path, t.file_name.rsplit_once('.').map_or(t.file_name.as_str(), |(s, _)| s), ext),
+    };
+    let _ = std::fs::write(work.join(JOIN_NOTE), serde_json::to_vec(&JoinNote { files, out }).unwrap_or_default());
+}
+
+/// S-15: the toast's title for an archive that didn't unpack.
+fn unpack_failed_title(file: &str) -> String {
+    format!("Couldn't unpack {file}")
+}
+
 /// A failed download that Retry can't continue: the server gives no byte ranges, or the link is gone (404 / 410).
 fn cannot_continue(e: &windm_core::WindmError, path: &Path) -> bool {
     match e {
@@ -656,6 +856,37 @@ fn cannot_continue(e: &windm_core::WindmError, path: &Path) -> bool {
         _ => DownloadState::load(path).ok().flatten().is_some_and(|s| !s.supports_range),
     }
 }
+
+/// A request that got no answer, in plain words (downloads, and the Site grabber's page since 5.11).
+/// Part B (row 14 note): a broken own proxy is named, not "no connection" (Add download's check, Site grabber).
+pub(crate) fn unreachable_words(h: &reqwest::Error) -> String {
+    unreachable_text(h, proxy_stop_message())
+}
+
+pub(crate) fn unreachable_text(h: &reqwest::Error, proxy_stop: Option<String>) -> String {
+    if let Some(stop) = proxy_stop {
+        return stop;
+    }
+    let why = if h.is_timeout() { "it took too long" } else if h.is_connect() { "no connection" } else { "network error" };
+    format!("Couldn't reach the site ({why}).")
+}
+
+/// T-16 (d): the finished file stayed locked by another program (WinDM waited about 30 s).
+pub(crate) const FILE_LOCKED: &str = "The file is downloaded, but another program (often a virus scanner) kept it locked, so WinDM couldn't give it its name. Use Retry in a moment: nothing is downloaded again.";
+
+/// T-16 (e): a file bigger than its drive's file system holds (FAT32 USB sticks: 4 GB), before it starts (`size`
+/// known) or when it got there.
+pub(crate) fn too_big_for_drive(size: Option<u64>, max: u64, fs: &str) -> String {
+    let limit = format_bytes(max + 1);
+    let what = match size {
+        Some(n) => format!("This file is {}, but the drive it's saved on uses {fs}, which can't hold a file over {limit}.", format_bytes(n)),
+        None => format!("The file reached {limit}, the most a {fs} drive can hold in one file."),
+    };
+    format!("{what} Save it to a folder on another drive, or format the drive as exFAT or NTFS (that erases it).")
+}
+
+/// T-16 (c): a download stopped by a full drive.
+pub(crate) const DISK_FULL: &str = "The disk is full. What's downloaded so far is kept: free some space and use Retry.";
 
 /// The engine's error in plain words, with its technical text on a second line for the Error log (owner,
 /// FEEDBACK #162, docs/WORDING.md §5).
@@ -668,13 +899,23 @@ pub(crate) fn plain_error(e: &windm_core::WindmError, retry_for: Duration) -> St
         E::BadStatus(s, _) if s.as_u16() == 407 => "Your proxy asks for a user name and password (407). Add them in Settings › Advanced › Proxy.".to_string(),
         E::BadStatus(s, _) => format!("The site answered {} instead of the file.", s.as_u16()),
         E::SegmentFailed(_) => "The connection kept failing. What's downloaded is kept: use Retry.".to_string(),
-        E::Http(h) => {
-            let why = if h.is_timeout() { "it took too long" } else if h.is_connect() { "no connection" } else { "network error" };
-            format!("Couldn't reach the site ({why}).")
-        }
+        E::Http(h) => unreachable_words(h),
         // Round I: the site limits connections and kept saying so even to one.
         E::TooManyRequests(_) => "The site says too many downloads are coming from this PC (429). What's downloaded so far is kept: use Retry in a few minutes.".to_string(),
         E::ConnectionLost => format!("No connection for {} minutes, so it paused. Resume continues it.", retry_for.as_secs().div_ceil(60)),
+        // Full test N-8: its folder was deleted while it downloaded; never shown as finished.
+        E::FileRemoved => return "The file was deleted while it downloaded (its folder was removed). Use Retry to download it again.".to_string(),
+        // T-16 (d): another program held the finished file for longer than WinDM waits.
+        E::FileLocked => return FILE_LOCKED.to_string(),
+        // T-16 (e): a USB stick formatted FAT32 holds no file over 4 GB.
+        E::TooBigForDrive { size, max, fs } => return too_big_for_drive(*size, *max, fs),
+        E::Io(io) if windm_core::disk::is_too_large(io) => too_big_for_drive(None, u32::MAX as u64, "FAT32"),
+        // T-16 (c): the drive filled up (a write failed), or a new download wouldn't fit.
+        E::DiskFull => return DISK_FULL.to_string(),
+        E::Io(io) if windm_core::disk::is_full(io) => DISK_FULL.to_string(),
+        E::NoSpace { needed, free } => {
+            return format!("Not enough space on the disk: this file needs {}, only {} is free. Free some space and use Retry.", format_bytes(*needed), format_bytes(*free))
+        }
         other => return other.to_string(),
     };
     format!("{plain}\n{e}")
@@ -724,5 +965,155 @@ mod video_total_tests {
         assert_eq!(video_total(5 * MB, 0, Some(40 * MB), 0, true, Some(48 * MB)), Some(48 * MB));
         assert_eq!(video_total(5 * MB, 0, Some(40 * MB), 0, true, Some(30 * MB)), Some(40 * MB));
         assert_eq!(video_total(5 * MB, 0, None, 0, false, None), None);
+    }
+}
+
+#[cfg(test)]
+mod s15_tests {
+    /// S-15 (owner, 2026-12-27): a failed unzip gets a toast with words of its own, not "Download failed".
+    #[test]
+    fn s15_a_failed_unzip_toast_names_the_file() {
+        assert_eq!(super::unpack_failed_title("pack.zip"), "Couldn't unpack pack.zip");
+    }
+}
+
+/// A size the way the list shows it (`formatBytes` in api.ts: 1024 per KB, one decimal). Full test N-6: Activity said
+/// "3.1 MB" for a file the list showed as 2.9 MB.
+pub(crate) fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut v, mut i) = (n as f64, 0);
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{v:.0} {}", UNITS[i]) } else { format!("{v:.1} {}", UNITS[i]) }
+}
+
+#[cfg(test)]
+mod n8_tests {
+    // Full test N-6: Activity counts sizes like the list (1024), so one file shows one size everywhere.
+    #[test]
+    fn n6_sizes_match_the_list() {
+        assert_eq!(super::format_bytes(3_072_000), "2.9 MB");
+        assert_eq!(super::format_bytes(512_000), "500.0 KB");
+        assert_eq!(super::format_bytes(20), "20 B");
+        assert_eq!(super::format_bytes(30_000_000), "28.6 MB");
+    }
+
+    // Full test N-8: a download whose file was deleted while it downloaded fails with plain words (never "complete").
+    #[test]
+    fn n8_file_removed_has_plain_words() {
+        let text = super::plain_error(&windm_core::WindmError::FileRemoved, std::time::Duration::from_secs(300));
+        assert_eq!(text, "The file was deleted while it downloaded (its folder was removed). Use Retry to download it again.");
+    }
+
+    // T-16 (e): a file too big for a FAT32 USB stick, before it starts and when it gets there, in plain words.
+    #[test]
+    fn t16e_too_big_for_a_fat32_drive_has_plain_words() {
+        use windm_core::WindmError as E;
+        let wait = std::time::Duration::from_secs(300);
+        let before = super::plain_error(&E::TooBigForDrive { size: Some(5 * 1024 * 1024 * 1024), max: u32::MAX as u64, fs: "FAT32" }, wait);
+        assert_eq!(before, "This file is 5.0 GB, but the drive it's saved on uses FAT32, which can't hold a file over 4.0 GB. Save it to a folder on another drive, or format the drive as exFAT or NTFS (that erases it).");
+        let at = super::plain_error(&E::TooBigForDrive { size: None, max: u32::MAX as u64, fs: "FAT32" }, wait);
+        assert!(at.starts_with("The file reached 4.0 GB, the most a FAT32 drive can hold in one file."));
+    }
+
+    // T-16 (d): a finished file another program kept locked, in plain words.
+    #[test]
+    fn t16d_locked_file_has_plain_words() {
+        let text = super::plain_error(&windm_core::WindmError::FileLocked, std::time::Duration::from_secs(300));
+        assert!(text.starts_with("The file is downloaded, but another program (often a virus scanner) kept it locked"));
+    }
+
+    // T-16 (c): a full drive, and a new download too big for the drive, in plain words.
+    #[test]
+    fn t16c_full_disk_has_plain_words() {
+        use windm_core::WindmError as E;
+        let wait = std::time::Duration::from_secs(300);
+        assert_eq!(super::plain_error(&E::DiskFull, wait), super::DISK_FULL);
+        let io = E::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(super::plain_error(&io, wait).starts_with("The disk is full. What's downloaded so far is kept"));
+        let text = super::plain_error(&E::NoSpace { needed: 5 * 1024 * 1024 * 1024, free: 1024 * 1024 * 1024 }, wait);
+        assert_eq!(text, "Not enough space on the disk: this file needs 5.0 GB, only 1.0 GB is free. Free some space and use Retry.");
+    }
+}
+
+#[cfg(test)]
+mod join_again_tests {
+    use super::*;
+
+    fn failed_video(folder: &Path, error: &str) -> Task {
+        serde_json::from_value(serde_json::json!({ "id": "v1", "kind": "video", "url": "https://example.com/watch", "fileName": "Some video",
+            "path": folder, "category": "videos", "status": "failed", "downloaded": 1000, "total": 1000, "error": error, "connections": 1,
+            "addedAt": 1, "completedAt": null, "videoName": "Some video [x1]" }))
+        .unwrap()
+    }
+
+    /// T-15 (2): a video that failed in the join before the join note existed gets one when Retry starts it, so the
+    /// next run joins its saved files instead of downloading again; nothing happens for other failures or for a
+    /// download that hadn't finished.
+    #[test]
+    fn t15_a_failed_join_is_noted_for_retry() {
+        let dir = crate::test_dir::TempDir::new("windm-join-again");
+        let work = dir.join(".windm").join("v1");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("video.stream"), b"BMxx").unwrap();
+        std::fs::write(work.join("audio.stream"), b"BMyy").unwrap();
+
+        note_failed_join(&failed_video(&dir, "The connection kept failing."));
+        assert!(!work.join(JOIN_NOTE).exists(), "another failure: no note");
+
+        std::fs::create_dir_all(work.join(".windm").join("audio.stream.hls")).unwrap();
+        note_failed_join(&failed_video(&dir, "Couldn't join the video and sound: Stopped with exit code -22"));
+        assert!(!work.join(JOIN_NOTE).exists(), "pieces still downloading: no note");
+        std::fs::remove_dir_all(work.join(".windm")).unwrap();
+        std::fs::create_dir_all(work.join(".windm")).unwrap(); // an empty one is left after the pieces are joined
+
+        note_failed_join(&failed_video(&dir, "Couldn't join the video and sound: Stopped with exit code -22"));
+        let note: JoinNote = serde_json::from_slice(&std::fs::read(work.join(JOIN_NOTE)).unwrap()).unwrap();
+        assert_eq!(note.files, vec![work.join("video.stream"), work.join("audio.stream")]);
+        assert_eq!(note.out, dir.join("Some video [x1].mp4"));
+        assert_eq!(std::fs::read(work.join("video.stream")).unwrap(), b"BMxx", "saved data untouched");
+    }
+
+    /// T-15 (2): a stream joined from pieces with fake BMP headers (the owner's failed download) is cleaned and joins
+    /// with FFmpeg. Needs FFmpeg on PATH (skipped otherwise).
+    #[test]
+    fn t15_a_covered_stream_joins_after_cleaning() {
+        let ffmpeg = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let Some(ffmpeg) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(ffmpeg)).find(|f| f.is_file())) else {
+            eprintln!("FFmpeg not on PATH: skipped");
+            return;
+        };
+        let dir = crate::test_dir::TempDir::new("windm-join-covered");
+        let ts = dir.join("plain.ts");
+        let ok = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25", "-f", "lavfi", "-i", "sine=frequency=440"])
+            .args(["-t", "3", "-c:v", "mpeg2video", "-c:a", "aac", "-f", "mpegts"])
+            .arg(&ts)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "sample made");
+        let data = std::fs::read(&ts).unwrap();
+        let packets = data.len() / 188;
+        let mut covered = Vec::new();
+        for (i, chunk) in data[..packets * 188].chunks(188 * 40).enumerate() {
+            covered.extend_from_slice(b"BM\x36\x0c\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0");
+            covered.extend((0..150 + i).map(|k| (k * 7 % 251) as u8));
+            covered.extend_from_slice(chunk);
+        }
+        let saved = dir.join("video.stream");
+        std::fs::write(&saved, &covered).unwrap();
+        let join = |input: &Path, out: &Path| {
+            std::process::Command::new(&ffmpeg).args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(input).args(["-c", "copy"]).arg(out).output().unwrap()
+        };
+        let before = join(&saved, &dir.join("before.mp4"));
+        assert!(!before.status.success(), "the covered file fails like the owner's");
+        let (clean, dropped) = windm_core::cover::clean_file(&saved).unwrap().expect("cleaned");
+        assert!(dropped > 0);
+        let after = join(&clean, &dir.join("after.mp4"));
+        assert!(after.status.success(), "joins after cleaning: {}", String::from_utf8_lossy(&after.stderr));
+        assert_eq!(std::fs::read(&clean).unwrap(), &data[..packets * 188]);
     }
 }

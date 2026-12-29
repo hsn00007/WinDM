@@ -50,16 +50,54 @@ pub fn key(area: &str, message: &str) -> String {
     out
 }
 
-/// A link in "Where" without its query (signed links carry access keys there); YouTube keeps `v=`.
+/// A link in "Where" without "https://", its login and everything after "?" (signed links carry access keys there).
 pub fn clean_place(place: &str) -> String {
-    let Some((base, query)) = place.split_once('?') else { return place.to_string() };
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return place.to_string();
+    let place = clean_links(place);
+    place.strip_prefix("https://").or_else(|| place.strip_prefix("http://")).unwrap_or(&place).to_string()
+}
+
+/// Every link in `text` without its user name, password and everything after "?" (fixes 15, 16): `windm.log`, the
+/// Error and Activity lists, Copy and Export are made for sharing, and a failed download's text holds its whole link.
+pub fn clean_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        // The scheme: the letters right before "://".
+        let start = rest[..i].char_indices().rev().take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')).last().map_or(i, |(j, _)| j);
+        if start == i {
+            out.push_str(&rest[..i + 3]);
+            rest = &rest[i + 3..];
+            continue;
+        }
+        // The link ends at a space or quote; closing marks right after it, like "(link)." , stay outside it.
+        let mut end = rest[i + 3..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).map_or(rest.len(), |j| i + 3 + j);
+        let full_end = end;
+        while end > i + 3 && rest[..end].ends_with([')', ']', '}', ',', '.', ';', ':', '!']) {
+            end -= 1;
+        }
+        let after = &rest[i + 3..end];
+        let after = after.split('?').next().unwrap_or_default();
+        let host_end = after.find('/').unwrap_or(after.len());
+        let after = after[..host_end].rfind('@').map_or(after, |at| &after[at + 1..]);
+        out.push_str(&rest[..i + 3]);
+        out.push_str(after);
+        out.push_str(&rest[end..full_end]);
+        rest = &rest[full_end..];
     }
-    let base = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
-    match query.split('&').find(|p| p.starts_with("v=")) {
-        Some(v) if base.contains("youtube.com") => format!("{base}?{v}"),
-        _ => base.to_string(),
+    out.push_str(rest);
+    out
+}
+
+/// What an error or Activity line keeps of its place and message (fixes 15, 16).
+fn cleaned(place: &str, message: &str) -> (String, String) {
+    (clean_place(place), clean_links(message.trim()))
+}
+
+/// Cleans entries saved before fixes 15 / 16, when the list is read.
+fn clean_entries(entries: &mut [ErrorEntry]) {
+    for e in entries {
+        e.place = clean_place(&e.place);
+        e.message = clean_links(&e.message);
     }
 }
 
@@ -98,6 +136,7 @@ fn with<R>(f: impl FnOnce(&mut Vec<ErrorEntry>) -> R) -> R {
     let entries = guard.get_or_insert_with(|| {
         let mut v: Vec<ErrorEntry> = std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         roll(&mut v, VERSION);
+        clean_entries(&mut v);
         v
     });
     f(entries)
@@ -116,12 +155,21 @@ fn save(entries: &[ErrorEntry]) {
 /// Logs an error and tells the window. `toast`: background errors show the bottom-right toast; errors the open
 /// dialog already shows are only logged (owner, 2026-11-25).
 pub fn report(app: &AppHandle, area: &str, place: &str, message: &str, toast: bool) {
-    let message = message.trim();
+    report_as(app, area, place, message, toast, None);
+}
+
+/// Like `report` with a toast whose title is `title` instead of "Download failed" (S-15: "Couldn't unpack <file>").
+pub fn report_titled(app: &AppHandle, area: &str, place: &str, message: &str, title: &str) {
+    report_as(app, area, place, message, true, Some(title.to_string()));
+}
+
+fn report_as(app: &AppHandle, area: &str, place: &str, message: &str, toast: bool, title: Option<String>) {
+    let (place_shown, message) = cleaned(place, message);
     if message.is_empty() {
         return;
     }
     let at = crate::engine::now_ms_pub();
-    let entry = ErrorEntry { id: at, at, version: VERSION.into(), area: area.into(), place: clean_place(place), message: message.into(), solved_in: None, seen_again: None };
+    let entry = ErrorEntry { id: at, at, version: VERSION.into(), area: area.into(), place: place_shown, message: message.clone(), solved_in: None, seen_again: None };
     crate::logfile::line(area, &site_only(place), &format!("ERROR {message}"));
     let added = with(|v| {
         // ids must stay unique when two errors arrive in the same millisecond
@@ -135,14 +183,15 @@ pub fn report(app: &AppHandle, area: &str, place: &str, message: &str, toast: bo
         }
         ok.then_some(e)
     });
-    tracing::warn!(area, place, message, "error");
+    tracing::warn!(area, place = %entry.place, message, "error");
     if let Some(e) = added {
         #[derive(Clone, Serialize)]
         struct Logged {
             entry: ErrorEntry,
             toast: bool,
+            title: Option<String>,
         }
-        let _ = app.emit("error-logged", Logged { entry: e, toast });
+        let _ = app.emit("error-logged", Logged { entry: e, toast, title });
     }
 }
 
@@ -200,7 +249,11 @@ fn activity_file() -> PathBuf {
 
 fn with_activity<R>(f: impl FnOnce(&mut Vec<ErrorEntry>) -> R) -> R {
     let mut guard = ACTIVITY.locked();
-    let entries = guard.get_or_insert_with(|| std::fs::read(activity_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    let entries = guard.get_or_insert_with(|| {
+        let mut v: Vec<ErrorEntry> = std::fs::read(activity_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        clean_entries(&mut v); // fixes 15, 16: lines saved before
+        v
+    });
     f(entries)
 }
 
@@ -218,14 +271,14 @@ pub fn site_only(place: &str) -> String {
     match url::Url::parse(place) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => u.host_str().map(|h| h.trim_start_matches("www.").to_string()).unwrap_or_default(),
         Ok(u) if u.scheme() == "magnet" => "magnet link".into(),
-        _ => place.to_string(),
+        _ => clean_links(place), // fix 16: an FTP / SFTP link's login
     }
 }
 
 /// Adds one line to the Activity list and tells the window.
 pub fn note(app: &AppHandle, area: &str, place: &str, message: &str) {
     let at = crate::engine::now_ms_pub();
-    let mut e = ErrorEntry { id: at, at, version: VERSION.into(), area: area.into(), place: site_only(place), message: message.trim().into(), solved_in: None, seen_again: None };
+    let mut e = ErrorEntry { id: at, at, version: VERSION.into(), area: area.into(), place: site_only(place), message: clean_links(message.trim()), solved_in: None, seen_again: None };
     crate::logfile::line(area, &e.place, &e.message);
     with_activity(|v| {
         while v.iter().any(|x| x.id == e.id) {
@@ -240,7 +293,7 @@ pub fn note(app: &AppHandle, area: &str, place: &str, message: &str) {
 
 /// The start line: WinDM's and Windows' versions, then one line per tool that is installed (with its version).
 pub async fn note_start(app: AppHandle) {
-    let windows = windows_version().await.unwrap_or_else(|| "Windows".into());
+    let windows = windows_version().await.unwrap_or_else(|| if cfg!(windows) { "Windows" } else { "Linux" }.into());
     note(&app, "WinDM", "", &format!("WinDM {VERSION} started on {windows}"));
     for tool in [crate::tools::Tool::YtDlp, crate::tools::Tool::Ffmpeg, crate::tools::Tool::Deno] {
         let Some(path) = crate::tools::exe(tool) else { continue };
@@ -256,6 +309,9 @@ pub async fn note_start(app: AppHandle) {
 
 /// "Windows 10.0.26300" from `cmd /c ver`.
 async fn windows_version() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return crate::sys::linux::os_name();
+    #[cfg_attr(target_os = "linux", allow(unreachable_code))]
     if !cfg!(windows) {
         return None;
     }
@@ -289,7 +345,8 @@ fn line(e: &ErrorEntry) -> String {
     if !e.place.is_empty() {
         parts.push(e.place.clone());
     }
-    parts.push(e.message.clone());
+    // A message's technical lines under its first one (#162) join it on the same line (fix 7.14).
+    parts.push(e.message.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · "));
     if let Some(v) = &e.solved_in {
         parts.push(format!("solved in {v}"));
     }
@@ -338,9 +395,47 @@ mod tests {
     #[test]
     fn links_lose_their_keys() {
         assert_eq!(clean_place("https://cdn.example.com/a.zip?X-Amz-Signature=abc&token=x"), "cdn.example.com/a.zip");
-        assert_eq!(clean_place("https://www.youtube.com/watch?list=L&v=abc123"), "www.youtube.com/watch?v=abc123");
+        // Fix 16: everything after "?" goes, YouTube's v= too.
+        assert_eq!(clean_place("https://www.youtube.com/watch?list=L&v=abc123"), "www.youtube.com/watch");
         assert_eq!(clean_place("Big Buck Bunny?.mp4"), "Big Buck Bunny?.mp4");
         assert_eq!(clean_place("magnet:?xt=urn:btih:aa"), "magnet:?xt=urn:btih:aa");
+    }
+
+    // Fix 15 / 16: a failed download's text (reqwest, yt-dlp) holds its whole link.
+    const FAILED: &str = "Couldn't reach the site (no connection).\nerror sending request for url (https://me:pa55@cdn.example.com/dl/a.zip?X-Amz-Signature=SECRET&token=T0K)";
+
+    #[test]
+    fn fix_16_links_lose_login_and_everything_after_the_question_mark() {
+        assert_eq!(
+            clean_links(FAILED),
+            "Couldn't reach the site (no connection).\nerror sending request for url (https://cdn.example.com/dl/a.zip)"
+        );
+        assert_eq!(clean_links("ftp://user:pw@files.example.org/x.iso failed"), "ftp://files.example.org/x.iso failed");
+        assert_eq!(clean_links("ü \"https://a.example/p?k=1\" and http://b.example?x=2, done"), "ü \"https://a.example/p\" and http://b.example, done");
+        assert_eq!(clean_links("http://u@h.example/a@b"), "http://h.example/a@b");
+        assert_eq!(clean_links("(https://h.example/a(1),b.zip?t=SECRET)."), "(https://h.example/a(1),b.zip).");
+        for same in ["No connection for 5 minutes", "a :// b", "Big Buck Bunny?.mp4", "magnet:?xt=urn:btih:aa", ""] {
+            assert_eq!(clean_links(same), same);
+        }
+    }
+
+    #[test]
+    fn fix_16_where_line_loses_login_too() {
+        assert_eq!(clean_place("https://me:pw@cdn.example.com/a.zip"), "cdn.example.com/a.zip");
+        assert_eq!(clean_place("ftp://me:pw@h.example/a.zip?x=1"), "ftp://h.example/a.zip");
+        assert!(!site_only("sftp://me:pw@h.example/a.zip").contains("pw"));
+    }
+
+    #[test]
+    fn fix_15_log_file_and_lists_get_no_secret_link_parts() {
+        let (place, message) = cleaned("https://me:pa55@cdn.example.com/dl/a.zip?token=T0K", FAILED);
+        for secret in ["pa55", "SECRET", "T0K", "me:"] {
+            assert!(!place.contains(secret) && !message.contains(secret), "{secret} in {place:?} / {message:?}");
+        }
+        // Entries saved before this fix are cleaned when the log is read (page, Copy, Export, errors.json).
+        let mut old = vec![e(1, "1.9.44", "Downloader", "https://x.example/a?token=T0K", FAILED)];
+        clean_entries(&mut old);
+        assert!(!format!("{old:?}").contains("T0K") && !format!("{old:?}").contains("pa55"), "{old:?}");
     }
 
     #[test]
@@ -382,5 +477,15 @@ mod tests {
         }
         assert_eq!(v.len(), KEEP);
         assert_eq!(v[0].message, format!("error {}", KEEP + 19), "newest first");
+    }
+
+    /// Fix 7.14: an error with a plain first line and technical lines under it (#162) is still one line in Copy and
+    /// Export (Copy of one entry said "2 lines on the clipboard").
+    #[test]
+    fn fix_7_14_an_entry_is_one_line() {
+        let entry = e(1_700_000_000_000, "1.9.44", "Torrents", "x.torrent", "Couldn't open this torrent link.\n  error decoding response body\n");
+        let l = line(&entry);
+        assert!(!l.contains('\n'), "more than one line: {l:?}");
+        assert!(l.ends_with("Couldn't open this torrent link. · error decoding response body"), "{l:?}");
     }
 }
